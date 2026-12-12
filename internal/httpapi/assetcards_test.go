@@ -179,7 +179,7 @@ func TestExpiryBillingFormAndRenewAmount(t *testing.T) {
 			t.Errorf("%v 应 400: %d %s", body, r.StatusCode, raw)
 		}
 	}
-	// 预览给出本期滚动结果(提前续费 → 有结转)。
+	// 预览给出本期滚动结果。月付是周期性套餐:剩余价值按剩余周期数现算,提前续费没有结转。
 	var prev struct {
 		Period struct {
 			PaidMinor  int64 `json:"paid_minor"`
@@ -187,7 +187,7 @@ func TestExpiryBillingFormAndRenewAmount(t *testing.T) {
 		} `json:"period"`
 	}
 	decodeBody(t, env.do(t, http.MethodPost, path+"/renew", map[string]any{"method": "MONTHS", "count": 1, "amount": "4.80", "preview": true}), &prev)
-	if prev.Period.PaidMinor != 480 || prev.Period.CarryMinor <= 0 {
+	if prev.Period.PaidMinor != 480 || prev.Period.CarryMinor != 0 {
 		t.Errorf("预览本期 = %+v", prev.Period)
 	}
 	// 真续费两次同一个 request_id:只记一笔。
@@ -217,8 +217,9 @@ func TestExpiryBillingFormAndRenewAmount(t *testing.T) {
 	if paid != 1 {
 		t.Errorf("同一个 request_id 应只记一笔: %+v", detail.Renewals)
 	}
-	if !detail.Valuation.Time.Available {
-		t.Errorf("续费后应可估算: %+v", detail.Valuation)
+	// 卡片上的「月付」金额是标价 5.00,不是本次实付 4.80、也不加结转。
+	if !detail.Valuation.Time.Available || detail.Valuation.Amount != "5.00" {
+		t.Errorf("续费后应可估算、金额是月付标价: %+v", detail.Valuation)
 	}
 }
 

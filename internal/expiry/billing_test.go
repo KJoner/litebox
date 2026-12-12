@@ -108,6 +108,66 @@ func TestValuateMonthlyDerivesStartByCalendarMonth(t *testing.T) {
 	}
 }
 
+// 周期性套餐:卡片上的金额是每期价格(标价),不是「本次支付 + 结转」;剩余价值 = 剩余整周期数 × 价格 +
+// 不满一个周期那一截按它所在周期的天数折算。生产上撞到过:月付 4 元提前续了一期,卡片显示「月付 4.85」,
+// 剩余价值也只算到最后一期。
+func TestValuateRecurringCountsWholeCycles(t *testing.T) {
+	b := monthly(400, "CNY")
+	// 提前续费留下的旧数据:起点是续费那一刻、带着结转 —— 周期性套餐两项都不再参与。
+	b.PeriodStart = "2026-11-20T00:00:00Z"
+	b.PeriodCarryMinor = 85
+	b.PeriodPaidMinor = 400
+	exp := "2027-02-15T00:00:00Z"
+	now := mustTime(t, "2026-12-12T00:00:00Z")
+	v := Valuate(exp, b, now, TrafficFacts{}, time.UTC)
+	if v.AmountMinor != 400 || v.Amount != "4.00" || v.CarryMinor != 0 || v.PaidFromPrice {
+		t.Fatalf("卡片金额应是月付 4.00、没有结转: %+v", v)
+	}
+	// 12-12 → 2-15:01-15 → 02-15 与 12-15 → 01-15 两个整月,12-12 → 12-15 是 3 天,落在 11-15 → 12-15(30 天)里。
+	want := int64(400*2 + 400*3/30)
+	if !v.Time.Available || v.Time.ValueMinor != want {
+		t.Fatalf("剩余价值 = %d,期望 %d(%s)", v.Time.ValueMinor, want, v.Time.Basis)
+	}
+	if !strings.Contains(v.Time.Basis, "2 个月零 3.0 天") || !strings.Contains(v.Time.Basis, "4.00 CNY × 2") {
+		t.Errorf("依据要写出几个月零几天: %q", v.Time.Basis)
+	}
+	if v.DailyCostMinor == nil || *v.DailyCostMinor != 400/30 {
+		t.Errorf("日均按所在周期的天数: %v", v.DailyCostMinor)
+	}
+
+	// 恰好整月。
+	v = Valuate(exp, b, mustTime(t, "2027-01-15T00:00:00Z"), TrafficFacts{}, time.UTC)
+	if v.Time.ValueMinor != 400 || !strings.Contains(v.Time.Basis, "1 个月整") {
+		t.Errorf("整一个月 = %d(%s)", v.Time.ValueMinor, v.Time.Basis)
+	}
+	// 月末:3 月 31 日到期,往回推是 2 月 28 日、1 月 31 日(每次从到期日直接推,不一步一步地推)。
+	v = Valuate("2027-03-31T00:00:00Z", monthly(3100, "USD"), mustTime(t, "2027-01-30T00:00:00Z"), TrafficFacts{}, time.UTC)
+	if want := int64(3100*2 + 3100*1/31); v.Time.ValueMinor != want {
+		t.Errorf("月末 = %d,期望 %d(%s)", v.Time.ValueMinor, want, v.Time.Basis)
+	}
+	// 年付、按天的自定义周期、没填标价用实付。
+	y := EmptyBilling()
+	y.Cycle, y.PeriodPaidMinor, y.Currency = CycleYearly, 12000, "USD"
+	v = Valuate("2028-06-01T00:00:00Z", y, mustTime(t, "2026-06-01T00:00:00Z"), TrafficFacts{}, time.UTC)
+	if v.AmountMinor != 12000 || v.Time.ValueMinor != 24000 || !strings.Contains(v.Time.Basis, "2 年整") {
+		t.Errorf("年付两年整 = %+v", v.Time)
+	}
+	d := EmptyBilling()
+	d.Cycle, d.CycleCount, d.CycleUnit, d.PriceMinor, d.Currency = CycleCustom, 45, UnitDay, 900, "USD"
+	v = Valuate("2027-01-01T00:00:00Z", d, mustTime(t, "2026-10-01T00:00:00Z"), TrafficFacts{}, time.UTC)
+	// 92 天 = 2 × 45 + 2 天。
+	if want := int64(900*2 + 900*2/45); v.Time.ValueMinor != want {
+		t.Errorf("每 45 天 = %d,期望 %d(%s)", v.Time.ValueMinor, want, v.Time.Basis)
+	}
+	// 明确填了、还在未来的起点:那段时间不算。
+	f := monthly(400, "CNY")
+	f.PeriodStart = "2027-01-15T00:00:00Z"
+	v = Valuate(exp, f, now, TrafficFacts{}, time.UTC)
+	if v.Time.ValueMinor != 400 || !strings.Contains(v.Time.Basis, "才开始") {
+		t.Errorf("起点在未来 = %d(%s)", v.Time.ValueMinor, v.Time.Basis)
+	}
+}
+
 func TestValuateEdgeCases(t *testing.T) {
 	exp := "2026-11-05T00:00:00Z"
 	b := monthly(500, "USD")
@@ -117,10 +177,11 @@ func TestValuateEdgeCases(t *testing.T) {
 	if !v.Time.Available || v.Time.ValueMinor != 0 {
 		t.Errorf("已到期应为 0: %+v", v.Time)
 	}
-	// 本期还没开始:全额,不超过本次金额。
+	// 还剩 2 个月零 4 天(09-01 → 09-05 落在 08-05 → 09-05 那个 31 天的周期里):
+	// 5.00 × 2 + 5.00 × 4 ÷ 31。
 	v = Valuate(exp, b, mustTime(t, "2026-09-01T00:00:00Z"), TrafficFacts{}, time.UTC)
-	if v.Time.ValueMinor != 500 {
-		t.Errorf("未开始应为全额: %+v", v.Time)
+	if want := int64(1000 + 500*4/31); v.Time.ValueMinor != want {
+		t.Errorf("还剩两个多月 = %d,期望 %d(%s)", v.Time.ValueMinor, want, v.Time.Basis)
 	}
 	// 没填到期日:不可估算,说清原因。
 	v = Valuate("", b, mustTime(t, "2026-10-01T00:00:00Z"), TrafficFacts{}, time.UTC)
@@ -243,21 +304,32 @@ func TestComputeRenewalDays(t *testing.T) {
 func TestRolloverPeriod(t *testing.T) {
 	old := &Profile{ExpiresAt: "2026-11-05T00:00:00Z", Billing: monthly(500, "USD")}
 
-	// 提前续费:上期没用完的部分按此刻估值结转,起点改成现在。
+	// 周期性套餐提前续费:没有结转,起点改成现在;续费那一刻的总价值 = 上期剩余 + 一个周期的价格。
 	now := mustTime(t, "2026-10-20T00:00:00Z")
 	plan, _ := ComputeRenewal(old.ExpiresAt, now, RenewRequest{Method: MethodMonths, Count: 1}, time.UTC)
 	upd := RolloverPeriod(old, plan, now, 480, time.UTC)
-	if upd == nil || upd.Start != "2026-10-20T00:00:00Z" || upd.PaidMinor != 480 {
+	if upd == nil || upd.Start != "2026-10-20T00:00:00Z" || upd.PaidMinor != 480 || upd.CarryMinor != 0 {
 		t.Fatalf("提前续费 upd = %+v", upd)
 	}
-	carry := Valuate(old.ExpiresAt, old.Billing, now, TrafficFacts{}, time.UTC).Time.ValueMinor
-	if upd.CarryMinor != carry || carry <= 0 {
-		t.Errorf("结转 = %d,期望 %d", upd.CarryMinor, carry)
-	}
-	// 结转之后,续费那一刻的总价值 = 上期剩余 + 本次支付,不凭空消失。
+	before := Valuate(old.ExpiresAt, old.Billing, now, TrafficFacts{}, time.UTC).Time.ValueMinor
 	nb := old.Billing
 	nb.PeriodStart, nb.PeriodPaidMinor, nb.PeriodCarryMinor = upd.Start, upd.PaidMinor, upd.CarryMinor
-	if v := Valuate(plan.NewExpiresAt, nb, now, TrafficFacts{}, time.UTC); v.Time.ValueMinor != carry+480 {
+	if v := Valuate(plan.NewExpiresAt, nb, now, TrafficFacts{}, time.UTC); before <= 0 || v.Time.ValueMinor != before+500 {
+		t.Errorf("续费时刻总价值 = %d,期望 %d", v.Time.ValueMinor, before+500)
+	}
+
+	// 一次性套餐提前续费:上期没用完的部分按此刻估值结转,起点改成现在。
+	one := &Profile{ExpiresAt: "2026-11-05T00:00:00Z", Billing: monthly(500, "USD")}
+	one.Billing.Cycle, one.Billing.PurchasedAt = CycleOneTime, "2026-05-05T00:00:00Z"
+	plan, _ = ComputeRenewal(one.ExpiresAt, now, RenewRequest{Method: MethodMonths, Count: 6}, time.UTC)
+	upd = RolloverPeriod(one, plan, now, 480, time.UTC)
+	carry := Valuate(one.ExpiresAt, one.Billing, now, TrafficFacts{}, time.UTC).Time.ValueMinor
+	if upd == nil || upd.Start != "2026-10-20T00:00:00Z" || upd.CarryMinor != carry || carry <= 0 {
+		t.Fatalf("一次性提前续费 upd = %+v,结转应为 %d", upd, carry)
+	}
+	ob := one.Billing
+	ob.PeriodStart, ob.PeriodPaidMinor, ob.PeriodCarryMinor = upd.Start, upd.PaidMinor, upd.CarryMinor
+	if v := Valuate(plan.NewExpiresAt, ob, now, TrafficFacts{}, time.UTC); v.Time.ValueMinor != carry+480 {
 		t.Errorf("续费时刻总价值 = %d,期望 %d", v.Time.ValueMinor, carry+480)
 	}
 
@@ -322,8 +394,10 @@ func TestRenewWithAmountKeepsHistoryAndIsIdempotent(t *testing.T) {
 	id := e.addNode(t, "n1")
 	admin := e.addAdmin(t, "root")
 	key := Key{KindNode, id}
+	// 结转只对非周期套餐有(周期性套餐按剩余周期数现算,见 TestValuateRecurringCountsWholeCycles)。
 	b := monthly(500, "USD")
 	now := time.Now().UTC()
+	b.Cycle, b.PurchasedAt = CycleOneTime, now.Add(-15*24*time.Hour).Truncate(time.Second).Format(time.RFC3339)
 	// 到期日取相对时间:还剩半个月,这样第一次续费一定是「提前续费」、一定有结转。
 	exp := now.Add(15 * 24 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
 	if _, err := e.store.Save(ctx, key, Params{ExpiresAt: exp, ReminderEnabled: true, Billing: &b}); err != nil {

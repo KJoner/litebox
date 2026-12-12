@@ -157,11 +157,11 @@ func (s *Store) Save(ctx context.Context, key Key, p Params) (*Profile, error) {
 	}
 	if p.Billing != nil {
 		nb := *p.Billing
-		// 结转只由续费写入。本期的任何一个定义(起点、到期、本次支付、币种)被直接改掉,
+		// 结转只由续费写入。本期的任何一个定义(起点、到期、本次支付、币种、周期)被直接改掉,
 		// 原来那笔结转对应的就不再是这一期了,归零 —— 留着会让估值凭空多出一截。
 		nb.PeriodCarryMinor = b.PeriodCarryMinor
 		if old == nil || old.ExpiresAt != p.ExpiresAt || b.PeriodStart != nb.PeriodStart ||
-			b.PeriodPaidMinor != nb.PeriodPaidMinor || b.Currency != nb.Currency {
+			b.PeriodPaidMinor != nb.PeriodPaidMinor || b.Currency != nb.Currency || b.Cycle != nb.Cycle {
 			nb.PeriodCarryMinor = 0
 		}
 		b = nb

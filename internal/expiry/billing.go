@@ -147,14 +147,32 @@ func (b Billing) CycleText() string {
 
 // periodBefore 从周期终点往回推一个周期,算出起点。
 func (b Billing) periodBefore(end time.Time, loc *time.Location) (time.Time, bool) {
+	return b.cyclesBefore(end, 1, loc)
+}
+
+// cyclesBefore 从 end 往回推 n 个整周期。按月的周期**每次都从 end 直接推**,不一步一步地推:
+// 3 月 31 日往回一步是 2 月 28 日,再从 2 月 28 日往回一步就成了 1 月 28 日,而不是 1 月 31 日。
+func (b Billing) cyclesBefore(end time.Time, n int, loc *time.Location) (time.Time, bool) {
 	months, days, ok := b.step()
 	if !ok {
 		return time.Time{}, false
 	}
 	if days > 0 {
-		return end.Add(-time.Duration(days) * 24 * time.Hour), true
+		return end.Add(-time.Duration(n*days) * 24 * time.Hour), true
 	}
-	return AddMonthsClamped(end, -months, loc), true
+	return AddMonthsClamped(end, -n*months, loc), true
+}
+
+// unitPrice 是周期性套餐每个周期的价格:标价优先,没填标价时用本次实际支付;都没填是 -1。
+//
+// 周期性套餐的剩余价值按它乘剩余的周期数算(见 cycleEstimate),**不再用「本次支付 + 结转」**:
+// 那个数只对应「本期」这一段,提前续费、一次续好几期之后,它显示成「月付 4.85」、
+// 剩余价值也只算到最后一期,而管理员填的是「月付 4」。
+func (b Billing) unitPrice() int64 {
+	if b.PriceMinor >= 0 {
+		return b.PriceMinor
+	}
+	return b.PeriodPaidMinor
 }
 
 // amount 返回本期参与摊销的金额(本次支付 + 结转)与「本次支付是不是按标价估的」。
@@ -253,10 +271,11 @@ type Valuation struct {
 	Currency   string `json:"currency"`
 	Cycle      Cycle  `json:"billing_cycle"`
 	CycleLabel string `json:"cycle_label"`
-	// AmountMinor 是本期参与摊销的金额(本次支付 + 结转),-1 = 未知。
+	// AmountMinor 是参与估值的金额,-1 = 未知:周期性套餐是每个周期的价格(标价,没填标价用本次实付),
+	// 卡片上「月付 4.00」就是它;一次性、流量包是本次支付 + 结转。
 	AmountMinor int64  `json:"amount_minor"`
 	Amount      string `json:"amount"`
-	// PaidFromPrice 为真表示本次支付没填,按套餐标价估。
+	// PaidFromPrice 为真表示本次支付没填,按套餐标价估(只对非周期套餐)。
 	PaidFromPrice bool   `json:"paid_from_price"`
 	CarryMinor    int64  `json:"carry_minor"`
 	Carry         string `json:"carry"`
@@ -282,6 +301,12 @@ func Valuate(expiresAt string, b Billing, now time.Time, traffic TrafficFacts, l
 		loc = time.UTC
 	}
 	amount, fromPrice := b.amount()
+	carry := b.PeriodCarryMinor
+	recurring := b.Recurring()
+	if recurring {
+		// 周期性套餐:卡片与弹窗上的金额就是每个周期的价格,剩余价值按周期数算,结转不参与。
+		amount, fromPrice, carry = b.unitPrice(), false, 0
+	}
 	v := Valuation{
 		Currency:      b.Currency,
 		Cycle:         b.Cycle,
@@ -289,8 +314,8 @@ func Valuate(expiresAt string, b Billing, now time.Time, traffic TrafficFacts, l
 		AmountMinor:   amount,
 		Amount:        FormatAmount(amount, b.Currency),
 		PaidFromPrice: fromPrice,
-		CarryMinor:    b.PeriodCarryMinor,
-		Carry:         FormatAmount(b.PeriodCarryMinor, b.Currency),
+		CarryMinor:    carry,
+		Carry:         FormatAmount(carry, b.Currency),
 	}
 	end, hasEnd := parseTime(expiresAt)
 	if hasEnd && b.Cycle != CyclePermanent {
@@ -303,15 +328,24 @@ func Valuate(expiresAt string, b Billing, now time.Time, traffic TrafficFacts, l
 		v.PeriodStartDerived = derived
 	}
 
-	v.Time = timeEstimate(b, amount, start, startOK, end, hasEnd, now)
-	v.Traffic = trafficEstimate(b, amount, traffic)
-
-	if amount > 0 && startOK && hasEnd && end.After(start) {
-		secs := int64(end.Sub(start) / time.Second)
-		d := mulDiv(amount, 86400, secs)
-		v.DailyCostMinor = &d
-		v.DailyCost = FormatAmount(d, b.Currency)
+	if recurring {
+		var cycleLen time.Duration
+		v.Time, cycleLen = cycleEstimate(b, amount, end, hasEnd, start, startOK && !derived, now, loc)
+		if amount > 0 && cycleLen > 0 {
+			d := mulDiv(amount, 86400, int64(cycleLen/time.Second))
+			v.DailyCostMinor = &d
+			v.DailyCost = FormatAmount(d, b.Currency)
+		}
+	} else {
+		v.Time = timeEstimate(b, amount, start, startOK, end, hasEnd, now)
+		if amount > 0 && startOK && hasEnd && end.After(start) {
+			secs := int64(end.Sub(start) / time.Second)
+			d := mulDiv(amount, 86400, secs)
+			v.DailyCostMinor = &d
+			v.DailyCost = FormatAmount(d, b.Currency)
+		}
 	}
+	v.Traffic = trafficEstimate(b, amount, traffic)
 	if m := b.monthlyCost(); m != nil {
 		v.MonthlyCostMinor = m
 		v.MonthlyCost = FormatAmount(*m, b.Currency)
@@ -366,6 +400,127 @@ func timeEstimate(b Billing, amount int64, start time.Time, startOK bool, end ti
 		Basis: fmt.Sprintf("本期金额 %s %s × 剩余 %s 天 ÷ 本期 %s 天",
 			FormatAmount(amount, cur), cur, daysOf(remain), daysOf(total)),
 	}
+}
+
+// cycleEstimate 是周期性套餐按时间的剩余价值:从到期时间往回数,剩下几个整周期就算几个周期的价格,
+// 不满一个周期的那一截按它所在周期的天数折算 —— 月付 4 元、还剩 2 个月零 10 天,就是 4 × 2 + 4 × 10 ÷ 那个月的天数。
+//
+// 周期从到期时间往回推(按日历月,不按 30 天),所以「整周期」的边界就是商家每期的续费日。
+// 第二个返回值是「不满的那一截」所在周期的长度(日均成本用),算不出时为 0。
+//
+// 本期起点只在管理员**明确填了、而且还在未来**时参与:那段时间还没开始,价值从起点算起。
+// 推算出来的起点不参与 —— 它本来就是从到期时间往回推的。
+func cycleEstimate(b Billing, unit int64, end time.Time, hasEnd bool, start time.Time, explicitStart bool,
+	now time.Time, loc *time.Location,
+) (Estimate, time.Duration) {
+	cur := b.Currency
+	switch {
+	case unit < 0:
+		return Estimate{Reason: "没有填金额"}, 0
+	case unit == 0:
+		return Estimate{Reason: "免费套餐,没有可摊销的金额"}, 0
+	case !hasEnd:
+		return Estimate{Reason: "没有填到期日"}, 0
+	}
+	if !now.Before(end) {
+		cycleLen := time.Duration(0)
+		if s, ok := b.periodBefore(end, loc); ok {
+			cycleLen = end.Sub(s)
+		}
+		return Estimate{Available: true, ValueMinor: 0, Value: FormatAmount(0, cur), Basis: "已到期,剩余未摊销价值为 0"}, cycleLen
+	}
+	from := now
+	if explicitStart && start.After(now) && start.Before(end) {
+		from = start
+	}
+	full, inner, outer, ok := b.cyclesRemaining(end, from, loc)
+	if !ok {
+		return Estimate{Reason: "算不出周期边界"}, 0
+	}
+	partial, length := inner.Sub(from), inner.Sub(outer)
+	value := satAddMinor(mulInt(unit, int64(full)), mulDiv(unit, int64(partial/time.Second), int64(length/time.Second)))
+	price := FormatAmount(unit, cur) + " " + cur
+	var basis string
+	switch {
+	case full == 0:
+		basis = fmt.Sprintf("剩余 %s 天:%s × %s ÷ 本周期 %s 天", daysOf(partial), price, daysOf(partial), daysOf(length))
+	case partial <= 0:
+		basis = fmt.Sprintf("剩余 %s整:%s × %d", b.cycleCountText(full), price, full)
+	default:
+		basis = fmt.Sprintf("剩余 %s零 %s 天:%s × %d + %s × %s ÷ %s 天",
+			b.cycleCountText(full), daysOf(partial), price, full, price, daysOf(partial), daysOf(length))
+	}
+	if from.After(now) {
+		basis += "(本期 " + from.UTC().Format("2006-01-02") + " 才开始,从起点算)"
+	}
+	return Estimate{Available: true, ValueMinor: value, Value: FormatAmount(value, cur), Basis: basis}, length
+}
+
+// cyclesRemaining 从 end 往回数:full 是 [from, end] 里完整的周期数,inner / outer 是 from 所在那个周期的
+// 终点与起点(inner = end 往回 full 个周期)。按月的周期先按年月差估一个数,再前后挪到恰好 ——
+// 不一个周期一个周期地数,到期时间填在几十年后也不会多转几千圈。
+func (b Billing) cyclesRemaining(end, from time.Time, loc *time.Location) (full int, inner, outer time.Time, ok bool) {
+	months, days, ok := b.step()
+	if !ok || !from.Before(end) {
+		return 0, end, end, false
+	}
+	if days > 0 {
+		length := time.Duration(days) * 24 * time.Hour
+		full = int(end.Sub(from) / length)
+	} else {
+		if loc == nil {
+			loc = time.UTC
+		}
+		e, f := end.In(loc), from.In(loc)
+		full = ((e.Year()-f.Year())*12 + int(e.Month()) - int(f.Month())) / months
+		if full < 0 {
+			full = 0
+		}
+	}
+	at := func(n int) time.Time {
+		t, _ := b.cyclesBefore(end, n, loc)
+		return t
+	}
+	for full > 0 && at(full).Before(from) {
+		full--
+	}
+	for !at(full + 1).Before(from) {
+		full++
+	}
+	return full, at(full), at(full + 1), true
+}
+
+// cycleCountText 是「2 个月」「1 年」「3 个周期(每 45 天)」这样的说法。
+func (b Billing) cycleCountText(n int) string {
+	switch b.Cycle {
+	case CycleMonthly:
+		return fmt.Sprintf("%d 个月", n)
+	case CycleQuarterly:
+		return fmt.Sprintf("%d 个季度", n)
+	case CycleSemiannual:
+		return fmt.Sprintf("%d 个半年", n)
+	case CycleYearly:
+		return fmt.Sprintf("%d 年", n)
+	}
+	return fmt.Sprintf("%d 个周期(%s)", n, b.CycleText())
+}
+
+func mulInt(a, n int64) int64 {
+	if a <= 0 || n <= 0 {
+		return 0
+	}
+	x := new(big.Int).Mul(big.NewInt(a), big.NewInt(n))
+	if !x.IsInt64() {
+		return maxMinor * 1000
+	}
+	return x.Int64()
+}
+
+func satAddMinor(a, b int64) int64 {
+	if a > (1<<62)-b {
+		return 1 << 62
+	}
+	return a + b
 }
 
 func trafficEstimate(b Billing, amount int64, t TrafficFacts) Estimate {
@@ -455,7 +610,9 @@ type PeriodUpdate struct {
 //
 //   - 新周期的起点 = 延长的基准:从原到期时间起算就是原到期时间,从现在起算就是现在;
 //     直接指定新到期时间时,有固定周期就从新到期时间往前推一个周期,否则取现在;
-//   - **提前续费**(上面算出的起点还在未来,也就是上一周期没用完):把上一周期此刻的
+//   - **周期性套餐没有结转**:剩余价值按到期前还剩几个周期乘每期价格现算,提前续费时
+//     上一期没用完的时间本来就在里面;起点在未来时改成现在;
+//   - **非周期套餐提前续费**(上面算出的起点还在未来,也就是上一周期没用完):把上一周期此刻的
 //     剩余未摊销价值结转进来,起点改成现在 —— 否则那段已经付过钱、还没用完的时间
 //     会在估值里凭空消失,直到旧周期结束;
 //   - 本次支付没填时记 -1,估值按套餐标价算并注明。
@@ -482,6 +639,11 @@ func RolloverPeriod(old *Profile, plan Plan, now time.Time, amountMinor int64, l
 	upd := &PeriodUpdate{PaidMinor: -1}
 	if amountMinor >= 0 {
 		upd.PaidMinor = amountMinor
+	}
+	if start.After(now) && b.Recurring() {
+		// 周期性套餐的剩余价值按「到期前还剩几个周期」现算,提前续费多出来的那一期自然算在里面,
+		// 不需要结转;起点记成现在,免得被当成「还没开始」。
+		start = now
 	}
 	if start.After(now) {
 		if old != nil {
