@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/hosttraffic"
 	"github.com/litebox/litebox/internal/v2rayapi"
 )
@@ -151,9 +152,39 @@ func (s *Syncer) apply(ctx context.Context, nodeID int64, snap v2rayapi.Snapshot
 		return keys[i].Direction < keys[j].Direction
 	})
 
+	// 倍率不是 1× 的入口,用户名渲染成「用户代码@入口 id」(billing.EntryCounterName),计数器因此按入口分开。
+	// 拆回来之后同一个用户在一台机器上可以有好几份计数器 —— 每个入口一个 batch,与 Mieru 每个实例一个 batch
+	// 同一个理由:traffic_ledger 的唯一索引是 (batch_id, node_id, user_code, direction),共用一个 batch
+	// 第二条就撞索引,整轮同步失败、此后每一轮都失败。
+	rates, err := inboundRates(ctx, tx, `node_inbounds`, nodeID)
+	if err != nil {
+		return result, err
+	}
+	batches := map[int64]string{0: result.BatchID}
 	for _, key := range keys {
 		value := snap.Counters[key]
-		delta, err := s.recordCounter(ctx, tx, nodeID, key, value, result.BatchID, now, sourceSingBox)
+		code, inboundID, ok := billing.SplitEntryCounter(key.UserCode)
+		if !ok {
+			s.logger.Warn("计数器名里的入口后缀认不出,按 1× 记在原名下",
+				"node_id", nodeID, "counter", key.UserCode)
+		}
+		rate := billing.DefaultRate
+		if inboundID != 0 {
+			r, known := rates[inboundID]
+			if !known {
+				s.logger.Warn("计数器指向一个这台机器上没有的入口,按 1× 计",
+					"node_id", nodeID, "counter", key.UserCode)
+			} else {
+				rate = r
+			}
+		}
+		batch, seen := batches[inboundID]
+		if !seen {
+			batch = newBatchID()
+			batches[inboundID] = batch
+		}
+		delta, err := s.recordCounter(ctx, tx, nodeID, key, value, batch, now, sourceSingBox,
+			ledgerTarget{code: code, ratePct: rate})
 		if err != nil {
 			return result, err
 		}
@@ -273,9 +304,39 @@ func counterFellBack(source string, value int64) int64 {
 	return value
 }
 
+// ledgerTarget 是一份计数器的增量记到谁头上、按什么倍率计入额度。
+//
+// 计数器名(node_counters 里的基线键)与账本里的代码不一定相同:倍率不是 1× 的入口上,计数器叫
+// 「user_000001@12」,账本、每日汇总与用户用量记的是「user_000001」—— 账本的口径是「某用户在某节点上
+// 用了多少」,与他走的是哪个入口无关。
+type ledgerTarget struct {
+	code    string
+	ratePct int
+}
+
+// inboundRates 读一台机器上入口的流量倍率,**含已删除的**:删掉的入口在下一次下发之前仍在节点上跑,
+// 它的计数器还会被读到。table 只会是 node_inbounds 或 node_mieru_inbounds。
+func inboundRates(ctx context.Context, tx *sql.Tx, table string, nodeID int64) (map[int64]int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, traffic_rate_pct FROM `+table+` WHERE node_id = ?`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	rates := make(map[int64]int)
+	for rows.Next() {
+		var id int64
+		var pct int
+		if err := rows.Scan(&id, &pct); err != nil {
+			return nil, err
+		}
+		rates[id] = pct
+	}
+	return rates, rows.Err()
+}
+
 func (s *Syncer) recordCounter(
 	ctx context.Context, tx *sql.Tx, nodeID int64,
-	key v2rayapi.CounterKey, value int64, batchID, now, source string,
+	key v2rayapi.CounterKey, value int64, batchID, now, source string, target ledgerTarget,
 ) (int64, error) {
 	var baseline int64
 	err := tx.QueryRowContext(ctx,
@@ -302,13 +363,14 @@ func (s *Syncer) recordCounter(
 			INSERT INTO traffic_ledger
 			  (batch_id, node_id, user_code, direction, delta_bytes, counter_value, created_at)
 			VALUES (?,?,?,?,?,?,?)`,
-			batchID, nodeID, key.UserCode, key.Direction, delta, value, now); err != nil {
+			batchID, nodeID, target.code, key.Direction, delta, value, now); err != nil {
 			return 0, err
 		}
-		if err := addUserTraffic(ctx, tx, key.UserCode, key.Direction, delta, now); err != nil {
+		if err := addUserTraffic(ctx, tx, target.code, key.Direction, delta,
+			billing.RateAdjust(delta, target.ratePct), now); err != nil {
 			return 0, err
 		}
-		if err := addDailyTraffic(ctx, tx, nodeID, key, delta, now); err != nil {
+		if err := addDailyTraffic(ctx, tx, nodeID, target.code, key.Direction, delta, now); err != nil {
 			return 0, err
 		}
 	}
@@ -332,31 +394,31 @@ func orSingBox(source string) string {
 	return source
 }
 
-// addUserTraffic 把增量累加到用户聚合值。
+// addUserTraffic 把增量累加到用户聚合值:原始字节进 used_*,入口倍率折算的差额进 billing_rate_adjust_*。
 //
 // 用户可能已被删除(软删除后其流量仍应计入历史 ledger,但聚合值无需更新),
-// 因此这里用条件更新而不是要求必然命中。
+// 因此这里用条件更新而不是要求必然命中。链路代码与共享代码匹配不到任何用户,这一点是载重的。
 func addUserTraffic(ctx context.Context, tx *sql.Tx, userCode string,
-	direction v2rayapi.Direction, delta int64, now string,
+	direction v2rayapi.Direction, delta, rateAdjust int64, now string,
 ) error {
-	column := "used_uplink"
+	column, adjust := "used_uplink", "billing_rate_adjust_up"
 	if direction == v2rayapi.Downlink {
-		column = "used_downlink"
+		column, adjust = "used_downlink", "billing_rate_adjust_down"
 	}
 	query := fmt.Sprintf(
-		`UPDATE proxy_users SET %s = %s + ?, updated_at = ? WHERE user_code = ?`,
-		column, column)
-	_, err := tx.ExecContext(ctx, query, delta, now, userCode)
+		`UPDATE proxy_users SET %s = %s + ?, %s = %s + ?, updated_at = ? WHERE user_code = ?`,
+		column, column, adjust, adjust)
+	_, err := tx.ExecContext(ctx, query, delta, rateAdjust, now, userCode)
 	return err
 }
 
-// addDailyTraffic 维护每日聚合,供趋势图使用。
+// addDailyTraffic 维护每日聚合,供趋势图使用。记原始字节。
 func addDailyTraffic(ctx context.Context, tx *sql.Tx, nodeID int64,
-	key v2rayapi.CounterKey, delta int64, now string,
+	userCode string, direction v2rayapi.Direction, delta int64, now string,
 ) error {
 	day := now[:10] // RFC3339 的前 10 位即 UTC 日期
 	column := "uplink"
-	if key.Direction == v2rayapi.Downlink {
+	if direction == v2rayapi.Downlink {
 		column = "downlink"
 	}
 	query := fmt.Sprintf(`
@@ -365,7 +427,7 @@ func addDailyTraffic(ctx context.Context, tx *sql.Tx, nodeID int64,
 		ON CONFLICT(day, user_code, node_id) DO UPDATE SET
 			%s = traffic_daily.%s + excluded.%s, updated_at = excluded.updated_at`,
 		column, column, column, column)
-	_, err := tx.ExecContext(ctx, query, day, key.UserCode, nodeID, delta, now)
+	_, err := tx.ExecContext(ctx, query, day, userCode, nodeID, delta, now)
 	return err
 }
 

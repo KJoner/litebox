@@ -213,7 +213,7 @@ func refreshStatus(ctx context.Context, tx *sql.Tx, id int64, now string) error 
 		`SELECT u.status, u.quota_bytes, u.used_uplink, u.used_downlink, u.expires_at, `+billingColumns+`
 		   FROM proxy_users u WHERE u.id = ?`, id).
 		Scan(&status, &u.QuotaBytes, &u.UsedUplink, &u.UsedDownlink, &u.ExpiresAt,
-			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink)
+			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink, &u.BillingRateAdjustUp, &u.BillingRateAdjustDown)
 	if err != nil {
 		return err
 	}

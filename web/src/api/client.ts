@@ -374,6 +374,12 @@ export interface ProxyUser {
   billing_next_multiplier_pct: number
   /** 按计费规则算出的本周期计费流量,与 quota_bytes 同口径;额度进度条看它 */
   billed_bytes: number
+  /**
+   * 入口流量倍率折算出来的差额(本周期,字节;可以为负):计费时上行 / 下行按「原始 + 差额」算。
+   * 全是 1× 的入口时为 0。周期重置时清零。
+   */
+  billing_rate_adjust_up?: number
+  billing_rate_adjust_down?: number
   billing_label: string
   status: UserStatus
   quota_bytes: number
@@ -632,6 +638,8 @@ export interface MieruInbound {
   multiplexing: MieruMultiplexing
   /** 0 表示用 mieru 自己的默认值。 */
   mtu: number
+  /** 流量倍率(百分比,100 = 1×)。不进 mita 配置,改它不用下发。 */
+  traffic_rate_pct: number
 
   /**
    * 节点上【当前正在生效】的那几项。订阅只看它们 ——
@@ -785,6 +793,11 @@ export interface NodeInbound {
    */
   unmetered: boolean
   deployed_unmetered: boolean
+  /**
+   * 流量倍率,百分比(100 = 1×,10 = 0.1×,0 = 计流量不扣额度)。只影响用户额度,账本与节点用量是原始字节。
+   * 1× 与非 1× 之间切换要下发一次(用户名改成单独计数的写法);已经不是 1× 的改数值不用下发。
+   */
+  traffic_rate_pct: number
   /** sing-box 真正 bind 的端口 */
   listen_port: number
   /** 客户端连接的公网端口。0 表示跟随 listen_port。 */
@@ -856,6 +869,8 @@ export interface NodeInboundInput {
   snell_shared_psk?: boolean
   /** 不计流量。同一种约定:漏传 = 关掉(计量)。 */
   unmetered?: boolean
+  /** 流量倍率(百分比)。漏传:新增 1×,编辑保持原值。 */
+  traffic_rate_pct?: number
   listen_port: number
   public_port: number
   ipv6_public_port?: number
@@ -3210,6 +3225,8 @@ export interface PortalNode {
   supports_ipv6: boolean
   /** 不计流量的入口:用它的流量不扣额度(按节点上已生效的配置判断) */
   unmetered: boolean
+  /** 流量倍率(百分比,100 = 1×):用这个入口的流量按这个倍数扣额度 */
+  traffic_rate_pct: number
   today_bytes: number
   month_bytes: number
   total_bytes: number

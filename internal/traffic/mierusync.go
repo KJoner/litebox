@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/v2rayapi"
 )
 
@@ -84,9 +85,18 @@ func (s *Syncer) SyncMieru(ctx context.Context, nodeID int64) (SyncResult, error
 	}
 	defer tx.Rollback()
 
+	// Mieru 每个入口本来就是一个独立的 mita 实例,计数器天然按入口分开:倍率直接取这个入口的。
+	rates, err := inboundRates(ctx, tx, `node_mieru_inbounds`, nodeID)
+	if err != nil {
+		return result, err
+	}
 	for _, sample := range samples {
 		source := MieruSource(sample.InboundID)
 		batchID := newBatchID()
+		rate, known := rates[sample.InboundID]
+		if !known {
+			rate = billing.DefaultRate
+		}
 		// 结果里只留最后一个,它只用于日志与手工同步的回显 ——
 		// 幂等性由每条 ledger 行自己的 batch 保证,不靠这个字段。
 		result.BatchID = batchID
@@ -104,7 +114,8 @@ func (s *Syncer) SyncMieru(ctx context.Context, nodeID int64) (SyncResult, error
 				result.CountersRead++
 				key := v2rayapi.CounterKey{UserCode: c.UserCode, Direction: pair.dir}
 				delta, err := s.recordCounter(
-					ctx, tx, nodeID, key, pair.value, batchID, now, source)
+					ctx, tx, nodeID, key, pair.value, batchID, now, source,
+					ledgerTarget{code: c.UserCode, ratePct: rate})
 				if err != nil {
 					return result, err
 				}

@@ -53,7 +53,7 @@ func previewBilling(u *User, next billing.Rule, immediate bool) (*BillingChange,
 	}
 	c.BilledAfter = c.BilledBefore
 	if immediate {
-		c.BilledAfter = billing.Billed(billing.Switch(cur, next, u.UsedUplink, u.UsedDownlink), u.UsedUplink, u.UsedDownlink)
+		c.BilledAfter = billing.Billed(billing.Switch(cur, next, u.MeteredUplink(), u.MeteredDownlink()), u.MeteredUplink(), u.MeteredDownlink())
 	}
 	c.ExceededAfter = u.QuotaBytes > 0 && c.BilledAfter >= u.QuotaBytes
 	return c, nil
@@ -71,7 +71,7 @@ func (s *Store) SetBilling(ctx context.Context, id int64, next billing.Rule, imm
 	if err := tx.QueryRowContext(ctx, `SELECT u.reset_cycle, u.quota_bytes, u.used_uplink, u.used_downlink, `+billingColumns+`
 		  FROM proxy_users u WHERE u.id = ? AND u.deleted_at IS NULL`, id).
 		Scan(&cycle, &u.QuotaBytes, &u.UsedUplink, &u.UsedDownlink,
-			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink); err != nil {
+			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink, &u.BillingRateAdjustUp, &u.BillingRateAdjustDown); err != nil {
 		return nil, ErrNotFound
 	}
 	u.ResetCycle = ResetCycle(cycle)
@@ -85,7 +85,7 @@ func (s *Store) SetBilling(ctx context.Context, id int64, next billing.Rule, imm
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM proxy_users WHERE id = ?`, id).Scan(&before); err != nil {
 			return nil, err
 		}
-		seg := billing.Switch(u.BillingSegment(), next, u.UsedUplink, u.UsedDownlink)
+		seg := billing.Switch(u.BillingSegment(), next, u.MeteredUplink(), u.MeteredDownlink())
 		if _, err := tx.ExecContext(ctx, `UPDATE proxy_users SET billing_mode = ?, billing_multiplier_pct = ?,
 			billing_sealed_bytes = ?, billing_base_uplink = ?, billing_base_downlink = ?,
 			billing_rule_version = billing_rule_version + 1, billing_next_mode = '', billing_next_multiplier_pct = 0,

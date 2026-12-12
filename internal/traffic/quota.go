@@ -176,7 +176,8 @@ func (e *Enforcer) Enforce(ctx context.Context, now time.Time) (EnforceResult, e
 }
 
 const enforceColumns = `id, user_code, status, quota_bytes, used_uplink, used_downlink, expires_at,
-	billing_mode, billing_multiplier_pct, billing_sealed_bytes, billing_base_uplink, billing_base_downlink`
+	billing_mode, billing_multiplier_pct, billing_sealed_bytes, billing_base_uplink, billing_base_downlink,
+	billing_rate_adjust_up, billing_rate_adjust_down`
 
 type enforceCandidate struct {
 	id       int64
@@ -189,18 +190,19 @@ type enforceCandidate struct {
 // scanEnforce 读一行 enforceColumns 并判出应有状态。
 func scanEnforce(scan func(...any) error, now time.Time) (enforceCandidate, error) {
 	var c enforceCandidate
-	var quota, up, down int64
+	var quota, up, down, adjUp, adjDown int64
 	var expiresAt *string
 	var seg billing.Segment
 	var mode string
 	if err := scan(&c.id, &c.userCode, &c.from, &quota, &up, &down, &expiresAt,
-		&mode, &seg.Rule.MultiplierPct, &seg.Sealed, &seg.BaseUp, &seg.BaseDown); err != nil {
+		&mode, &seg.Rule.MultiplierPct, &seg.Sealed, &seg.BaseUp, &seg.BaseDown, &adjUp, &adjDown); err != nil {
 		return c, err
 	}
 	seg.Rule.Mode = billing.Mode(mode)
 	// 与 User.QuotaExceeded 同一个公式(internal/billing):两处各算一遍的话,
-	// 面板说没超额、自动迁移却把人停了,或者反过来。
-	c.to, c.reason = evaluate(quota, billing.Billed(seg, up, down), expiresAt, now)
+	// 面板说没超额、自动迁移却把人停了,或者反过来。入口倍率的差额同样要带上。
+	c.to, c.reason = evaluate(quota,
+		billing.Billed(seg, billing.Metered(up, adjUp), billing.Metered(down, adjDown)), expiresAt, now)
 	return c, nil
 }
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TrafficRateInput from './TrafficRateInput.vue'
 import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import {
@@ -103,6 +104,7 @@ const form = ref({
   ipv6_display_name: '',
   tcp_fast_open: false,
   unmetered: false,
+  traffic_rate_pct: 100,
   // 只在新增时随表单一起提交。**编辑已有入口时它是只读的** ——
   // 写入必须经 ApplyHandshakeDest 实测通过,而那是一个独立的动作。
   reality_dest: '',
@@ -111,6 +113,15 @@ const form = ref({
   subscription_enabled: true,
   enabled: true,
   public_remark: '',
+})
+
+/** 倍率不适用的原因;空串表示适用。 */
+const rateNotApplicable = computed(() => {
+  if (form.value.unmetered) return '不计流量的入口没有计数器,倍率不起作用。'
+  if (form.value.protocol === 'SNELL' && form.value.snell_shared_psk) {
+    return '共享凭据的 Snell 入口没有逐用户计数器,用户额度对它不生效,倍率也不起作用。'
+  }
+  return ''
 })
 
 // 每次打开都按当前 inbound 重置。留着上一次的值会让"新增"带上刚编辑过的
@@ -146,6 +157,7 @@ watch(
           ipv6_display_name: i.ipv6_display_name,
           tcp_fast_open: i.tcp_fast_open,
           unmetered: i.unmetered,
+          traffic_rate_pct: i.traffic_rate_pct ?? 100,
           reality_dest: i.reality_dest,
           access_tier_id: i.access_tier_id,
           sort_order: i.sort_order,
@@ -171,6 +183,7 @@ watch(
           ipv6_display_name: '',
           tcp_fast_open: false,
           unmetered: false,
+          traffic_rate_pct: 100,
           // 默认普通组。不从别处继承 —— 机器已经没有等级了(迁移 0020),
           // 而"跟着上一个入口走"会让新入口悄悄带上一个限制。
           access_tier_id: props.tiers[0]?.id ?? 1,
@@ -635,6 +648,17 @@ async function doSave() {
         </div>
         <div v-else class="ifm__hint">
           按 user_code 建计数器:扣用户额度、进机器周期用量。改这一项要重新部署这台机器。
+        </div>
+      </a-form-item>
+      <!-- 流量倍率:只改「计多少」,不改「用了多少」。不计流量、共享凭据的入口没有逐用户计数器,倍率无从谈起。 -->
+      <a-form-item label="流量倍率">
+        <TrafficRateInput v-model:value="form.traffic_rate_pct" :disabled="rateNotApplicable !== ''" />
+        <div v-if="rateNotApplicable" class="ifm__hint">{{ rateNotApplicable }}</div>
+        <div v-else class="ifm__hint">
+          这个入口上的用户流量按这个倍数计入用户额度(2× 用 1 GiB 扣 2 GiB,0.1× 扣 0.1 GiB,0× 不扣)。
+          流量记录、机器周期用量仍是实际字节。不是 1× 时,节点配置里这个入口的用户名会带上入口编号、单独计数 ——
+          所以<b>在 1× 与别的倍率之间切换要重新部署这台机器</b>才生效;已经不是 1× 的入口改数值不用部署,
+          从下一次流量同步起按新倍率算。经 nginx / realm 转发到这里的线路跟着这个倍率走。
         </div>
       </a-form-item>
       <a-form-item label="访问等级">

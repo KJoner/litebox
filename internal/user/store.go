@@ -121,6 +121,11 @@ type User struct {
 	BillingBaseUplink   int64  `json:"billing_base_uplink"`
 	BillingBaseDownlink int64  `json:"billing_base_downlink"`
 	BillingChangedAt    string `json:"billing_changed_at"`
+	// BillingRateAdjust* 是入口流量倍率折算出来的差额(迁移 0060):Σ(入口倍率 − 1) × 原始字节,
+	// 本周期累计,周期重置时清零。计费公式拿 used_* + 它当上下行合计(MeteredUplink / MeteredDownlink);
+	// 没走过非 1× 入口时为 0,与升级前逐字节相同。
+	BillingRateAdjustUp   int64 `json:"billing_rate_adjust_up"`
+	BillingRateAdjustDown int64 `json:"billing_rate_adjust_down"`
 
 	// NodeIDs 是管理员单独追加的节点(user_nodes),编辑页面改的就是它。
 	NodeIDs []int64 `json:"node_ids"`
@@ -167,9 +172,16 @@ func (u User) BillingSegment() billing.Segment {
 	return billing.Segment{Rule: rule, Sealed: u.BillingSealedBytes, BaseUp: u.BillingBaseUplink, BaseDown: u.BillingBaseDownlink}
 }
 
+// MeteredUplink / MeteredDownlink 是按入口倍率折算之后的本周期上下行合计 —— 计费公式的输入。
+// 立即改计费规则时的新段起点(BillingBase*)也按它记,两边同一个口径。
+func (u User) MeteredUplink() int64 { return billing.Metered(u.UsedUplink, u.BillingRateAdjustUp) }
+func (u User) MeteredDownlink() int64 {
+	return billing.Metered(u.UsedDownlink, u.BillingRateAdjustDown)
+}
+
 // BilledBytes 是本周期按计费规则算出的计费流量,与 quota_bytes 同口径。
 func (u User) BilledBytes() int64 {
-	return billing.Billed(u.BillingSegment(), u.UsedUplink, u.UsedDownlink)
+	return billing.Billed(u.BillingSegment(), u.MeteredUplink(), u.MeteredDownlink())
 }
 
 // QuotaExceeded 判断是否已超额。额度为 0 表示不限量。比较的是计费流量,不是原始 U + D。
@@ -221,7 +233,7 @@ const userColumns = `u.id, u.user_code, u.display_name, u.remark, u.uuid_encrypt
 // 都带上它(scanBilling 一处扫描):少读一列,那一处就按默认规则算,与面板上显示的结论分叉 ——
 // 面板说没超额,节点上却已经把人停了(或者反过来)。
 const billingColumns = `u.billing_mode, u.billing_multiplier_pct, u.billing_sealed_bytes,
-	u.billing_base_uplink, u.billing_base_downlink`
+	u.billing_base_uplink, u.billing_base_downlink, u.billing_rate_adjust_up, u.billing_rate_adjust_down`
 
 // userFrom 固定带上等级表:等级是用户的必备属性,分两次查会出现
 // "列表里有等级、详情里没有"这种前端只能靠猜的差异。
@@ -239,7 +251,7 @@ func (s *Store) scanUser(scan func(dest ...any) error) (*User, error) {
 		&u.CreatedAt, &u.UpdatedAt,
 		&u.SubLastAccessAt, &u.SubLastAccessIP, &u.SubLastUserAgent, &u.SubAccessCount,
 		&u.AccessTierID, &u.AccessTierCode, &u.AccessTierName, &u.AccessTierLevel, &u.AccessMode,
-		&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink,
+		&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink, &u.BillingRateAdjustUp, &u.BillingRateAdjustDown,
 		&u.BillingRuleVersion, &u.BillingNextMode, &u.BillingNextMultiplierPct, &u.BillingChangedAt)
 	if err != nil {
 		return nil, err

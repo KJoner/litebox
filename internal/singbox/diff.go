@@ -7,6 +7,8 @@ import (
 	"net"
 	"sort"
 	"strings"
+
+	"github.com/litebox/litebox/internal/billing"
 )
 
 // UserDiff 描述两份配置之间用户列表的差异。
@@ -100,7 +102,11 @@ func userMap(cfg Config, tags map[string]bool) map[string]string {
 			if u.Name == "" {
 				continue
 			}
-			parts[u.Name] = append(parts[u.Name], in.Tag+"="+u.Credential())
+			// 单独计数的入口上名字带「@入站 id」:按用户代码归并,否则把一个入口的倍率从 1× 改成 2×
+			// 会被报成这个入口上的人全部「移除 + 新增」,而他们的凭据一个字节都没变。
+			// 改倍率这件事本身由 compareInboundAttrs 的「单独计数」那一行说。
+			code, _, _ := billing.SplitEntryCounter(u.Name)
+			parts[code] = append(parts[code], in.Tag+"="+u.Credential())
 		}
 	}
 	users := make(map[string]string, len(parts))
@@ -288,6 +294,16 @@ func compareInboundAttrs(oldIn, newIn Inbound) []string {
 	// 不计流量同样不是一个独立字段,它体现为 users[].name 的有无。
 	// 这一行要说清后果:从此这个入口的用户凭据变化在比对里看不到
 	// (没有名字就分不出是谁),而流量不记到任何人、也不记到这台机器头上。
+	// 单独计数同样不是一个独立字段,它体现为 users[].name 带不带「@入站 id」。用户差异按用户代码归并了
+	// (见 userMap),这里单独说一句:名字变了,计数器换了一份,倍率从这次下发起按入口折算。
+	if SeparateCounterOf(oldIn) != SeparateCounterOf(newIn) {
+		if SeparateCounterOf(newIn) {
+			changes = append(changes,
+				"改为单独计数(流量倍率不是 1×:用户名带上入口 id,这个入口的流量单独记、按倍率计入用户额度)")
+		} else {
+			changes = append(changes, "改回合并计数(流量倍率 1×:用户名恢复成用户代码)")
+		}
+	}
 	if UnmeteredOf(oldIn) != UnmeteredOf(newIn) {
 		if UnmeteredOf(newIn) {
 			changes = append(changes,

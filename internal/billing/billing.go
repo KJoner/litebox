@@ -16,6 +16,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 )
 
 // Mode 是方向函数。
@@ -88,7 +90,8 @@ type Segment struct {
 	BaseDown int64 // 本段起点时的下行累计
 }
 
-// Billed 返回本周期的计费字节。up / down 是本周期的原始累计(used_uplink / used_downlink)。
+// Billed 返回本周期的计费字节。up / down 是本周期按入口倍率折算之后的上下行合计
+// (used_* + billing_rate_adjust_*,见 Metered);没有任何非 1× 入口时就是原始累计。
 // 本段的差值为负(数据被人工改小过)时按 0 算,不让计费字节倒退成负数。
 func Billed(s Segment, up, down int64) int64 {
 	u, d := up-s.BaseUp, down-s.BaseDown
@@ -142,7 +145,89 @@ func Switch(cur Segment, next Rule, up, down int64) Segment {
 // 用户的手工重置),两处都拼这一段 —— 各写一遍的话,迟早一处忘了套用待生效规则,
 // 而那个用户的新周期会悄悄按旧规则计费。
 const ResetSQL = `billing_sealed_bytes = 0, billing_base_uplink = 0, billing_base_downlink = 0,
+	billing_rate_adjust_up = 0, billing_rate_adjust_down = 0,
 	billing_mode = CASE WHEN billing_next_mode <> '' THEN billing_next_mode ELSE billing_mode END,
 	billing_multiplier_pct = CASE WHEN billing_next_mode <> '' THEN billing_next_multiplier_pct ELSE billing_multiplier_pct END,
 	billing_rule_version = CASE WHEN billing_next_mode <> '' THEN billing_rule_version + 1 ELSE billing_rule_version END,
 	billing_next_mode = '', billing_next_multiplier_pct = 0`
+
+// ---------- 入口流量倍率 ----------
+//
+// 一个入口上的用户流量按 N 倍计入用户额度(0.1×、1×、2×、10× ……)。它只改「计多少」,不改「用了多少」:
+// 账本、used_uplink / used_downlink、节点周期用量都是原始字节。折算的差额 Σ(倍率 − 1) × 原始字节
+// 累计在 proxy_users.billing_rate_adjust_up / _down,Metered 把两者加起来交给 Billed ——
+// 先按入口折算、再按用户的方向函数与用户倍率算,两层倍率相乘。
+
+// RateMin / RateMax 是入口倍率的范围(百分比)。0 = 计流量但不扣额度;上限与用户倍率相同,100 倍。
+const (
+	RateMin     = 0
+	RateMax     = MultiplierMax
+	DefaultRate = 100
+)
+
+// ErrBadRate 表示入口倍率不合法。
+var ErrBadRate = errors.New("入口流量倍率不合法")
+
+// ValidateRate 检查入口倍率。
+func ValidateRate(pct int) error {
+	if pct < RateMin || pct > RateMax {
+		return fmt.Errorf("%w:要在 0× ~ %s× 之间(最小单位 0.01×)", ErrBadRate, multiplierText(RateMax))
+	}
+	return nil
+}
+
+// RateLabel 是「×2」「×0.1」这样的说法。
+func RateLabel(pct int) string { return "×" + multiplierText(pct) }
+
+// RateAdjust 是一段原始字节在这个倍率下比 1× 多(或少)计的字节数:delta × (pct − 100) ÷ 100。
+// 1× 时为 0;向零取整 —— 一次同步的增量至多差 1 字节。
+func RateAdjust(delta int64, pct int) int64 {
+	if pct == DefaultRate || delta <= 0 {
+		return 0
+	}
+	extra := int64(pct - DefaultRate)
+	if extra > 0 && delta > math.MaxInt64/extra {
+		return math.MaxInt64 / 100
+	}
+	return delta * extra / 100
+}
+
+// Metered 是按入口倍率折算之后的累计:原始 + 差额,不小于 0(差额只会让它变小到 0,不会是负数)。
+func Metered(raw, adjust int64) int64 {
+	if raw < 0 {
+		raw = 0
+	}
+	if adjust >= 0 {
+		return satAdd(raw, adjust)
+	}
+	if v := raw + adjust; v > 0 { // raw ≥ 0、adjust < 0,不会溢出
+		return v
+	}
+	return 0
+}
+
+// RateSeparated 表示一个倍率需要单独计数:只有 1× 的入口与机器上别的入口合用同一份用户计数器。
+func RateSeparated(pct int) bool { return pct != DefaultRate }
+
+// EntryCounterSep 分开用户代码与入口 id。用户代码、链路代码里都不会有它。
+const EntryCounterSep = "@"
+
+// EntryCounterName 是倍率不是 1× 的 sing-box 入站上渲染进 users[].name 的值:「用户代码@入口 id」。
+// 计数器因此按入口分开(user>>>user_000001@12>>>traffic>>>uplink),同步时由 SplitEntryCounter 拆回去。
+func EntryCounterName(code string, inboundID int64) string {
+	return code + EntryCounterSep + strconv.FormatInt(inboundID, 10)
+}
+
+// SplitEntryCounter 拆开计数器里的用户名:没有入口后缀时 inboundID 为 0、ok 为真;
+// 后缀不是正整数时 ok 为假(不认识的形状,调用方按原样处理并记日志,不猜)。
+func SplitEntryCounter(name string) (code string, inboundID int64, ok bool) {
+	i := strings.LastIndex(name, EntryCounterSep)
+	if i < 0 {
+		return name, 0, true
+	}
+	id, err := strconv.ParseInt(name[i+1:], 10, 64)
+	if err != nil || id <= 0 || name[:i] == "" {
+		return name, 0, false
+	}
+	return name[:i], id, true
+}

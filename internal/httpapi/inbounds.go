@@ -81,6 +81,8 @@ type inboundRequest struct {
 	// name,于是没有计数器 —— 不计入用户额度,也不计入这台机器的周期用量。
 	// 与 SnellSharedPSK 同一种约定:漏传 = 关掉,而关掉(计量)是更严的那一档。
 	Unmetered bool `json:"unmetered"`
+	// TrafficRatePct 是流量倍率(百分比,100 = 1×),null:新增 1×,编辑时保持原值(迁移 0060)。
+	TrafficRatePct *int `json:"traffic_rate_pct"`
 	// ListenPort 是节点上 sing-box 真正 bind 的端口;
 	// PublicPort 留 0 表示跟随 ListenPort;IPv6PublicPort 留 0 表示跟随 PublicPort。
 	ListenPort     int `json:"listen_port"`
@@ -120,6 +122,7 @@ func (req inboundRequest) params() node.InboundParams {
 		SnellV6Mode:         strings.TrimSpace(req.SnellV6Mode),
 		SnellSharedPSK:      req.SnellSharedPSK,
 		Unmetered:           req.Unmetered,
+		TrafficRatePct:      req.TrafficRatePct,
 		ListenPort:          req.ListenPort,
 		PublicPort:          req.PublicPort,
 		IPv6PublicPort:      req.IPv6PublicPort,

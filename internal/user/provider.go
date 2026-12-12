@@ -70,7 +70,7 @@ func (s *Store) UsersForInbounds(ctx context.Context, inboundIDs []int64) (map[i
 		if err := rows.Scan(&inboundID, &u.UserCode, &uuidEnc, &ssKeyEnc, &snellKeyEnc,
 			&u.Status, &u.QuotaBytes,
 			&u.UsedUplink, &u.UsedDownlink, &u.ExpiresAt,
-			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink); err != nil {
+			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink, &u.BillingRateAdjustUp, &u.BillingRateAdjustDown); err != nil {
 			return nil, err
 		}
 		if !u.Serviceable(now) {
@@ -210,7 +210,7 @@ func (s *Store) MieruUsersForInbound(
 		var enc string
 		if err := rows.Scan(&u.UserCode, &enc, &u.Status, &u.QuotaBytes,
 			&u.UsedUplink, &u.UsedDownlink, &u.ExpiresAt,
-			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink); err != nil {
+			&u.BillingMode, &u.BillingMultiplierPct, &u.BillingSealedBytes, &u.BillingBaseUplink, &u.BillingBaseDownlink, &u.BillingRateAdjustUp, &u.BillingRateAdjustDown); err != nil {
 			return nil, err
 		}
 		if !u.Serviceable(now) {

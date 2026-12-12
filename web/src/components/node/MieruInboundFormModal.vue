@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
+import TrafficRateInput from './TrafficRateInput.vue'
 import {
   api,
   ApiError,
@@ -65,6 +66,7 @@ function blank() {
     transport: 'TCP' as MieruTransport,
     multiplexing: 'MULTIPLEXING_LOW' as MieruMultiplexing,
     mtu: 0,
+    traffic_rate_pct: 100,
     access_tier_id: props.tiers[0]?.id ?? 1,
     sort_order: props.existingCount,
     subscription_enabled: true,
@@ -128,6 +130,7 @@ watch(
           transport: i.transport,
           multiplexing: i.multiplexing,
           mtu: i.mtu,
+          traffic_rate_pct: i.traffic_rate_pct ?? 100,
           access_tier_id: i.access_tier_id,
           sort_order: i.sort_order,
           subscription_enabled: i.subscription_enabled,
@@ -306,6 +309,15 @@ async function doSave() {
       <a-form-item label="MTU(留 0 表示用 Mieru 的默认值)">
         <a-input-number v-model:value="form.mtu" :min="0" :max="1500" />
         <div class="mfm__hint">只对 UDP 传输有意义。填 0 之外的值时范围是 1280–1500。</div>
+      </a-form-item>
+
+      <a-form-item label="流量倍率">
+        <TrafficRateInput v-model:value="form.traffic_rate_pct" />
+        <div class="mfm__hint">
+          这个入口上的用户流量按这个倍数计入用户额度(2× 用 1 GiB 扣 2 GiB,0.1× 扣 0.1 GiB,0× 不扣)。
+          流量记录与机器用量仍是实际字节。Mieru 每个入口本来就单独计数,改倍率<b>不用重新下发</b>,
+          从下一次流量同步起按新倍率算。
+        </div>
       </a-form-item>
 
 

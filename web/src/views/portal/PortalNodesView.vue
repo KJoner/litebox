@@ -70,6 +70,11 @@ const summary = computed(() => {
   if (visibleExternal.value.length) parts.push(`${visibleExternal.value.length} 条其他线路`)
   return parts.join(' · ')
 })
+
+/** 流量倍率(百分比)。旧版后端不下发这一栏,按 1× 处理。 */
+function rateOf(n: PortalNode): number {
+  return n.traffic_rate_pct ?? 100
+}
 </script>
 
 <template>
@@ -120,6 +125,9 @@ const summary = computed(() => {
             <!-- 地址本身不下发给用户,只说「你的订阅里这个节点有两条」。 -->
             <span v-if="n.supports_ipv6" class="pn__row-tag">IPv6</span>
             <span v-if="n.unmetered" class="pn__row-tag">不计流量</span>
+            <span v-else-if="rateOf(n) !== 100" class="pn__row-tag lb-tabular">
+              {{ rateOf(n) / 100 }}× 流量
+            </span>
           </div>
           <div class="pn__row-meta lb-tabular">
             {{ n.protocol.toUpperCase() }} · 端口 {{ n.public_port }} · 最近有流量
@@ -129,6 +137,13 @@ const summary = computed(() => {
             你的订阅里这个节点有两条:IPv4 和 IPv6,指向同一台机器,任选其一。
           </div>
           <div v-if="n.unmetered" class="pn__row-hint">经这个节点的流量不计入你的额度。</div>
+          <div v-else-if="rateOf(n) === 0" class="pn__row-hint">
+            经这个节点的流量照常记录,但不扣你的额度。
+          </div>
+          <div v-else-if="rateOf(n) !== 100" class="pn__row-hint lb-tabular">
+            经这个节点的流量按 {{ rateOf(n) / 100 }} 倍扣额度:用 1 GiB 扣
+            {{ rateOf(n) / 100 }} GiB。右边的数字是实际用量。
+          </div>
           <div v-if="n.public_remark" class="pn__row-remark">{{ n.public_remark }}</div>
         </div>
         <div class="pn__row-stats">

@@ -67,6 +67,11 @@ const loading = ref(false)
 /** 用户本身读不到 —— 这才是整个抽屉的错误态。 */
 const loadError = ref<{ message: string; status?: number; at: string } | null>(null)
 const tab = ref('profile')
+/** 入口流量倍率的折算差额(上行 + 下行,字节)。旧版后端没有这两栏时按 0。 */
+const rateAdjust = computed(() => {
+  const u = user.value
+  return u ? (u.billing_rate_adjust_up ?? 0) + (u.billing_rate_adjust_down ?? 0) : 0
+})
 const billingOpen = ref(false)
 
 // 三块附属数据各自持有加载与失败状态,互不牵连。
@@ -740,6 +745,11 @@ const adjustColumns = [
                     </b>
                   </div>
                   <div><span>计费流量</span><b class="lb-mono">{{ formatBytes(user.billed_bytes ?? user.used_total) }}</b></div>
+                  <!-- 入口倍率(2× / 0.1× 的入口)折算出来的差额:计费流量与原始上下行对不上时,原因就在这一行。 -->
+                  <div v-if="rateAdjust !== 0" title="经流量倍率不是 1× 的入口产生的折算差额(本周期)。原始上下行不变,计费时加上这一笔">
+                    <span>入口倍率折算</span>
+                    <b class="lb-mono">{{ rateAdjust > 0 ? '+' : '−' }}{{ formatBytes(Math.abs(rateAdjust)) }}</b>
+                  </div>
                   <div>
                     <span>到期时间</span>
                     <b class="lb-mono" :style="{ color: user.status === 'EXPIRED' ? color.danger : undefined }">

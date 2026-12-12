@@ -10,6 +10,7 @@ import (
 
 	"github.com/litebox/litebox/internal/access"
 	"github.com/litebox/litebox/internal/applyintent"
+	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/chaingraph"
 	"github.com/litebox/litebox/internal/mieru"
 	"github.com/litebox/litebox/internal/nodeport"
@@ -82,6 +83,9 @@ type MieruInbound struct {
 	Transport    mieru.Transport    `json:"transport"`
 	Multiplexing mieru.Multiplexing `json:"multiplexing"`
 	MTU          int                `json:"mtu"`
+	// TrafficRatePct 是流量倍率(百分比,100 = 1×),迁移 0060。每个 Mieru 入口本来就是一个独立的 mita
+	// 实例、计数器天然按入口分开,所以它不进 mita 配置、改它不用下发,从下一次流量同步起按新值算。
+	TrafficRatePct int `json:"traffic_rate_pct"`
 
 	// 节点上【当前正在生效】的那几项,只在部署成功时写入。订阅只看它们。
 	DeployedTransport       mieru.Transport    `json:"deployed_transport"`
@@ -166,7 +170,7 @@ const mieruColumns = `m.id, m.node_id, n.name, n.display_name,
 	m.public_port_start, m.public_port_end,
 	m.ipv6_public_port_start, m.ipv6_public_port_end,
 	m.ipv6_enabled, m.ipv6_display_name,
-	m.transport, m.multiplexing, m.mtu,
+	m.transport, m.multiplexing, m.mtu, m.traffic_rate_pct,
 	m.deployed_transport, m.deployed_multiplexing, m.deployed_mtu,
 	m.deployed_listen_port_start, m.deployed_listen_port_end, m.deployed_config_sha256, m.deployed_shape_sha256,
 	m.egress_socks_port, m.chain_target_kind,
@@ -197,7 +201,7 @@ func (s *Store) scanMieruInbound(scan func(dest ...any) error) (*MieruInbound, e
 		&m.PublicPortStart, &m.PublicPortEnd,
 		&m.IPv6PublicPortStart, &m.IPv6PublicPortEnd,
 		&m.IPv6Enabled, &m.IPv6DisplayName,
-		&m.Transport, &m.Multiplexing, &m.MTU,
+		&m.Transport, &m.Multiplexing, &m.MTU, &m.TrafficRatePct,
 		&m.DeployedTransport, &m.DeployedMultiplexing, &m.DeployedMTU,
 		&m.DeployedListenPortStart, &m.DeployedListenPortEnd, &m.DeployedConfigSHA256, &m.DeployedShapeSHA256,
 		&m.EgressSocksPort, &m.ChainTargetKind,
@@ -313,6 +317,8 @@ type MieruInboundParams struct {
 	Transport    string
 	Multiplexing string
 	MTU          int
+	// TrafficRatePct 为 nil:新增时 1×,编辑时保持原值(与 sing-box 入站同一个约定)。
+	TrafficRatePct *int
 
 	// AccessTierID 留 0:新增时落到普通组,编辑时**保持原值** ——
 	// 漏传把 VIP 入口降成普通组等于给全体用户开门,而且不报错。
@@ -380,16 +386,16 @@ func (s *Store) CreateMieruInbound(
 			public_port_start, public_port_end,
 			ipv6_public_port_start, ipv6_public_port_end,
 			ipv6_enabled, ipv6_display_name,
-			transport, multiplexing, mtu,
+			transport, multiplexing, mtu, traffic_rate_pct,
 			access_tier_id, sort_order, subscription_enabled, public_remark, enabled,
 			created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		nodeID, p.DisplayName,
 		p.ListenPortStart, p.ListenPortEnd,
 		p.PublicPortStart, p.PublicPortEnd,
 		p.IPv6PublicPortStart, p.IPv6PublicPortEnd,
 		boolOr(p.IPv6Enabled, true), p.IPv6DisplayName,
-		p.Transport, p.Multiplexing, p.MTU,
+		p.Transport, p.Multiplexing, p.MTU, intOr(p.TrafficRatePct, billing.DefaultRate),
 		p.AccessTierID, p.SortOrder, boolOr(p.SubscriptionEnabled, true),
 		p.PublicRemark, boolOr(p.Enabled, true),
 		now, now)
@@ -432,6 +438,7 @@ func (s *Store) UpdateMieruInbound(
 	ipv6Enabled := boolOr(p.IPv6Enabled, cur.IPv6Enabled)
 	subEnabled := boolOr(p.SubscriptionEnabled, cur.SubscriptionEnabled)
 	enabled := boolOr(p.Enabled, cur.Enabled)
+	rate := intOr(p.TrafficRatePct, cur.TrafficRatePct)
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -466,6 +473,7 @@ func (s *Store) UpdateMieruInbound(
 	track("多路复用", string(cur.Multiplexing) != p.Multiplexing,
 		cur.Multiplexing, p.Multiplexing)
 	track("MTU", cur.MTU != p.MTU, mtuLabel(cur.MTU), mtuLabel(p.MTU))
+	track("流量倍率", cur.TrafficRatePct != rate, billing.RateLabel(cur.TrafficRatePct), billing.RateLabel(rate))
 	track("访问等级", cur.AccessTierID != p.AccessTierID, cur.AccessTierID, p.AccessTierID)
 	track("排序", cur.SortOrder != p.SortOrder, cur.SortOrder, p.SortOrder)
 	track("下发订阅", cur.SubscriptionEnabled != subEnabled,
@@ -501,7 +509,7 @@ func (s *Store) UpdateMieruInbound(
 		       public_port_start = ?, public_port_end = ?,
 		       ipv6_public_port_start = ?, ipv6_public_port_end = ?,
 		       ipv6_enabled = ?, ipv6_display_name = ?,
-		       transport = ?, multiplexing = ?, mtu = ?,
+		       transport = ?, multiplexing = ?, mtu = ?, traffic_rate_pct = ?,
 		       access_tier_id = ?, sort_order = ?, subscription_enabled = ?,
 		       public_remark = ?, enabled = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
@@ -510,7 +518,7 @@ func (s *Store) UpdateMieruInbound(
 		p.PublicPortStart, p.PublicPortEnd,
 		p.IPv6PublicPortStart, p.IPv6PublicPortEnd,
 		ipv6Enabled, p.IPv6DisplayName,
-		p.Transport, p.Multiplexing, p.MTU,
+		p.Transport, p.Multiplexing, p.MTU, rate,
 		p.AccessTierID, p.SortOrder, subEnabled, p.PublicRemark, enabled,
 		time.Now().UTC().Format(time.RFC3339), id); err != nil {
 		return nil, effect, err
@@ -549,6 +557,11 @@ func (s *Store) DeleteMieruInbound(ctx context.Context, id int64) error {
 
 // normalizeMieruParams 归一化并校验参数。新增与编辑共用。
 func normalizeMieruParams(p *MieruInboundParams, fallbackName string) error {
+	if p.TrafficRatePct != nil {
+		if err := billing.ValidateRate(*p.TrafficRatePct); err != nil {
+			return err
+		}
+	}
 	if p.DisplayName == "" {
 		p.DisplayName = fallbackName
 	}

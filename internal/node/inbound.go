@@ -11,6 +11,7 @@ import (
 
 	"github.com/litebox/litebox/internal/access"
 	"github.com/litebox/litebox/internal/applyintent"
+	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/chaingraph"
 	"github.com/litebox/litebox/internal/mieru"
 	"github.com/litebox/litebox/internal/nodeport"
@@ -109,6 +110,11 @@ type Inbound struct {
 	// DeployedUnmetered 是节点上【当前正在生效】的那一份。采集按它判
 	// (共享 psk 的 Snell 入口同时不计流量时,inbound>>> 那份也不采)。
 	DeployedUnmetered bool `json:"deployed_unmetered"`
+	// TrafficRatePct 是流量倍率(百分比,100 = 1×,10 = 0.1×,0 = 计流量不扣额度),迁移 0060。
+	// 只影响用户额度:这个入口上的用户流量按它折算计入额度,账本与节点用量仍是原始字节。
+	// 不是 1× 时下发会把用户名写成「用户代码@入口 id」单独计数,所以 1× 与非 1× 之间切换要下发一次;
+	// 已经不是 1× 的入口改数值不用下发,从下一次流量同步起按新值算。
+	TrafficRatePct int `json:"traffic_rate_pct"`
 
 	// ListenPort 是 sing-box 在这台机器上实际监听的端口;
 	// PublicPort 是客户端连接的公网端口,0 表示跟随 ListenPort;
@@ -218,7 +224,7 @@ const inboundColumns = `i.id, i.node_id, n.name, n.display_name,
 	i.snell_v6_mode, i.snell_shared_psk,
 	i.deployed_snell_version, i.deployed_snell_obfs_mode,
 	i.deployed_snell_v6_mode, i.deployed_snell_shared_psk,
-	i.unmetered, i.deployed_unmetered,
+	i.unmetered, i.deployed_unmetered, i.traffic_rate_pct,
 	i.listen_port, i.public_port, i.ipv6_public_port,
 	i.ipv6_enabled, i.ipv6_display_name,
 	i.tcp_fast_open, i.deployed_tcp_fast_open,
@@ -252,7 +258,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		&in.SnellV6Mode, &in.SnellSharedPSK,
 		&in.DeployedSnellVersion, &in.DeployedSnellObfsMode,
 		&in.DeployedSnellV6Mode, &in.DeployedSnellSharedPSK,
-		&in.Unmetered, &in.DeployedUnmetered,
+		&in.Unmetered, &in.DeployedUnmetered, &in.TrafficRatePct,
 		&in.ListenPort, &in.PublicPort, &in.IPv6PublicPort,
 		&in.IPv6Enabled, &in.IPv6DisplayName,
 		&in.TCPFastOpen, &in.DeployedTCPFastOpen,
@@ -365,6 +371,9 @@ type InboundParams struct {
 	// Unmetered 与 SnellSharedPSK 同一种约定:普通布尔,漏传 = 关掉,
 	// 而关掉(计量)是更严的那一档。三种协议都适用。
 	Unmetered bool
+	// TrafficRatePct 为 nil:新增时 1×,编辑时保持原值 —— 漏传把一个 0.1× 的入口改回 1×,
+	// 用户的额度会凭空多扣九倍,而且不报错。
+	TrafficRatePct *int
 	// ListenPort 必填;PublicPort 留 0 表示跟随 ListenPort;
 	// IPv6PublicPort 留 0 表示跟随 PublicPort。
 	ListenPort     int
@@ -495,16 +504,16 @@ func (s *Store) createInboundTx(
 		INSERT INTO node_inbounds (node_id, tag, display_name, protocol, ss_method,
 			ss_password_encrypted,
 			snell_version, snell_psk_encrypted, snell_obfs_mode, snell_obfs_host,
-			snell_v6_mode, snell_shared_psk, unmetered,
+			snell_v6_mode, snell_shared_psk, unmetered, traffic_rate_pct,
 			listen_port, public_port, ipv6_public_port,
 			ipv6_enabled, ipv6_display_name, tcp_fast_open,
 			reality_dest, reality_dest_port, reality_privkey_encrypted, reality_pubkey,
 			reality_short_id, access_tier_id, sort_order, subscription_enabled,
 			public_remark, enabled, created_at, updated_at)
-		VALUES (?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		nodeID, p.DisplayName, p.Protocol, p.SSMethod, ssKeyEnc,
 		p.SnellVersion, snellPSKEnc, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
-		p.SnellSharedPSK, p.Unmetered,
+		p.SnellSharedPSK, p.Unmetered, intOr(p.TrafficRatePct, billing.DefaultRate),
 		p.ListenPort, p.PublicPort, p.IPv6PublicPort,
 		boolOr(p.IPv6Enabled, true), p.IPv6DisplayName, p.TCPFastOpen,
 		p.RealityDest, p.RealityDestPort, realityKeyEnc, keys.PublicKey, shortID,
@@ -601,6 +610,7 @@ func (s *Store) UpdateInbound(
 	subEnabled := boolOr(p.SubscriptionEnabled, cur.SubscriptionEnabled)
 	enabled := boolOr(p.Enabled, cur.Enabled)
 	v6Enabled := boolOr(p.IPv6Enabled, cur.IPv6Enabled)
+	rate := intOr(p.TrafficRatePct, cur.TrafficRatePct)
 	effect := InboundEffect{
 		// 进入配置文件的字段才要重新部署。公网端口、名称与排序只影响订阅内容,
 		// 为它们重启 sing-box 会把这台机器上全部在线连接踢掉一次,换不来任何东西。
@@ -611,6 +621,8 @@ func (s *Store) UpdateInbound(
 			p.SnellV6Mode != cur.SnellV6Mode ||
 			p.SnellSharedPSK != cur.SnellSharedPSK ||
 			p.Unmetered != cur.Unmetered ||
+			// 倍率的数值不进配置;进配置的只是「单不单独计数」(1× 与非 1× 之间切换)。
+			billing.RateSeparated(rate) != billing.RateSeparated(cur.TrafficRatePct) ||
 			p.ListenPort != cur.ListenPort ||
 			p.TCPFastOpen != cur.TCPFastOpen ||
 			p.RealityDest != cur.RealityDest ||
@@ -666,6 +678,8 @@ func (s *Store) UpdateInbound(
 	// 审计里只写 true → false 的话,几个月后翻日志的人看不出那天发生了什么。
 	track("流量计量", p.Unmetered != cur.Unmetered,
 		meteredLabel(cur.Unmetered), meteredLabel(p.Unmetered))
+	track("流量倍率", rate != cur.TrafficRatePct,
+		billing.RateLabel(cur.TrafficRatePct), billing.RateLabel(rate))
 	track("主机监听端口", p.ListenPort != cur.ListenPort, cur.ListenPort, p.ListenPort)
 	track("公网端口", p.PublicPort != cur.PublicPort,
 		followLabel(cur.PublicPort, "监听端口"), followLabel(p.PublicPort, "监听端口"))
@@ -696,7 +710,7 @@ func (s *Store) UpdateInbound(
 	_, err = tx.ExecContext(ctx, `
 		UPDATE node_inbounds SET display_name = ?, protocol = ?, ss_method = ?,
 		       snell_version = ?, snell_obfs_mode = ?, snell_obfs_host = ?,
-		       snell_v6_mode = ?, snell_shared_psk = ?, unmetered = ?,
+		       snell_v6_mode = ?, snell_shared_psk = ?, unmetered = ?, traffic_rate_pct = ?,
 		       listen_port = ?, public_port = ?, ipv6_public_port = ?,
 		       ipv6_enabled = ?, ipv6_display_name = ?, tcp_fast_open = ?,
 		       reality_dest = ?, reality_dest_port = ?,
@@ -705,7 +719,7 @@ func (s *Store) UpdateInbound(
 		 WHERE id = ? AND deleted_at IS NULL`,
 		p.DisplayName, p.Protocol, p.SSMethod,
 		p.SnellVersion, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
-		p.SnellSharedPSK, p.Unmetered,
+		p.SnellSharedPSK, p.Unmetered, rate,
 		p.ListenPort, p.PublicPort, p.IPv6PublicPort,
 		v6Enabled, p.IPv6DisplayName, p.TCPFastOpen,
 		p.RealityDest, p.RealityDestPort,
@@ -816,6 +830,11 @@ func (s *Store) SaveInboundDestCheck(
 
 // normalizeInboundParams 归一化并校验入站参数。
 func normalizeInboundParams(p *InboundParams, fallbackName string) error {
+	if p.TrafficRatePct != nil {
+		if err := billing.ValidateRate(*p.TrafficRatePct); err != nil {
+			return err
+		}
+	}
 	p.DisplayName = strings.TrimSpace(p.DisplayName)
 	if p.DisplayName == "" {
 		p.DisplayName = fallbackName
@@ -1043,6 +1062,13 @@ func nameFollowLabel(name string) string {
 }
 
 func boolOr(v *bool, fallback bool) bool {
+	if v == nil {
+		return fallback
+	}
+	return *v
+}
+
+func intOr(v *int, fallback int) int {
 	if v == nil {
 		return fallback
 	}

@@ -98,6 +98,10 @@ type Node struct {
 	// 取的是节点上【已经生效】的那一份 —— 管理员刚打开开关还没下发时,
 	// 节点上仍在计量,门户上说"不计"会让用户按不计去用。
 	Unmetered bool `json:"unmetered"`
+	// TrafficRatePct 是这个入口的流量倍率(百分比,100 = 1×):用它的流量按这个倍数扣额度。
+	// sing-box 入口取【已经生效】的那一份 —— 1× 与非 1× 之间切换要下发才生效,下发之前仍按 1× 扣;
+	// 已经不是 1× 的改数值从下一次同步起生效,所以直接取库里的值。不计流量的入口这里没有意义(前端不显示)。
+	TrafficRatePct int `json:"traffic_rate_pct"`
 
 	TodayBytes int64   `json:"today_bytes"`
 	MonthBytes int64   `json:"month_bytes"`
@@ -285,7 +289,8 @@ func (q *Querier) Nodes(ctx context.Context, proxyUserID int64) ([]Node, error) 
 		       (n.subscription_enabled = 1 AND i.subscription_enabled = 1 AND i.enabled = 1),
 		       n.deployed_config_sha256,
 		       (n.ipv6_address != '' AND i.ipv6_enabled = 1), i.deployed_protocol,
-		       i.deployed_unmetered
+		       i.deployed_unmetered,
+		       CASE WHEN i.deployed_rate_separated = 1 THEN i.traffic_rate_pct ELSE 100 END
 		  FROM node_inbounds i
 		  JOIN nodes n ON n.id = i.node_id
 		  JOIN access_tiers t ON t.id = i.access_tier_id
@@ -305,7 +310,7 @@ func (q *Querier) Nodes(ctx context.Context, proxyUserID int64) ([]Node, error) 
 		if err := rows.Scan(&n.ID, &n.nodeID, &n.DisplayName, &n.TierName, &n.TierCode, &status,
 			&n.PublicPort, &n.PublicRemark, &n.MaintenanceMessage,
 			&subEnabled, &deployedSHA, &n.SupportsIPv6, &deployedProtocol,
-			&n.Unmetered); err != nil {
+			&n.Unmetered, &n.TrafficRatePct); err != nil {
 			return nil, err
 		}
 		// 这个入口自己有没有上过节点。机器级的 deployed_config_sha256
@@ -368,7 +373,8 @@ func (q *Querier) mieruNodes(ctx context.Context, proxyUserID int64) ([]Node, er
 		       CASE WHEN m.public_remark != '' THEN m.public_remark ELSE n.public_remark END,
 		       n.maintenance_message,
 		       (n.subscription_enabled = 1 AND m.subscription_enabled = 1 AND m.enabled = 1),
-		       (n.ipv6_address != '' AND m.ipv6_enabled = 1), m.deployed_transport
+		       (n.ipv6_address != '' AND m.ipv6_enabled = 1), m.deployed_transport,
+		       m.traffic_rate_pct
 		  FROM node_mieru_inbounds m
 		  JOIN nodes n ON n.id = m.node_id
 		  JOIN access_tiers t ON t.id = m.access_tier_id
@@ -387,7 +393,7 @@ func (q *Querier) mieruNodes(ctx context.Context, proxyUserID int64) ([]Node, er
 		var subEnabled bool
 		if err := rows.Scan(&n.ID, &n.nodeID, &n.DisplayName, &n.TierName, &n.TierCode,
 			&status, &n.PublicPort, &n.PublicRemark, &n.MaintenanceMessage,
-			&subEnabled, &n.SupportsIPv6, &deployedTransport); err != nil {
+			&subEnabled, &n.SupportsIPv6, &deployedTransport, &n.TrafficRatePct); err != nil {
 			return nil, err
 		}
 		// 判据是这个入口自己有没有上过节点(deployed_transport),

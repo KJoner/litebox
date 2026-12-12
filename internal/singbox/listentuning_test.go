@@ -114,6 +114,9 @@ func TestEveryRenderedChangeShowsUpInDiff(t *testing.T) {
 		"改握手目标":            func(p *NodeParams) { p.Inbounds[0].RealityDest = "www.cloudflare.com" },
 		"改 short_id":       func(p *NodeParams) { p.Inbounds[0].ShortID = "0123abcd" },
 		"改成不计流量":           func(p *NodeParams) { p.Inbounds[0].Unmetered = true },
+		"改成单独计数(倍率不是 1×)": func(p *NodeParams) {
+			p.Inbounds[0].ID, p.Inbounds[0].SeparateCounter = 7, true
+		},
 	}
 
 	for name, mutate := range mutations {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/litebox/litebox/internal/applyintent"
+	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/deployment"
 	"github.com/litebox/litebox/internal/externalproxy"
 	"github.com/litebox/litebox/internal/mieru"
@@ -556,6 +557,7 @@ func (s *Service) renderInputsWith(
 			SnellV6Mode:       singbox.SnellV6Mode(in.SnellV6Mode),
 			SnellSharedPSK:    in.SnellSharedPSK,
 			Unmetered:         in.Unmetered,
+			SeparateCounter:   billing.RateSeparated(in.TrafficRatePct),
 			Users:             users,
 			Chain:             chain,
 		})
@@ -915,6 +917,7 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 			SnellV6Mode:    string(in.SnellV6Mode),
 			SnellSharedPSK: in.SnellSharedPSK,
 			Unmetered:      in.Unmetered,
+			RateSeparated:  in.SeparateCounter,
 		})
 	}
 	if err := s.store.MarkDeployed(done, nodeID, result.ConfigSHA256, deployed); err != nil {

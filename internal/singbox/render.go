@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/litebox/litebox/internal/billing"
 )
 
 // 节点配置中固定的标签与地址。
@@ -146,6 +148,12 @@ type InboundParams struct {
 	// 凭据一个不少,只是没有计数器:流量不计入任何用户的额度,也不计入
 	// 这台机器的周期用量。三种协议都走 userName 那一处,见它的注释。
 	Unmetered bool
+
+	// SeparateCounter 为真时这个入站的用户名写成「用户代码@入站 id」(billing.EntryCounterName),
+	// 计数器因此与这台机器上别的入站分开 —— 流量倍率不是 1× 的入口要按自己的倍率折算,
+	// 而 V2Ray 的用户计数器原本没有入站维度。1× 的入口(存量全部)名字一个字不变,配置逐字节相同。
+	// 为真时 ID 必须是这个入站真实的 node_inbounds.id:同步靠它找回倍率。
+	SeparateCounter bool
 
 	// Users 是这个入站上的凭据持有者。同一个用户可以同时出现在同一台机器的
 	// 多个入站里 —— V2Ray 的用户计数器没有入站维度,他的流量会合并到
@@ -796,11 +804,28 @@ func realityTLS(params InboundParams) *InboundTLS {
 // (把人从列表里去掉)、订阅全部照旧,变的只有"没有计数器"这一件事。
 // 三种协议统一走这一处:漏掉其中一种的表现是那种入口"不计流量"开了没用,
 // 而管理员看到的是一个打开的开关。
+//
+// 流量倍率不是 1× 的入口(SeparateCounter)写成「用户代码@入站 id」:计数器按入口分开,同步时拆回用户代码、
+// 按这个入口的倍率折算。不计流量优先 —— 没有名字就没有计数器,倍率无从谈起。
 func (p InboundParams) userName(u User) string {
 	if p.Unmetered {
 		return ""
 	}
+	if p.SeparateCounter {
+		return billing.EntryCounterName(u.Code, p.ID)
+	}
 	return u.Code
+}
+
+// SeparateCounterOf 判断一个已渲染的入站是不是单独计数的(流量倍率不是 1×)。
+// 判据是"有带入口后缀的用户名" —— 配置里没有别的痕迹。
+func SeparateCounterOf(in Inbound) bool {
+	for _, u := range in.Users {
+		if _, id, ok := billing.SplitEntryCounter(u.Name); ok && id > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // UnmeteredOf 判断一个已渲染的入站是不是不计流量的。
@@ -891,6 +916,10 @@ func validateParams(params NodeParams, inbounds []InboundParams) error {
 			return fmt.Errorf("入站标签 %q 出现多次", in.Tag)
 		}
 		seenTag[in.Tag] = true
+		if in.SeparateCounter && in.ID <= 0 {
+			// 单独计数的用户名里带入站 id,同步靠它找回倍率;0 会让计数器指向一个不存在的入口。
+			return fmt.Errorf("入站 %s 要单独计数(流量倍率不是 1×),但没有入站 id", in.Tag)
+		}
 
 		if err := ValidatePort(in.ListenPort, "入站 "+in.Tag+" 的监听"); err != nil {
 			return err

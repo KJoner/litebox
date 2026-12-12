@@ -82,6 +82,8 @@ type mieruInboundRequest struct {
 	Transport    string `json:"transport"`
 	Multiplexing string `json:"multiplexing"`
 	MTU          int    `json:"mtu"`
+	// TrafficRatePct 是流量倍率(百分比,100 = 1×),null:新增 1×,编辑时保持原值(迁移 0060)。
+	TrafficRatePct *int `json:"traffic_rate_pct"`
 
 	// AccessTierID 为 0:新增落到普通组,编辑时**保持原值**。
 	AccessTierID int64 `json:"access_tier_id"`
@@ -106,6 +108,7 @@ func (req mieruInboundRequest) params() node.MieruInboundParams {
 		Transport:           strings.TrimSpace(req.Transport),
 		Multiplexing:        strings.TrimSpace(req.Multiplexing),
 		MTU:                 req.MTU,
+		TrafficRatePct:      req.TrafficRatePct,
 		AccessTierID:        req.AccessTierID,
 		SortOrder:           req.SortOrder,
 		SubscriptionEnabled: req.SubscriptionEnabled,

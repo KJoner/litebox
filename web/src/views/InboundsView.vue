@@ -105,6 +105,17 @@ type RelayRow = { key: string; kind: 'nginx' | 'realm'; relay: NodeRelay; node: 
 type ExternalRow = { key: string; kind: 'external'; proxy: ExternalProxy }
 type Row = SingBoxRow | MieruRow | RelayRow | ExternalRow
 
+/**
+ * 流量倍率不是 1× 时给出「2× 流量」,否则空串。转发规则没有自己的倍率(透传的流量在落地入口上
+ * 按落地的倍率计),外部代理的流量面板不计,都不显示。
+ */
+function rowRate(r: Row): string {
+  let pct = 100
+  if (r.kind === 'singbox' && !r.inbound.unmetered) pct = r.inbound.traffic_rate_pct ?? 100
+  else if (r.kind === 'mieru') pct = r.mieru.traffic_rate_pct ?? 100
+  return pct === 100 ? '' : `${pct / 100}× 流量`
+}
+
 /** 排序键:与后端 subscription.EntryOrder 同一套字段。 */
 function orderKey(r: Row): EntryOrderKey {
   switch (r.kind) {
@@ -1039,6 +1050,7 @@ const columns = [
           <RouterLink v-else to="/external-proxies">{{ rowOwner(r) }}</RouterLink>
           · {{ rowPortText(r) }}
           · {{ rowTier(r) }}
+          <template v-if="rowRate(r)"> · <span class="lb-tabular">{{ rowRate(r) }}</span></template>
         </div>
         <div class="iv__dim">
           {{ exitText(r) }} ·
@@ -1135,7 +1147,12 @@ const columns = [
 
         <template v-else-if="column.key === 'exit'">
           <div>{{ exitText(record as Row) }}</div>
-          <div class="iv__dim">等级 {{ rowTier(record as Row) }}</div>
+          <div class="iv__dim">
+            等级 {{ rowTier(record as Row) }}
+            <template v-if="rowRate(record as Row)">
+              · <span class="lb-tabular" title="这个入口的用户流量按这个倍数计入用户额度">{{ rowRate(record as Row) }}</span>
+            </template>
+          </div>
         </template>
 
         <!-- 全局排序值:GLOBAL 方案下是一个数;旧方案下写明「机器几 · 入口几」,

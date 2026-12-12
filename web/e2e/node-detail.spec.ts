@@ -216,3 +216,24 @@ test('部署与记录 Tab:部署记录读失败给出重试,不显示「暂无�
   await expect(page.getByRole('button', { name: /重试/ }).first()).toBeVisible()
   await expect(page.getByText('暂无数据', { exact: true })).toHaveCount(0)
 })
+
+test('编辑入口:流量倍率选 2×,保存时带 traffic_rate_pct = 200', async ({ page, api }) => {
+  api.on('GET', `/api/nodes/${NODE}/addresses`, { json: { items: [] } })
+  api.on('GET', '/api/inbound-endpoints/SINGBOX/1', { json: { items: [] } })
+  api.on('PUT', '/api/inbounds/1', (req) => ({
+    json: { inbound: { ...(req.body as object), id: 1 }, needs_deploy: true, changes: ['流量倍率 ×1 → ×2'] },
+  }))
+  api.on('PUT', '/api/inbound-endpoints/SINGBOX/1', { json: { items: [] } })
+  await openEntries(page)
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+  const dialog = page.getByRole('dialog').filter({ hasText: '流量倍率' })
+  await expect(dialog).toBeVisible()
+  const presets = dialog.getByRole('group', { name: '常用倍率' })
+  await expect(presets.getByRole('button', { name: '1×', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await presets.getByRole('button', { name: '2×', exact: true }).click()
+  await expect(dialog.getByRole('spinbutton', { name: '流量倍率' })).toHaveValue('2.00')
+  await expect(dialog).toContainText('在 1× 与别的倍率之间切换要重新部署')
+  await dialog.getByRole('button', { name: /保\s*存|确\s*定|OK/ }).click()
+  await expect.poll(() => api.requests('PUT', '/api/inbounds/1').length).toBe(1)
+  expect(api.requests('PUT', '/api/inbounds/1')[0].body).toMatchObject({ traffic_rate_pct: 200 })
+})

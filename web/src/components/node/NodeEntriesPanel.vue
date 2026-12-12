@@ -189,6 +189,17 @@ const unmeteredMeta: LbStatusMeta = {
 }
 
 /**
+ * 流量倍率不是 1× 的入口标一个「×2」。它是元数据不是状态,所以用矩形 chip。
+ * 转发规则没有自己的倍率(透传过去的流量在落地入口上按落地的倍率计),不标。
+ */
+function rowRate(row: EntryRow): string {
+  let pct = 100
+  if (row.kind === 'singbox' && !row.inbound.unmetered) pct = row.inbound.traffic_rate_pct ?? 100
+  else if (row.kind === 'mieru') pct = row.mieru.traffic_rate_pct ?? 100
+  return pct === 100 ? '' : `${pct / 100}×`
+}
+
+/**
  * Mieru 入口的传输层标记,与 inboundProtocolMeta 同构。
  *
  * **显示的是【已经生效】的那一个,不是数据库里的期望值** —— 改了传输层
@@ -1560,6 +1571,9 @@ onMounted(async () => {
           <span class="nr__sb-name">{{ rowName(row) }}</span>
           <LbStatusTag :meta="familyOf(row)" />
           <LbStatusTag v-if="row.kind === 'singbox' && row.inbound.unmetered" :meta="unmeteredMeta" />
+          <span v-if="rowRate(row)" class="lb-chip lb-tabular" title="流量倍率:这个入口的用户流量按这个倍数计入用户额度">
+            {{ rowRate(row) }}
+          </span>
           <LbStatusTag v-if="row.kind === 'singbox'" :meta="protocolMeta(row.inbound)" />
           <LbStatusTag v-else-if="row.kind === 'mieru'" :meta="mieruMeta(row.mieru)" />
           <LbStatusTag v-else :meta="readyMeta[row.relay.target_ready ? 'yes' : 'no']" />
@@ -1634,6 +1648,13 @@ onMounted(async () => {
               v-if="record.kind === 'singbox' && record.inbound.unmetered"
               :meta="unmeteredMeta"
             />
+            <span
+              v-if="rowRate(record)"
+              class="lb-chip lb-tabular"
+              title="流量倍率:这个入口的用户流量按这个倍数计入用户额度"
+            >
+              {{ rowRate(record) }}
+            </span>
           </div>
           <span v-if="record.kind === 'singbox'" class="nr__tag lb-mono">
             {{ record.inbound.tag }}
