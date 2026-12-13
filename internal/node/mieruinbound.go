@@ -113,6 +113,8 @@ type MieruInbound struct {
 	// ChainTargetRelayID / ChainTargetAddr 与 sing-box 入站上的同名字段一个意思(v23.3)。
 	ChainTargetRelayID int64              `json:"chain_target_relay_id"`
 	ChainTargetAddr    chaingraph.AddrSel `json:"chain_target_addr"`
+	// ChainTargetEgressID 是认证终点为多出口入口时选的那个出口(v23.5);0 = 没选。
+	ChainTargetEgressID int64 `json:"chain_target_egress_id"`
 	// ChainCode 是这条链路在【落地入站】的流量统计里的计数器名。
 	// 凭据本身永不出现在 API 响应里。
 	ChainCode       string `json:"chain_code"`
@@ -176,7 +178,7 @@ const mieruColumns = `m.id, m.node_id, n.name, n.display_name,
 	m.egress_socks_port, m.chain_target_kind,
 	m.chain_target_inbound_id, m.chain_target_external_id,
 	m.chain_target_relay_id, m.chain_target_endpoint_id, m.chain_target_addr_mode,
-	m.chain_target_legacy_host, m.chain_target_legacy_port,
+	m.chain_target_legacy_host, m.chain_target_legacy_port, COALESCE(m.chain_target_egress_id, 0),
 	m.chain_code, m.chain_uuid_encrypted, m.chain_ss_password_encrypted,
 	m.access_tier_id, t.code, t.name, t.level,
 	m.sort_order, m.subscription_enabled, m.public_remark, m.enabled, m.restricted,
@@ -207,7 +209,7 @@ func (s *Store) scanMieruInbound(scan func(dest ...any) error) (*MieruInbound, e
 		&m.EgressSocksPort, &m.ChainTargetKind,
 		&chainInboundID, &chainExternalID,
 		&chainRelayID, &chainEndpointID, &chainAddrMode,
-		&m.ChainTargetAddr.LegacyHost, &m.ChainTargetAddr.LegacyPort,
+		&m.ChainTargetAddr.LegacyHost, &m.ChainTargetAddr.LegacyPort, &m.ChainTargetEgressID,
 		&m.ChainCode, &chainUUIDEnc, &chainSSEnc,
 		&m.AccessTierID, &m.AccessTierCode, &m.AccessTierName, &m.AccessTierLevel,
 		&m.SortOrder, &m.SubscriptionEnabled, &m.PublicRemark, &m.Enabled, &m.Restricted,

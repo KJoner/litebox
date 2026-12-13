@@ -27,6 +27,13 @@ const retryDelay = 2 * time.Second
 func dialWithRetry(
 	ctx context.Context, client *sshx.Client, probePort int, target ProbeURL,
 ) (string, int, error) {
+	return dialWithRetryAs(ctx, client, probePort, target, "", "")
+}
+
+// dialWithRetryAs 与 dialWithRetry 相同,带 SOCKS5 用户名密码(多出口拨测按它挑出口)。
+func dialWithRetryAs(
+	ctx context.Context, client *sshx.Client, probePort int, target ProbeURL, username, password string,
+) (string, int, error) {
 	var lastErr error
 	for attempt := 0; attempt < dialAttempts; attempt++ {
 		if attempt > 0 {
@@ -36,7 +43,7 @@ func dialWithRetry(
 			case <-time.After(retryDelay):
 			}
 		}
-		detail, err := dialThroughProxy(ctx, client, probePort, target)
+		detail, err := dialThroughProxyAs(ctx, client, probePort, target, username, password)
 		if err == nil {
 			return detail, attempt, nil
 		}

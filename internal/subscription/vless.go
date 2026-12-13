@@ -101,6 +101,11 @@ type PhysicalNode struct {
 	// 作为回落使用(还在用旧字段的测试、以及理论上没配地址的入口)。
 	// 生产上 Service.nodesFor 一定会带至少一条(迁移保证)。
 	Endpoints []Endpoint
+
+	// MultiEgress 为真时这个入口在节点上以多出口在跑(deployed_egress_mode = MULTI),
+	// 每条地址按 Egresses 展开;一个生效的出口都没有时它在订阅里一条都没有 —— 那时节点上任何凭据都会被拒。
+	MultiEgress bool
+	Egresses    []EgressRef
 }
 
 // Expand 把一条物理节点展开成订阅里的一到两个条目。
@@ -115,6 +120,11 @@ type PhysicalNode struct {
 // 之后管理员改了 IPv4 公网端口,IPv6 条目会自动跟着变。
 // 写库时就固化成当时的值,改完 IPv4 端口 IPv6 会停在旧端口上,而且不报任何错。
 func (p PhysicalNode) Expand() []Node {
+	if p.MultiEgress {
+		single := p
+		single.MultiEgress, single.Egresses = false, nil
+		return expandEgresses(single.Expand(), p.Order.ID, p.DisplayName, p.Egresses)
+	}
 	base := Node{
 		Order:            p.Order,
 		Port:             p.Port,

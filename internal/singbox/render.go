@@ -89,6 +89,13 @@ type User struct {
 	// SnellUserKey 是这个用户在 Snell 入站上的身份凭据,原样下发 ——
 	// 与 SSPassword 不同,它不参与任何拼接,也不按什么长度截取。
 	SnellUserKey string
+
+	// Link 表示这是一条链路凭据(chain_xxxxxx:别的机器链到这个入站用的那一份),不是真实用户。
+	// 只在多出口入站上有区别:真实用户按每个出口派生一份凭据,链路凭据原样只出现一次、
+	// 去它的发起方选定的那个出口(EgressID)。EgressID 为 0 或不在启用的出口里时不渲染 ——
+	// 没有去向的凭据留在多出口入站上只会被兜底规则拒绝,不如不给。
+	Link     bool
+	EgressID int64
 }
 
 // InboundParams 是一个入站的渲染参数。
@@ -165,6 +172,12 @@ type InboundParams struct {
 	// 它不进订阅:订阅里这个入站还是原来那一条,客户端根本不知道
 	// 它后面还有一跳。
 	Chain *ChainOutbound
+
+	// MultiEgress 为真时这个入站是多出口的(v23.5):Chain 必须为 nil,去向由 Egresses 给出,
+	// 每个真实用户在每个出口上各有一份派生凭据,按认证身份分流,没匹配上的一律拒绝。见 egress.go。
+	MultiEgress bool
+	// Egresses 只含【启用的】出口。为空时这个入站谁都连不上(兜底规则拒绝一切),而不是退回直连。
+	Egresses []EgressParams
 }
 
 // SharedCredential 表示这个入站的凭据是**全体共用**的,与用户列表无关。
@@ -288,8 +301,14 @@ func Render(params NodeParams) (Config, error) {
 	statsInbounds := make([]string, 0, len(inbounds))
 	seenUser := make(map[string]bool)
 	statsUsers := make([]string, 0)
+	plans := make(map[string][]userEntry, len(inbounds))
 	for _, in := range inbounds {
-		built, err := buildInbound(in, params.MemTotalMB)
+		plan, err := planUsers(in)
+		if err != nil {
+			return Config{}, err
+		}
+		plans[in.Tag] = plan
+		built, err := buildInbound(in, plan, params.MemTotalMB)
 		if err != nil {
 			return Config{}, err
 		}
@@ -300,8 +319,9 @@ func Render(params NodeParams) (Config, error) {
 		// 但会让这份配置看起来像是有两个同名用户。
 		// 不计流量入口上的用户没有名字,自然也不进白名单 —— 同一个人
 		// 在别的计量入口上有名字的话,由那一份把他带进去。
+		// 不计流量的多出口入口上名字带只用于路由的前缀:它要靠名字分流,但不该有计数器。
 		for _, u := range built.Users {
-			if u.Name == "" || seenUser[u.Name] {
+			if u.Name == "" || IsRouteOnlyName(u.Name) || seenUser[u.Name] {
 				continue
 			}
 			seenUser[u.Name] = true
@@ -329,7 +349,7 @@ func Render(params NodeParams) (Config, error) {
 	// 渲染出字节一致的配置,而并集的顺序取决于入站的先后,必须再排一次。
 	sort.Strings(statsUsers)
 
-	outbounds, route, err := buildOutbounds(inbounds, egress)
+	outbounds, route, err := buildOutbounds(inbounds, plans, egress)
 	if err != nil {
 		return Config{}, err
 	}
@@ -395,11 +415,22 @@ func normalizeInbounds(in []InboundParams) []InboundParams {
 // 刻意不为「只有一条链路」保留旧形状 —— 两种形状意味着断言要分两条路走,
 // 而这是全项目唯一一条错了不会有任何报错的不变量。
 func buildOutbounds(
-	inbounds []InboundParams, egress []MieruEgressParams,
+	inbounds []InboundParams, plans map[string][]userEntry, egress []MieruEgressParams,
 ) ([]Outbound, *RouteConfig, error) {
 	outs := []Outbound{{Type: "direct", Tag: OutboundTag}}
 	var rules []RouteRule
+	// 多出口的出站按 tag 去重:同一台机器上几个入口都引用同一个外部代理时只生成一份。
+	built := map[string]Outbound{OutboundTag: outs[0]}
 	for _, in := range inbounds {
+		if in.MultiEgress {
+			r, extra, err := buildEgressRoutes(in, plans[in.Tag], built)
+			if err != nil {
+				return nil, nil, err
+			}
+			outs = append(outs, extra...)
+			rules = append(rules, r...)
+			continue
+		}
 		if in.Chain == nil {
 			continue
 		}
@@ -532,18 +563,62 @@ var ErrChainNotRouted = errors.New("链式出站没有被路由规则指向")
 // 那虽然不静默,但错误信息落在部署失败上,查起来一样绕。
 func AssertChainRouted(cfg Config) error {
 	chainOuts := make(map[string]bool)
+	egressOuts := make(map[string]bool)
 	allOuts := make(map[string]bool)
 	for _, out := range cfg.Outbounds {
 		allOuts[out.Tag] = true
-		if strings.HasPrefix(out.Tag, ChainOutboundPrefix) ||
-			strings.HasPrefix(out.Tag, MieruChainPrefix) {
+		switch {
+		case strings.HasPrefix(out.Tag, ChainOutboundPrefix), strings.HasPrefix(out.Tag, MieruChainPrefix):
 			chainOuts[out.Tag] = true
+		case strings.HasPrefix(out.Tag, EgressOutboundPrefix):
+			egressOuts[out.Tag] = true
 		}
 	}
 
 	routed := make(map[string]string)
+	// 多出口入站(v23.5):认证身份 → 出站,以及兜底拒绝规则与最后一条出口规则的位置。
+	authRoutes := make(map[string]map[string]string)
+	rejectAt := make(map[string]int)
+	lastAuthAt := make(map[string]int)
+	usedEgress := make(map[string]bool)
 	if cfg.Route != nil {
-		for _, rule := range cfg.Route.Rules {
+		for idx, rule := range cfg.Route.Rules {
+			switch {
+			case rule.Action != "":
+				if rule.Action != RouteActionReject || rule.Outbound != "" || len(rule.AuthUser) > 0 {
+					return fmt.Errorf("%w:规则动作 %q 不认识(只有多出口入站的兜底 reject)",
+						ErrChainNotRouted, rule.Action)
+				}
+				for _, in := range rule.Inbound {
+					if _, dup := rejectAt[in]; dup {
+						return fmt.Errorf("%w:入站 %q 有两条兜底拒绝规则", ErrChainNotRouted, in)
+					}
+					rejectAt[in] = idx
+				}
+				continue
+			case len(rule.AuthUser) > 0:
+				if !allOuts[rule.Outbound] {
+					return fmt.Errorf("%w:规则指向出站 %q,但配置里没有这个出站",
+						ErrChainNotRouted, rule.Outbound)
+				}
+				usedEgress[rule.Outbound] = true
+				for _, in := range rule.Inbound {
+					m := authRoutes[in]
+					if m == nil {
+						m = make(map[string]string)
+						authRoutes[in] = m
+					}
+					for _, name := range rule.AuthUser {
+						if prev, dup := m[name]; dup {
+							return fmt.Errorf("%w:入站 %q 的用户 %q 被两条规则认领(%q 与 %q)",
+								ErrChainNotRouted, in, name, prev, rule.Outbound)
+						}
+						m[name] = rule.Outbound
+					}
+					lastAuthAt[in] = idx
+				}
+				continue
+			}
 			for _, in := range rule.Inbound {
 				if prev, dup := routed[in]; dup {
 					return fmt.Errorf("%w:入站 %q 被两条规则指向(%q 与 %q)",
@@ -559,6 +634,15 @@ func AssertChainRouted(cfg Config) error {
 	}
 
 	for _, in := range cfg.Inbounds {
+		_, hasReject := rejectAt[in.Tag]
+		if MultiEgressOf(in) || authRoutes[in.Tag] != nil || hasReject {
+			if err := assertEgressRouted(in, authRoutes[in.Tag], rejectAt, lastAuthAt, routed, chainOuts); err != nil {
+				return err
+			}
+			delete(authRoutes, in.Tag)
+			delete(rejectAt, in.Tag)
+			continue
+		}
 		want := chainTagForInbound(in.Tag)
 		has, got := chainOuts[want], routed[in.Tag]
 		switch {
@@ -581,6 +665,17 @@ func AssertChainRouted(cfg Config) error {
 	for in, out := range routed {
 		return fmt.Errorf("%w:规则把不存在的入站 %q 指向 %q", ErrChainNotRouted, in, out)
 	}
+	for in := range authRoutes {
+		return fmt.Errorf("%w:规则按认证身份分流不存在的入站 %q", ErrChainNotRouted, in)
+	}
+	for in := range rejectAt {
+		return fmt.Errorf("%w:兜底拒绝规则指向不存在的入站 %q", ErrChainNotRouted, in)
+	}
+	for tag := range egressOuts {
+		if !usedEgress[tag] {
+			return fmt.Errorf("%w:出口出站 %q 没有任何规则指向", ErrChainNotRouted, tag)
+		}
+	}
 
 	// 有规则就必须有显式 final;没有链式出站就不该有 route 段 ——
 	// 后者是直连节点与 V7 之前逐字节相同的前提。
@@ -593,6 +688,52 @@ func AssertChainRouted(cfg Config) error {
 	if !allOuts[cfg.Route.Final] {
 		return fmt.Errorf("%w:route.final 是 %q,但配置里没有这个出站",
 			ErrChainNotRouted, orNone(cfg.Route.Final))
+	}
+	return nil
+}
+
+// assertEgressRouted 断言一个多出口入站的路由是闭合的:
+//
+//   - 有一条兜底拒绝规则,而且排在它全部出口规则之后(sing-box 按顺序匹配,排在前面就什么都拒了);
+//   - 没有固定的链式规则或链式出站(两种模式只能有一种);
+//   - 入站上的每一个用户名恰好被一条出口规则认领,规则里的每一个名字都是这个入站的用户。
+//
+// 少认领一个名字的后果是那个人的连接被兜底拒绝 —— 响亮;但规则里多一个不存在的名字说明两边不是
+// 同一处生成的,而那正是分叉的开始。没有兜底规则的后果最坏:没被认领的连接落到 final(direct),
+// 从入口机自己的 IP 出去,没有任何一层报错。
+func assertEgressRouted(in Inbound, auth map[string]string, rejectAt, lastAuthAt map[string]int,
+	routed map[string]string, chainOuts map[string]bool) error {
+	reject, ok := rejectAt[in.Tag]
+	if !ok {
+		return fmt.Errorf("%w:多出口入站 %q 缺少兜底拒绝规则 —— 没被认领的连接会从 direct 出去",
+			ErrChainNotRouted, in.Tag)
+	}
+	if last, any := lastAuthAt[in.Tag]; any && last > reject {
+		return fmt.Errorf("%w:多出口入站 %q 的兜底拒绝规则排在出口规则前面", ErrChainNotRouted, in.Tag)
+	}
+	if got := routed[in.Tag]; got != "" {
+		return fmt.Errorf("%w:多出口入站 %q 还被一条固定规则指向 %q", ErrChainNotRouted, in.Tag, got)
+	}
+	if chainOuts[chainTagForInbound(in.Tag)] {
+		return fmt.Errorf("%w:多出口入站 %q 还有固定的链式出站", ErrChainNotRouted, in.Tag)
+	}
+	users := make(map[string]bool, len(in.Users))
+	for _, u := range in.Users {
+		if u.Name == "" {
+			return fmt.Errorf("%w:多出口入站 %q 上有没有名字的用户,分不出他去哪个出口",
+				ErrChainNotRouted, in.Tag)
+		}
+		users[u.Name] = true
+		if _, claimed := auth[u.Name]; !claimed {
+			return fmt.Errorf("%w:多出口入站 %q 的用户 %q 没有被任何出口规则认领",
+				ErrChainNotRouted, in.Tag, u.Name)
+		}
+	}
+	for name := range auth {
+		if !users[name] {
+			return fmt.Errorf("%w:多出口入站 %q 的出口规则里有不存在的用户 %q",
+				ErrChainNotRouted, in.Tag, name)
+		}
 	}
 	return nil
 }
@@ -631,12 +772,10 @@ func UDPTimeoutFor(memMB int) string {
 	}
 }
 
-func buildInbound(params InboundParams, memTotalMB int) (Inbound, error) {
-	// 按用户代码排序,保证同一组用户始终渲染出字节一致的配置,
-	// 否则配置哈希会因 map 遍历顺序变化而抖动,diff 也不可读。
-	users := make([]User, len(params.Users))
-	copy(users, params.Users)
-	sort.Slice(users, func(i, j int) bool { return users[i].Code < users[j].Code })
+// buildInbound 渲染一个入站。plan 是 planUsers 给出的用户行(已按用户代码排好序 ——
+// 同一组用户始终渲染出字节一致的配置,否则配置哈希会因 map 遍历顺序变化而抖动,diff 也不可读),
+// 名字与凭据都取自它:多出口入站上每行是一份派生凭据,固定出口入站上就是用户本人那一份。
+func buildInbound(params InboundParams, plan []userEntry, memTotalMB int) (Inbound, error) {
 
 	base := Inbound{
 		Tag:        params.Tag,
@@ -670,7 +809,7 @@ func buildInbound(params InboundParams, memTotalMB int) (Inbound, error) {
 					"共享模式唯一的理由是让 mihomo 能用,而它对 v6 是整份配置拒绝",
 					ErrSnellSharedVersion, params.Tag, version)
 			}
-		} else if len(users) == 0 {
+		} else if len(plan) == 0 {
 			return Inbound{}, fmt.Errorf("%w(%s):"+
 				"渲染成空列表会让它退回单用户模式,那时 psk 就是唯一凭据,"+
 				"而 psk 在每个用户的客户端配置里。"+
@@ -707,11 +846,12 @@ func buildInbound(params InboundParams, memTotalMB int) (Inbound, error) {
 		// 共享模式下 users 渲染成空数组而不是整项不写:两种写法 sing-box
 		// 都当单用户处理(实测),而空数组在配置里是**看得见的事实** ——
 		// 读配置的人一眼看到"这个入口没有逐用户凭据",不必去猜是不是漏了。
-		base.Users = make([]InboundUser, 0, len(users))
+		base.Users = make([]InboundUser, 0, len(plan))
 		if !params.SnellSharedPSK {
-			for _, u := range users {
+			for _, ue := range plan {
+				u := ue.User
 				base.Users = append(base.Users, InboundUser{
-					Name: params.userName(u), UserKey: u.SnellUserKey,
+					Name: ue.Name, UserKey: u.SnellUserKey,
 				})
 			}
 		}
@@ -721,9 +861,10 @@ func buildInbound(params InboundParams, memTotalMB int) (Inbound, error) {
 		// Trojan 的 password 就是用户的 UUID,没有 flow。
 		base.Type = "trojan"
 		base.TLS = realityTLS(params)
-		base.Users = make([]InboundUser, 0, len(users))
-		for _, u := range users {
-			base.Users = append(base.Users, InboundUser{Name: params.userName(u), Password: u.UUID})
+		base.Users = make([]InboundUser, 0, len(plan))
+		for _, ue := range plan {
+			u := ue.User
+			base.Users = append(base.Users, InboundUser{Name: ue.Name, Password: u.UUID})
 		}
 
 	case ProtocolShadowsocks:
@@ -737,15 +878,16 @@ func buildInbound(params InboundParams, memTotalMB int) (Inbound, error) {
 				return Inbound{}, fmt.Errorf("入站 %s 的密钥: %w", params.Tag, err)
 			}
 			base.Password = idle
-			base.Users = make([]InboundUser, 0, len(users))
-			for _, u := range users {
+			base.Users = make([]InboundUser, 0, len(plan))
+			for _, ue := range plan {
+				u := ue.User
 				// 写进 users[].password 的就是客户端拿到的那一串 —— 取自同一个函数,
 				// 而不是在这里认定"传统 AEAD 的 password 就是用户密钥"再写一遍。
 				password, err := SSClientPassword(params.SSPassword, u.SSPassword, params.SSMethod)
 				if err != nil {
 					return Inbound{}, fmt.Errorf("用户 %s 的%w", u.Code, err)
 				}
-				base.Users = append(base.Users, InboundUser{Name: params.userName(u), Password: password})
+				base.Users = append(base.Users, InboundUser{Name: ue.Name, Password: password})
 			}
 			break
 		}
@@ -754,22 +896,24 @@ func buildInbound(params InboundParams, memTotalMB int) (Inbound, error) {
 			return Inbound{}, fmt.Errorf("入站 %s 的密钥: %w", params.Tag, err)
 		}
 		base.Password = serverKey
-		base.Users = make([]InboundUser, 0, len(users))
-		for _, u := range users {
+		base.Users = make([]InboundUser, 0, len(plan))
+		for _, ue := range plan {
+			u := ue.User
 			userKey, err := SSKeyFor(u.SSPassword, params.SSMethod)
 			if err != nil {
 				return Inbound{}, fmt.Errorf("用户 %s 的密钥: %w", u.Code, err)
 			}
-			base.Users = append(base.Users, InboundUser{Name: params.userName(u), Password: userKey})
+			base.Users = append(base.Users, InboundUser{Name: ue.Name, Password: userKey})
 		}
 
 	default:
 		base.Type = "vless"
 		base.TLS = realityTLS(params)
-		base.Users = make([]InboundUser, 0, len(users))
-		for _, u := range users {
+		base.Users = make([]InboundUser, 0, len(plan))
+		for _, ue := range plan {
+			u := ue.User
 			base.Users = append(base.Users, InboundUser{
-				Name: params.userName(u),
+				Name: ue.Name,
 				UUID: u.UUID,
 				Flow: FlowVision,
 			})
@@ -830,7 +974,7 @@ func SeparateCounterOf(in Inbound) bool {
 
 // UnmeteredOf 判断一个已渲染的入站是不是不计流量的。
 //
-// 判据是"有用户而且每一个都没有名字" —— 配置里没有别的痕迹。
+// 判据是"有用户而且每一个都没有名字"(多出口入口上是"名字只用于路由")—— 配置里没有别的痕迹。
 // 空用户列表不算(那是共享 Snell 或者没有用户,两者都另有判据),
 // 一个有名字的都算计量:不计流量的入口不会渲染出任何名字。
 func UnmeteredOf(in Inbound) bool {
@@ -838,7 +982,7 @@ func UnmeteredOf(in Inbound) bool {
 		return false
 	}
 	for _, u := range in.Users {
-		if u.Name != "" {
+		if u.Name != "" && !IsRouteOnlyName(u.Name) {
 			return false
 		}
 	}
@@ -868,7 +1012,8 @@ func AssertStatsConsistent(cfg Config) error {
 		for _, u := range in.Users {
 			// 没有名字的用户(不计流量的入口)本来就没有计数器,
 			// 白名单里不该有它 —— 有的话反而说明两边不是同一处生成的。
-			if u.Name == "" {
+			// 不计流量的多出口入口上名字只用于路由,同理。
+			if u.Name == "" || IsRouteOnlyName(u.Name) {
 				continue
 			}
 			inbound[u.Name] = true
@@ -944,6 +1089,12 @@ func validateParams(params NodeParams, inbounds []InboundParams) error {
 }
 
 func validateInbound(in InboundParams) error {
+	if err := validateEgresses(in); err != nil {
+		return err
+	}
+	// 同一个链路代码可以出现多行(多出口入口上各选一个出口,或经两条路认证到这里),
+	// 它们是同一份基础凭据:只拿第一行去查格式与重复,其余行的凭据在多出口上是派生的、互不相同。
+	in.Users = firstLinkRows(in.Users)
 	// 协议分派。两边互不校验对方的字段 —— SS 入站上 REALITY 那几列
 	// 本来就是空的,拿 VLESS 的规矩去量它会让一个正常入站保存不了。
 	switch in.Protocol {
@@ -1133,4 +1284,20 @@ func buildMieruEgressInbound(e MieruEgressParams) (Inbound, error) {
 		// 而 sing-box 对 null 与 [] 的处理未必一样 —— 这一条不值得赌。
 		Users: []InboundUser{},
 	}, nil
+}
+
+// firstLinkRows 去掉同一个链路代码的重复行(保留第一行)。
+func firstLinkRows(users []User) []User {
+	out := make([]User, 0, len(users))
+	seen := make(map[string]bool)
+	for _, u := range users {
+		if u.Link {
+			if seen[u.Code] {
+				continue
+			}
+			seen[u.Code] = true
+		}
+		out = append(out, u)
+	}
+	return out
 }

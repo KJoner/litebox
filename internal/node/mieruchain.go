@@ -109,21 +109,21 @@ func (s *Store) SetMieruChainTarget(ctx context.Context, mieruID int64, hop Next
 			UPDATE node_mieru_inbounds
 			   SET chain_target_kind = ?, chain_target_inbound_id = ?, chain_target_external_id = ?,
 			       chain_target_relay_id = ?, chain_target_endpoint_id = ?, chain_target_addr_mode = ?,
-			       chain_target_legacy_host = ?, chain_target_legacy_port = ?,
+			       chain_target_legacy_host = ?, chain_target_legacy_port = ?, chain_target_egress_id = ?,
 			       egress_socks_port = ?, chain_code = ?,
 			       chain_uuid_encrypted = ?, chain_ss_password_encrypted = ?, updated_at = ?
 			 WHERE id = ?`,
-			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort,
+			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort, c.egress,
 			socksPort, code, uuidEnc, ssEnc, now, mieruID)
 	} else {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE node_mieru_inbounds
 			   SET chain_target_kind = ?, chain_target_inbound_id = ?, chain_target_external_id = ?,
 			       chain_target_relay_id = ?, chain_target_endpoint_id = ?, chain_target_addr_mode = ?,
-			       chain_target_legacy_host = ?, chain_target_legacy_port = ?,
+			       chain_target_legacy_host = ?, chain_target_legacy_port = ?, chain_target_egress_id = ?,
 			       egress_socks_port = ?, updated_at = ?
 			 WHERE id = ?`,
-			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort,
+			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort, c.egress,
 			socksPort, now, mieruID)
 	}
 	if err != nil {
@@ -133,7 +133,8 @@ func (s *Store) SetMieruChainTarget(ctx context.Context, mieruID int64, hop Next
 	if err != nil {
 		return err
 	}
-	if err := noteAuthChange(ctx, tx, chaingraph.KindMieru, mieruID, src.NodeID, code, oldLanding, newLanding); err != nil {
+	if err := noteAuthChange(ctx, tx, chaingraph.KindMieru, mieruID, src.NodeID, code,
+		oldLanding, pinOf(src.Next), newLanding, pinOf(next)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -166,12 +167,13 @@ func (s *Store) ClearMieruChain(ctx context.Context, mieruID int64) error {
 		   SET chain_target_kind = '', chain_target_inbound_id = NULL,
 		       chain_target_external_id = NULL, chain_target_relay_id = NULL, chain_target_endpoint_id = NULL,
 		       chain_target_addr_mode = '', chain_target_legacy_host = '', chain_target_legacy_port = 0,
-		       egress_socks_port = 0, updated_at = ?
+		       chain_target_egress_id = NULL, egress_socks_port = 0, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		time.Now().UTC().Format(time.RFC3339), mieruID); err != nil {
 		return err
 	}
-	if err := noteAuthChange(ctx, tx, chaingraph.KindMieru, mieruID, src.NodeID, src.ChainCode, oldLanding, 0); err != nil {
+	if err := noteAuthChange(ctx, tx, chaingraph.KindMieru, mieruID, src.NodeID, src.ChainCode,
+		oldLanding, pinOf(src.Next), 0, 0); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -289,11 +291,13 @@ func (s *Store) ResolveMieruChain(
 func hopOfMieru(m *MieruInbound) *chaingraph.Hop {
 	switch ChainTargetKind(m.ChainTargetKind) {
 	case ChainTargetInbound:
-		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: m.ChainTargetInboundID}, Addr: m.ChainTargetAddr}
+		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: m.ChainTargetInboundID},
+			Addr: m.ChainTargetAddr, Egress: m.ChainTargetEgressID}
 	case ChainTargetExternal:
 		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindExternal, ID: m.ChainTargetExternalID}}
 	case ChainTargetRelay:
-		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindNginx, ID: m.ChainTargetRelayID}, Addr: m.ChainTargetAddr}
+		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindNginx, ID: m.ChainTargetRelayID},
+			Addr: m.ChainTargetAddr, Egress: m.ChainTargetEgressID}
 	}
 	return nil
 }

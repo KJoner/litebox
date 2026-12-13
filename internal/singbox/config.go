@@ -37,8 +37,8 @@ type Config struct {
 // 存在的意义,而不是"多出口分流"那种按目标地址拆流量的功能(仍然不做:
 // 它需要"哪些流量走哪条"的归属规则,会把统计变成另一个问题)。
 //
-// **规则永远只按 inbound 匹配。** 加入任何按域名/IP 的条件,都会让
-// "这个入站的流量到底从哪里出去"变成一个要看具体请求才知道的问题,
+// **规则永远只按 inbound 匹配**(多出口入口再加上认证身份 auth_user)。加入任何按域名/IP 的条件,
+// 都会让"这个入站的流量到底从哪里出去"变成一个要看具体请求才知道的问题,
 // 而管理员在界面上看到的是一行「出口:某某落地」。
 type RouteConfig struct {
 	// Rules 为空时整个 route 段不该存在(渲染侧保证),所以带 omitempty
@@ -51,10 +51,19 @@ type RouteConfig struct {
 }
 
 // RouteRule 是一条按入站分派的路由规则。
+//
+// AuthUser 只在多出口入口上出现(v23.5):同一个入站上的用户按认证身份分到各自的出口。
+// Action 只有一个取值 reject —— 多出口入口最后那条「谁都没匹配上就拒绝」,那时没有 outbound。
+// 两项都 omitempty,而且排在 inbound 与 outbound 之间:存量规则渲染出来逐字节不变。
 type RouteRule struct {
 	Inbound  []string `json:"inbound"`
-	Outbound string   `json:"outbound"`
+	AuthUser []string `json:"auth_user,omitempty"`
+	Outbound string   `json:"outbound,omitempty"`
+	Action   string   `json:"action,omitempty"`
 }
+
+// RouteActionReject 是多出口入口兜底那条规则的动作。
+const RouteActionReject = "reject"
 
 type LogConfig struct {
 	Level     string `json:"level"`
@@ -190,6 +199,10 @@ type Outbound struct {
 
 	Server     string `json:"server,omitempty"`
 	ServerPort int    `json:"server_port,omitempty"`
+
+	// SOCKS 专有(外部代理,v23.5)。密码复用下面的 Password。全部 omitempty:别的出站一个字节不变。
+	Version  string `json:"version,omitempty"`
+	Username string `json:"username,omitempty"`
 
 	// VLESS 专有。
 	UUID string `json:"uuid,omitempty"`

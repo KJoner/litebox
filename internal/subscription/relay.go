@@ -57,6 +57,8 @@ type PhysicalRelay struct {
 
 // RelayNodeLanding 是落地为自建节点时的协议参数。
 type RelayNodeLanding struct {
+	// InboundID 是落地入站 id。多出口落地(v23.5)按它派生凭据。
+	InboundID        int64
 	Protocol         singbox.Protocol
 	TCPFastOpen      bool
 	RealityDest      string
@@ -64,6 +66,11 @@ type RelayNodeLanding struct {
 	RealityShortID   string
 	SSMethod         singbox.SSMethod
 	SSServerKey      string
+	// MultiEgress 为真时落地以多出口在跑:这条转发线路按落地已生效的出口展开,每个出口一条。
+	MultiEgress bool
+	Egresses    []EgressRef
+	// Egress 是展开之后这一条对应的出口(派生凭据用);展开之前为 nil。
+	Egress *EgressCred
 }
 
 // RelayExternalLanding 是落地为外部代理时的参数。
@@ -86,6 +93,26 @@ type RelayExternalLanding struct {
 // 两个条目共用同一条 nginx 转发、同一份落地凭据,拆成两行会带来
 // 第二套配置与第二串部署记录,而机器只有一台。
 func (p PhysicalRelay) Expand() []PhysicalRelay {
+	if p.Node != nil && p.Node.MultiEgress {
+		single := p
+		landing := *p.Node
+		landing.MultiEgress, landing.Egresses = false, nil
+		single.Node = &landing
+		base := single.Expand()
+		out := make([]PhysicalRelay, 0, len(base)*len(p.Node.Egresses))
+		for _, e := range p.Node.Egresses {
+			for _, b := range base {
+				r := b
+				l := *b.Node
+				l.Egress = &EgressCred{InboundID: p.Node.InboundID, Seed: e.Seed}
+				r.Node = &l
+				r.DisplayName = EgressEntryName(b.DisplayName, p.DisplayName, e)
+				r.Order.EgressSort, r.Order.EgressID = e.Sort, e.ID
+				out = append(out, r)
+			}
+		}
+		return out
+	}
 	if len(p.Endpoints) > 0 {
 		out := make([]PhysicalRelay, 0, len(p.Endpoints))
 		for _, e := range p.Endpoints {
@@ -160,6 +187,7 @@ func EntryForRelay(cred Credentials, r PhysicalRelay) (Entry, error) {
 			RealityShortID:   r.Node.RealityShortID,
 			SSMethod:         r.Node.SSMethod,
 			SSServerKey:      r.Node.SSServerKey,
+			Egress:           r.Node.Egress,
 		})
 	case r.External != nil:
 		params := r.External.Params

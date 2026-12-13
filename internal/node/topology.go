@@ -125,6 +125,18 @@ type TopoEntry struct {
 	// SortOrder 是它在入口管理里的排序号,画布同层内按它稳定排序(不改任何业务排序)。
 	SortOrder int      `json:"sort_order"`
 	Problems  []string `json:"problems"`
+	// Egresses 只在多出口入口(v23.5)上有:它的出口列表。此时 Egress 是 MULTI,每个非直连出口画一条边。
+	Egresses []TopoEgress `json:"egresses,omitempty"`
+}
+
+// TopoEgress 是多出口入口的一个出口(给画布与下一跳选择器用,不含凭据)。
+type TopoEgress struct {
+	ID       int64  `json:"id"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	Target   string `json:"target,omitempty"`
+	Enabled  bool   `json:"enabled"`
+	Deployed bool   `json:"deployed"`
 }
 
 // TopoEdge 是一条配置关系:From 把下一跳指向 To。
@@ -133,7 +145,10 @@ type TopoEdge struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 	// Kind 是 PROXY(代理出站:sing-box 链式、Mieru 出口)或 FORWARD(透明转发)。
-	Kind       string `json:"kind"`
+	Kind string `json:"kind"`
+	// EgressID 非 0 表示这是多出口入口的一个出口画出来的边(v23.5),Label 是那个出口的名字。
+	EgressID   int64  `json:"egress_id,omitempty"`
+	Label      string `json:"label,omitempty"`
 	EndpointID int64  `json:"endpoint_id,omitempty"`
 	AddrMode   string `json:"addr_mode,omitempty"`
 	Dial       string `json:"dial,omitempty"`
@@ -350,6 +365,16 @@ func (s *Service) Topology(ctx context.Context) (*TopologySnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	var multiIDs []int64
+	for _, in := range inbounds {
+		if in.EgressMode == singbox.EgressMulti {
+			multiIDs = append(multiIDs, in.ID)
+		}
+	}
+	egressesByInbound, err := s.store.EgressesForInbounds(ctx, multiIDs)
+	if err != nil {
+		return nil, err
+	}
 	for _, in := range inbounds {
 		n := hostByID[in.NodeID]
 		if n == nil {
@@ -372,6 +397,20 @@ func (s *Service) Topology(ctx context.Context) (*TopologySnapshot, error) {
 		e.Endpoints = endpointsFor(chaingraph.KindSingBox, in.ID, n.Host, in.ListenPort, in.PublicPort, 0)
 		if hop := hopOfInbound(in); hop != nil {
 			e.Next = &TopoNext{Target: topoTargetKey(hop), EndpointID: hop.Addr.EndpointID, AddrMode: string(hop.Addr.Mode)}
+		}
+		if in.EgressMode == singbox.EgressMulti {
+			for _, eg := range egressesByInbound[in.ID] {
+				te := TopoEgress{ID: eg.ID, Kind: string(eg.Kind), Name: eg.DisplayName, Enabled: eg.Enabled, Deployed: eg.Deployed}
+				if te.Name == "" {
+					te.Name = eg.TargetName
+				}
+				if eg.Kind == EgressExternal {
+					te.Target = chaingraph.Ref{Kind: chaingraph.KindExternal, ID: eg.TargetExternalID}.Key()
+				} else if h := egressHopOf(eg); h != nil {
+					te.Target = topoTargetKey(h)
+				}
+				e.Egresses = append(e.Egresses, te)
+			}
 		}
 		addEntry(e)
 	}
@@ -492,6 +531,24 @@ func (s *Service) Topology(ctx context.Context) (*TopologySnapshot, error) {
 	// 边:按存下来的下一跳画,地址按选定的那一条解析(与渲染同一个规则)。
 	for _, key := range order {
 		e := entries[key]
+		if len(e.Egresses) > 0 {
+			// 多出口入口:每个启用的非直连出口一条边。环在保存时由 chaingraph 判,这里只画。
+			e.Egress = "MULTI"
+			for _, eg := range e.Egresses {
+				if !eg.Enabled || eg.Target == "" {
+					continue
+				}
+				edge := TopoEdge{ID: "eg:" + strconv.FormatInt(eg.ID, 10), From: e.Key, To: eg.Target, Kind: "PROXY",
+					State: "OK", EgressID: eg.ID, Label: eg.Name}
+				if target := entries[eg.Target]; target != nil {
+					target.Referenced++
+				} else {
+					edge.State, edge.Problem = "BROKEN", "出口指向的入口已删除或不存在"
+				}
+				snap.Edges = append(snap.Edges, edge)
+			}
+			continue
+		}
 		if e.Next == nil {
 			if e.Kind == "EXTERNAL" {
 				continue
@@ -576,6 +633,10 @@ func (s *Service) Topology(ctx context.Context) (*TopologySnapshot, error) {
 	// 环:沿下一跳走(内存里,有访问集合),回到起点的那一圈每条边都标出来。
 	next := map[string]string{}
 	for _, ed := range snap.Edges {
+		// 多出口入口的出口边不参与这里的单链环检测:同一个入口有好几条出边,环在保存时由 chaingraph 按选定的出口判。
+		if ed.EgressID != 0 {
+			continue
+		}
 		next[ed.From] = ed.To
 	}
 	inLoop := map[string]bool{}

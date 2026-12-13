@@ -54,6 +54,11 @@ func EntryForExternal(p ExternalProxy) (Entry, error) {
 	if !p.Protocol.Supported() {
 		return Entry{}, fmt.Errorf("不支持的外部代理协议 %q", p.Protocol)
 	}
+	// SOCKS5 只当出口,绝不进订阅:它的认证是明文的上游账号。保存时就拦住了开订阅,这里再拦一次 ——
+	// 库里出现这样一行(手工改库、旧版本写入)时宁可少一条,也不能把账号发出去。
+	if !p.Protocol.SubscribableAsEntry() {
+		return Entry{}, fmt.Errorf("%w:%s 只能当出口", externalproxy.ErrNotSubscribable, p.Protocol.Label())
+	}
 
 	uri := p.RawURI
 	switch {

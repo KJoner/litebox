@@ -129,3 +129,38 @@ func TestMieruSyncAppliesEntryTrafficRate(t *testing.T) {
 		t.Errorf("3× 的 Mieru 入口差额 = %d/%d,期望 200/2000", adjUp, adjDown)
 	}
 }
+
+// 多出口入口(v23.5):同一个用户在一个入口上每个出口一份计数器(「用户代码@入口#出口」),
+// 全部拆回用户代码入账、倍率取那个入口的;同一个入口的几个出口各用一个 batch,不撞唯一索引。
+func TestSyncAggregatesMultiEgressCounters(t *testing.T) {
+	env := newTestEnv(t)
+	code := env.mkUser(t, "用户", 0)
+	multi := env.addInbound(t, "in-m", 8443, 100)
+	half := env.addInbound(t, "in-h", 9443, 50)
+	now := time.Now()
+	env.sampler.set(now, 60, counters(
+		billing.EgressCounterName(code, multi, 1), v2rayapi.Downlink, 1000,
+		billing.EgressCounterName(code, multi, 2), v2rayapi.Downlink, 2000,
+		billing.EgressCounterName(code, multi, 3), v2rayapi.Uplink, 300,
+		billing.EgressCounterName(code, half, 7), v2rayapi.Downlink, 1000,
+		billing.EgressCounterName(code, half, 8), v2rayapi.Downlink, 1000,
+	))
+	if _, err := env.syncer.Sync(t.Context(), env.nodeID); err != nil {
+		t.Fatalf("同一个入口的几个出口不该撞唯一索引:%v", err)
+	}
+	up, down := env.userTotals(t, code)
+	if up != 300 || down != 5000 {
+		t.Errorf("原始累计 = %d/%d,期望 300/5000", up, down)
+	}
+	if adjUp, adjDown := env.rateAdjust(t, code); adjUp != 0 || adjDown != -1000 {
+		t.Errorf("折算差额 = %d/%d,期望 0/-1000(0.5× 的入口两个出口共 2000 少计 1000)", adjUp, adjDown)
+	}
+	var codes int
+	if err := env.db.QueryRow(`SELECT COUNT(DISTINCT user_code) FROM traffic_ledger WHERE node_id = ?`,
+		env.nodeID).Scan(&codes); err != nil {
+		t.Fatal(err)
+	}
+	if codes != 1 {
+		t.Errorf("账本里的代码数 = %d,应当全部记在用户代码名下", codes)
+	}
+}

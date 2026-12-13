@@ -535,8 +535,17 @@ func (s *Service) renderInputsWith(
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		chain, chainTarget, err := s.chainOutbound(ctx, in)
-		if err != nil {
+		var chain *singbox.ChainOutbound
+		var chainTarget *ChainTarget
+		var egresses []singbox.EgressParams
+		var egressProbes []egressProbe
+		multi := in.EgressMode == singbox.EgressMulti
+		if multi {
+			// 多出口入口的去向只看出口列表;chain_target_* 在切到多出口时就要求清空,这里不读它。
+			if egresses, egressProbes, err = s.egressParams(ctx, n, in); err != nil {
+				return nil, nil, nil, err
+			}
+		} else if chain, chainTarget, err = s.chainOutbound(ctx, in); err != nil {
 			return nil, nil, nil, err
 		}
 		params = append(params, singbox.InboundParams{
@@ -560,6 +569,8 @@ func (s *Service) renderInputsWith(
 			SeparateCounter:   billing.RateSeparated(in.TrafficRatePct),
 			Users:             users,
 			Chain:             chain,
+			MultiEgress:       multi,
+			Egresses:          egresses,
 		})
 
 		probe := deployment.ProbeTarget{Tag: in.Tag, RealityPublicKey: in.RealityPublicKey}
@@ -569,6 +580,9 @@ func (s *Service) renderInputsWith(
 			// 链式拨测是三跳,断在哪一跳报出来都是同一句 EOF,
 			// 其中一半的原因在另一台机器上。见 deployment.ChainProbe。
 			probe.Chain = chainProbeFor(chainTarget, in.ChainCode)
+		}
+		for _, e := range egressProbes {
+			probe.Egresses = append(probe.Egresses, deployment.EgressProbe{ID: e.ID, Seed: e.Seed, Label: e.Label})
 		}
 		probes = append(probes, probe)
 	}
@@ -704,6 +718,16 @@ func chainOutboundFor(
 	switch target.Kind {
 	case ChainTargetInbound:
 		t := target.Inbound
+		// 落地是多出口入口时,链路凭据按选定的出口派生(派生只有 singbox.ChainEgressCredential 一处实现,
+		// 落地渲染用户列表时走的是同一个函数)。
+		if t.Multi && t.EgressSeed != "" {
+			d, err := singbox.ChainEgressCredential(singbox.User{Code: chainCode, UUID: chainUUID, SSPassword: chainSSPassword},
+				t.Protocol, t.ID, t.EgressSeed)
+			if err != nil {
+				return nil, fmt.Errorf("派生链路 %s 在多出口落地上的凭据: %w", chainCode, err)
+			}
+			chainUUID, chainSSPassword = d.UUID, d.SSPassword
+		}
 		out := &singbox.ChainOutbound{
 			Protocol:    t.Protocol,
 			Server:      t.Host,
@@ -917,7 +941,10 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 			SnellV6Mode:    string(in.SnellV6Mode),
 			SnellSharedPSK: in.SnellSharedPSK,
 			Unmetered:      in.Unmetered,
-			RateSeparated:  in.SeparateCounter,
+			// 多出口入口上的用户名本来就带「@入口#出口」后缀,计数器天然按入口分开,倍率一直生效。
+			RateSeparated: in.SeparateCounter || in.MultiEgress,
+			MultiEgress:   in.MultiEgress,
+			EgressIDs:     egressIDsOf(in.Egresses),
 		})
 	}
 	if err := s.store.MarkDeployed(done, nodeID, result.ConfigSHA256, deployed); err != nil {
@@ -1090,4 +1117,12 @@ func (s *Service) prefetchRender(ctx context.Context, nodes []*Node) (*renderPre
 		return nil, err
 	}
 	return pf, nil
+}
+
+func egressIDsOf(list []singbox.EgressParams) []int64 {
+	out := make([]int64, 0, len(list))
+	for _, e := range list {
+		out = append(out, e.ID)
+	}
+	return out
 }

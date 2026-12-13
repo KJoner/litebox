@@ -342,6 +342,8 @@ type chainRequest struct {
 	TargetRelayID int64 `json:"target_relay_id"`
 	// TargetEndpointID 是目标入口上选定的那一条地址;0 只在目标恰好有零条或一条时可以。
 	TargetEndpointID int64 `json:"target_endpoint_id"`
+	// TargetEgressID 是落地为多出口入口时选的那个出口(v23.5)。
+	TargetEgressID int64 `json:"target_egress_id"`
 	// Revision 是预览时拿到的拓扑修订;非空时与此刻的不一致就拒绝(409,要求重新预览)。
 	Revision string `json:"revision"`
 }
@@ -382,7 +384,7 @@ func (s *Server) handleApplyChain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.nodes.ApplyChainTarget(r.Context(), id, node.NextHop{Kind: kind, ID: targetID, EndpointID: req.TargetEndpointID})
+	result, err := s.nodes.ApplyChainTarget(r.Context(), id, node.NextHop{Kind: kind, ID: targetID, EndpointID: req.TargetEndpointID, EgressID: req.TargetEgressID})
 	detail := "落地 " + string(kind) + "#" + strconv.FormatInt(targetID, 10) + ",停在:" + result.Stage
 	if err != nil {
 		detail += ";" + err.Error()

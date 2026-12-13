@@ -56,6 +56,11 @@ type EntryOrder struct {
 	Source EntrySource
 	// Global 是外部代理自带的全局排序值;自建入口由 NodeSort 与 Sort 算出,这一项不用。
 	Global int
+	// EgressSort / EgressID 是多出口入口(v23.5)展开出来的条目在同一个入口里的先后:出口排序值、出口 id。
+	// 固定出口的条目两项都是 0,所以存量订阅的顺序一个字节不变。同一个出口的 IPv4 / IPv6 条目共用这两项,
+	// 稳定排序让它们挨在一起。
+	EgressSort int
+	EgressID   int64
 }
 
 // EntryKind 只用于平手时的兜底排序,不出现在任何输出里。
@@ -135,8 +140,12 @@ func (o EntryOrder) Less(other EntryOrder) bool {
 		return o.Sort < other.Sort
 	case o.Kind != other.Kind:
 		return o.Kind < other.Kind
-	default:
+	case o.ID != other.ID:
 		return o.ID < other.ID
+	case o.EgressSort != other.EgressSort:
+		return o.EgressSort < other.EgressSort
+	default:
+		return o.EgressID < other.EgressID
 	}
 }
 

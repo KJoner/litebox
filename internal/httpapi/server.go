@@ -321,6 +321,8 @@ func (s *Server) Handler() http.Handler {
 		authed.HandleFunc("PUT /api/inbounds/{id}", s.handleUpdateInbound)
 		authed.HandleFunc("DELETE /api/inbounds/{id}", s.handleDeleteInbound)
 		authed.HandleFunc("POST /api/inbounds/{id}/rotate-psk", s.handleRotateInboundPSK)
+		authed.HandleFunc("GET /api/inbounds/{id}/egresses", s.handleListEgresses)
+		authed.HandleFunc("PUT /api/inbounds/{id}/egresses", s.handleSaveEgresses)
 		// Mieru 入口走独立路由:它与 sing-box 入站的 id 空间会撞,
 		// 共用路由要么加类型参数、要么靠请求体分辨,两种做法都会在
 		// 某处判断写漏时把请求打到另一类对象上。
@@ -442,6 +444,8 @@ func (s *Server) Handler() http.Handler {
 		authed.HandleFunc("GET /api/external-proxies", s.handleListExternalProxies)
 		authed.HandleFunc("POST /api/external-proxies", s.handleCreateExternalProxy)
 		authed.HandleFunc("POST /api/external-proxies/parse", s.handleParseProxyURI)
+		authed.HandleFunc("POST /api/external-proxies/import-json", s.handleImportProxiesJSON)
+		authed.HandleFunc("PUT /api/external-proxies/{id}/scope", s.handleSetProxyScope)
 		authed.HandleFunc("GET /api/external-proxies/{id}", s.handleGetExternalProxy)
 		authed.HandleFunc("PUT /api/external-proxies/{id}", s.handleUpdateExternalProxy)
 		authed.HandleFunc("DELETE /api/external-proxies/{id}", s.handleDeleteExternalProxy)

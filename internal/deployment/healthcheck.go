@@ -626,6 +626,13 @@ func socksReplyMeaning(code byte) string {
 func dialThroughProxy(
 	ctx context.Context, client *sshx.Client, socksPort int, target ProbeURL,
 ) (string, error) {
+	return dialThroughProxyAs(ctx, client, socksPort, target, "", "")
+}
+
+// dialThroughProxyAs 与 dialThroughProxy 相同,带 SOCKS5 用户名密码(多出口拨测用)。
+func dialThroughProxyAs(
+	ctx context.Context, client *sshx.Client, socksPort int, target ProbeURL, username, password string,
+) (string, error) {
 	conn, err := client.DialThrough("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)))
 	if err != nil {
 		return "", fmt.Errorf("连接探测客户端的 SOCKS 端口: %w", err)
@@ -638,7 +645,7 @@ func dialThroughProxy(
 	}
 	_ = conn.SetDeadline(deadline)
 
-	if err := socks5Connect(conn, target.Host, target.Port); err != nil {
+	if err := socks5ConnectAs(conn, target.Host, target.Port, username, password); err != nil {
 		// **打上标记:失败发生在【进入隧道之前】。**
 		//
 		// 链式入站的归因全靠这一条区分「第一跳就没通」与「隧道通了、
@@ -661,6 +668,12 @@ func dialThroughProxy(
 // 再发 IP 的话,解析结果与节点看到的可能不是同一个,而"节点自己解析得了"
 // 正是这次拨测要验证的一部分。
 func socks5Connect(conn net.Conn, host string, port int) error {
+	return socks5ConnectAs(conn, host, port, "", "")
+}
+
+// socks5ConnectAs 与 socks5Connect 相同,username 非空时走 RFC 1929 用户名密码认证 ——
+// 多出口拨测用它在同一个探测客户端里挑出口(探测客户端按 auth_user 分流)。
+func socks5ConnectAs(conn net.Conn, host string, port int, username, password string) error {
 	// 参数校验必须先于任何 I/O:握手一旦开始就无法干净地中止。
 	if host == "" {
 		return errors.New("探测目标为空")
@@ -673,16 +686,37 @@ func socks5Connect(conn net.Conn, host string, port int) error {
 		return fmt.Errorf("探测目标 %q 过长", host)
 	}
 
-	// 握手:版本 5,一种方法,无认证。
-	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+	// 握手:版本 5,一种方法,无认证(或用户名密码)。
+	method := byte(0x00)
+	if username != "" {
+		method = 0x02
+	}
+	if _, err := conn.Write([]byte{0x05, 0x01, method}); err != nil {
 		return fmt.Errorf("SOCKS5 握手写入失败: %w", err)
 	}
 	resp := make([]byte, 2)
 	if _, err := io.ReadFull(conn, resp); err != nil {
 		return fmt.Errorf("SOCKS5 握手响应读取失败: %w", err)
 	}
-	if resp[0] != 0x05 || resp[1] != 0x00 {
+	if resp[0] != 0x05 || resp[1] != method {
 		return fmt.Errorf("SOCKS5 握手被拒绝(版本 %d,方法 %d)", resp[0], resp[1])
+	}
+	if username != "" {
+		if len(username) > 255 || len(password) > 255 {
+			return errors.New("SOCKS5 用户名或密码过长")
+		}
+		auth := append([]byte{0x01, byte(len(username))}, username...)
+		auth = append(auth, byte(len(password)))
+		auth = append(auth, password...)
+		if _, err := conn.Write(auth); err != nil {
+			return fmt.Errorf("SOCKS5 认证写入失败: %w", err)
+		}
+		if _, err := io.ReadFull(conn, resp); err != nil {
+			return fmt.Errorf("SOCKS5 认证响应读取失败: %w", err)
+		}
+		if resp[1] != 0x00 {
+			return fmt.Errorf("SOCKS5 认证被拒绝(状态 %d)", resp[1])
+		}
 	}
 
 	req := make([]byte, 0, 262)

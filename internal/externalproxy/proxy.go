@@ -43,7 +43,11 @@ const (
 	ProtocolTrojan      Protocol = "TROJAN"
 	ProtocolHysteria2   Protocol = "HYSTERIA2"
 	ProtocolTUIC        Protocol = "TUIC"
-	ProtocolUnknown     Protocol = "UNKNOWN"
+	// ProtocolSOCKS 是 SOCKS5(v23.5)。**只能当出口**(多出口、链式落地、转发落地),不进任何订阅:
+	// 它的认证是明文的,发给用户等于把上游账号交出去;而它最常见的来源恰恰是只在某台主机内网才连得上的
+	// 家宽出口,发出去也连不上。见 SubscribableAsEntry。
+	ProtocolSOCKS   Protocol = "SOCKS"
+	ProtocolUnknown Protocol = "UNKNOWN"
 )
 
 // Label 是给人看的协议名。
@@ -61,6 +65,8 @@ func (p Protocol) Label() string {
 		return "Hysteria2"
 	case ProtocolTUIC:
 		return "TUIC"
+	case ProtocolSOCKS:
+		return "SOCKS5"
 	default:
 		return "未知协议"
 	}
@@ -83,11 +89,20 @@ func (p Protocol) Supported() bool { return p != ProtocolUnknown && p != "" }
 // 管理员不会想到那是节点二进制的构建选项。
 func (p Protocol) DialableByNode() bool {
 	switch p {
-	case ProtocolShadowsocks, ProtocolVMess, ProtocolVLESS, ProtocolTrojan:
+	case ProtocolShadowsocks, ProtocolVMess, ProtocolVLESS, ProtocolTrojan, ProtocolSOCKS:
 		return true
 	}
 	return false
 }
+
+// SubscribableAsEntry 表示这种协议的外部代理能不能作为一条线路进用户的订阅。
+//
+// SOCKS5 不能:认证是明文的,下发给用户等于把上游账号交出去,而它多半是只在某台主机内网才连得上的出口。
+// 它只当出口用 —— 用户拿到的是入口的凭据,上游的认证只出现在入口机的节点配置里。
+func (p Protocol) SubscribableAsEntry() bool { return p != ProtocolSOCKS && p.Supported() }
+
+// ErrNotSubscribable 表示这条外部代理不能开订阅(SOCKS5,或缺分享链接的非 SS 线路)。
+var ErrNotSubscribable = errors.New("这条外部代理不能进订阅")
 
 // RelayableByNginx 表示能不能用 nginx 透传到它。
 //
@@ -181,6 +196,9 @@ type Params struct {
 	// TUIC。
 	CongestionControl string `json:"congestion_control,omitempty"`
 	UDPRelayMode      string `json:"udp_relay_mode,omitempty"`
+
+	// SOCKS5(v23.5)。密码复用上面的 Password;两项都可以为空(不认证的 SOCKS5)。
+	Username string `json:"username,omitempty"`
 }
 
 func (p Params) Marshal() (string, error) {
@@ -251,6 +269,14 @@ func (p Params) Validate(protocol Protocol) error {
 		}
 		if p.Password == "" {
 			return errors.New("密码不能为空")
+		}
+	case ProtocolSOCKS:
+		// RFC 1929:用户名与密码各 1~255 字节。只填了密码是写错了,不是"不认证"。
+		if p.Password != "" && p.Username == "" {
+			return errors.New("SOCKS5 填了密码就要填用户名")
+		}
+		if len(p.Username) > 255 || len(p.Password) > 255 {
+			return errors.New("SOCKS5 的用户名与密码各不能超过 255 字节")
 		}
 	default:
 		return fmt.Errorf("%w:%s", ErrUnsupported, protocol.Label())
@@ -329,6 +355,20 @@ func JoinLocked(set map[string]bool) string {
 func IdentityKey(protocol Protocol, server string, port int) string {
 	sum := sha256.Sum256([]byte(string(protocol) + "|" +
 		strings.ToLower(strings.TrimSpace(server)) + "|" + strconv.Itoa(port)))
+	return hex.EncodeToString(sum[:])
+}
+
+// ProxyIdentity 是一条外部代理的身份键:SOCKS5 把【用户名】也算进去,其余协议与 IdentityKey 逐字节相同。
+//
+// 住宅代理网关常见的写法是同一个地址端口、靠用户名选出口(地区、会话、哪一条家宽)。只按地址端口算的话,
+// 十几个出口在导入时全被判成「重复」,而它们是十几条完全不同的线路 —— 真机上撞到过。
+// 仍然不含密码:上游轮换密码时那还是同一个出口,改了密码判成新条目会丢掉管理员配的名字与关联。
+func ProxyIdentity(protocol Protocol, server string, port int, username string) string {
+	if protocol != ProtocolSOCKS {
+		return IdentityKey(protocol, server, port)
+	}
+	sum := sha256.Sum256([]byte(string(protocol) + "|" +
+		strings.ToLower(strings.TrimSpace(server)) + "|" + strconv.Itoa(port) + "|" + username))
 	return hex.EncodeToString(sum[:])
 }
 

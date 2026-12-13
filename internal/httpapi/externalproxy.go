@@ -162,16 +162,18 @@ func (s *Server) handleGetExternalProxy(w http.ResponseWriter, r *http.Request) 
 type createProxyRequest struct {
 	// URI 非空时优先按分享链接解析,其余字段作为覆盖值。
 	// 这是主入口:管理员实际拿到的东西就是一条链接。
-	URI                 string  `json:"uri"`
-	Name                string  `json:"name"`
-	DisplayName         string  `json:"display_name"`
-	Protocol            string  `json:"protocol"`
-	Server              string  `json:"server"`
-	Port                int     `json:"port"`
-	Method              string  `json:"method"`
-	Password            string  `json:"password"`
-	Plugin              string  `json:"plugin"`
-	PluginOpts          string  `json:"plugin_opts"`
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	DisplayName string `json:"display_name"`
+	Protocol    string `json:"protocol"`
+	Server      string `json:"server"`
+	Port        int    `json:"port"`
+	Method      string `json:"method"`
+	Password    string `json:"password"`
+	Plugin      string `json:"plugin"`
+	PluginOpts  string `json:"plugin_opts"`
+	// Username 只在 SOCKS5 下有意义(v23.5)。
+	Username            string  `json:"username"`
 	AccessTierID        int64   `json:"access_tier_id"`
 	SubscriptionEnabled *bool   `json:"subscription_enabled"`
 	SortOrder           int     `json:"sort_order"`
@@ -223,6 +225,11 @@ func (s *Server) handleCreateExternalProxy(w http.ResponseWriter, r *http.Reques
 			Password:   req.Password,
 			Plugin:     strings.TrimSpace(req.Plugin),
 			PluginOpts: strings.TrimSpace(req.PluginOpts),
+			Username:   req.Username,
+		}
+		// SOCKS5 只能当出口:不管前端传了什么,一律不进订阅。
+		if params.Protocol == externalproxy.ProtocolSOCKS {
+			params.SubscriptionEnabled = false
 		}
 		p, err = s.external.Store().Create(r.Context(), params)
 	}
@@ -479,6 +486,7 @@ func (s *Server) handleReplaceProxyEndpoint(w http.ResponseWriter, r *http.Reque
 		Password   string `json:"password"`
 		Plugin     string `json:"plugin"`
 		PluginOpts string `json:"plugin_opts"`
+		Username   string `json:"username"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		badRequest(w, err)
@@ -489,6 +497,7 @@ func (s *Server) handleReplaceProxyEndpoint(w http.ResponseWriter, r *http.Reque
 	params := externalproxy.Params{
 		Method: req.Method, Password: req.Password,
 		Plugin: strings.TrimSpace(req.Plugin), PluginOpts: strings.TrimSpace(req.PluginOpts),
+		Username: req.Username,
 	}
 	rawURI := ""
 	if uri := strings.TrimSpace(req.URI); uri != "" {
@@ -512,6 +521,8 @@ func (s *Server) handleReplaceProxyEndpoint(w http.ResponseWriter, r *http.Reque
 		Detail:   "地址改为 " + p.Server + ":" + strconv.Itoa(p.Port) + ",凭据已更换",
 		ClientIP: clientIP(r, s.trustProxy), Succeeded: true,
 	})
+	// 地址与凭据换了:把它当出口、当落地的机器要重新下发。
+	s.nodes.PropagateExternalChange(r.Context(), id)
 	writeJSON(w, http.StatusOK, newExternalProxyView(p))
 }
 
@@ -567,6 +578,18 @@ func (s *Server) handleDeleteExternalProxy(w http.ResponseWriter, r *http.Reques
 	p, err := s.external.Store().Get(r.Context(), id)
 	if err != nil {
 		s.writeProxyError(w, err, "查询外部代理失败")
+		return
+	}
+	// 多出口入口把它当出口时不能删:删了那个出口的出站就拼不出来,整台机器的配置渲染失败(v23.5)。
+	if users, err := s.nodes.Store().EgressUsersOfExternal(r.Context(), id); err != nil {
+		s.writeProxyError(w, err, "查询外部代理失败")
+		return
+	} else if len(users) > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":     "这条外部代理正被多出口入口当作出口使用,先从这些入口的出口列表里移除它",
+			"code":      "REFERENCED",
+			"referrers": users,
+		})
 		return
 	}
 	// 依赖它的中转主机必须在打 deleted_at 之前取:之后就查不出来了,

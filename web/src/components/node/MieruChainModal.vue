@@ -69,8 +69,8 @@ watch(
       : cur.chain_target_kind === 'EXTERNAL'
         ? { kind: 'EXTERNAL', id: cur.chain_target_external_id, endpoint_id: 0 }
         : cur.chain_target_kind === 'RELAY'
-          ? { kind: 'RELAY', id: cur.chain_target_relay_id, endpoint_id: cur.chain_target_addr?.endpoint_id ?? 0 }
-          : { kind: 'INBOUND', id: cur.chain_target_inbound_id, endpoint_id: cur.chain_target_addr?.endpoint_id ?? 0 }
+          ? { kind: 'RELAY', id: cur.chain_target_relay_id, endpoint_id: cur.chain_target_addr?.endpoint_id ?? 0, egress_id: cur.chain_target_egress_id ?? 0 }
+          : { kind: 'INBOUND', id: cur.chain_target_inbound_id, endpoint_id: cur.chain_target_addr?.endpoint_id ?? 0, egress_id: cur.chain_target_egress_id ?? 0 }
   },
   { immediate: true },
 )
@@ -120,6 +120,7 @@ async function doSave(revision: string) {
       kind: v.kind,
       target_id: v.id,
       target_endpoint_id: v.endpoint_id,
+      target_egress_id: v.egress_id ?? 0,
       socks_port: socksPort.value,
       revision,
     })

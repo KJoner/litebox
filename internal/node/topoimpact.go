@@ -95,6 +95,8 @@ func (im *impact) addAuth(r chaingraph.Referrer) {
 }
 
 // collect 算出改动 refs 之后的影响:直接引用者按拨号依赖,全部上游按认证依赖。
+// 多出口入口的出口也是引用(chaingraph.Referrers 认它):外部代理换了地址或认证,把它当出口的机器要重新下发,
+// 客户端凭据不变(派生只看出口种子)。
 func (s *Store) collectImpact(ctx context.Context, q chaingraph.Queryer, refs []chaingraph.Ref) (*impact, error) {
 	im := newImpact()
 	for _, ref := range refs {
@@ -195,10 +197,15 @@ type relayHookState struct {
 }
 
 type hookSource struct {
-	ref     chaingraph.Ref
-	nodeID  int64
-	code    string
+	ref    chaingraph.Ref
+	nodeID int64
+	code   string
+	// egress 是多出口发起方的那一个出口(0 = 发起方是固定出口,去向在它自己那一行上)。
+	egress  int64
+	name    string
 	landing int64
+	// pin 是发起方给多出口认证终点选的出口。
+	pin int64
 }
 
 func (h relayHook) BeforeRelayChange(ctx context.Context, tx *sql.Tx, relayID int64) (any, error) {
@@ -220,11 +227,18 @@ func (h relayHook) BeforeRelayChange(ctx context.Context, tx *sql.Tx, relayID in
 		if err != nil {
 			continue
 		}
-		landing, err := authLandingOf(ctx, tx, e.Next)
+		hops, err := sourceHops(ctx, tx, e)
 		if err != nil {
 			return nil, err
 		}
-		st.sources = append(st.sources, hookSource{ref: u.Ref, nodeID: e.NodeID, code: e.ChainCode, landing: landing})
+		for _, sh := range hops {
+			landing, err := authLandingOf(ctx, tx, sh.hop)
+			if err != nil {
+				return nil, err
+			}
+			st.sources = append(st.sources, hookSource{ref: u.Ref, nodeID: e.NodeID, code: e.ChainCode,
+				egress: sh.egress, name: e.NodeName + " / " + e.Name, landing: landing, pin: pinOf(sh.hop)})
+		}
 	}
 	if st.directUps, err = chaingraph.Referrers(ctx, tx, self.Ref); err != nil {
 		return nil, err
@@ -255,18 +269,27 @@ func (h relayHook) AfterRelayChange(ctx context.Context, tx *sql.Tx, relayID int
 		}
 	}
 	for _, src := range st.sources {
-		e, err := chaingraph.Load(ctx, tx, src.ref)
+		hop, ok, err := currentSourceHop(ctx, tx, src)
 		if err != nil {
+			return err
+		}
+		if !ok {
 			continue
 		}
-		landing, err := authLandingOf(ctx, tx, e.Next)
+		landing, err := authLandingOf(ctx, tx, hop)
 		if err != nil {
 			return err
 		}
 		// 经这条规则的代理发起方:出站参数取认证终点的,规则一改就可能变 —— 都标上,配置一致的不会重启。
 		im.singbox[src.nodeID] = true
 		if landing != src.landing {
-			if err := noteAuthChange(ctx, tx, src.ref.Kind, src.ref.ID, src.nodeID, src.code, src.landing, landing); err != nil {
+			// 发起方选的是原来那个多出口终点的出口,换了终点它就不成立了(凭据按出口派生、按出口分流)。
+			if src.pin != 0 {
+				return fmt.Errorf("%w:入口「%s」经这条转发链到一个多出口入口并选了它的出口,改去向会让那条链路失效,先改那个入口的出口",
+					ErrEgressInUse, src.name)
+			}
+			if err := noteAuthChange(ctx, tx, src.ref.Kind, src.ref.ID, src.nodeID, src.code,
+				src.landing, src.pin, landing, pinOf(hop)); err != nil {
 				return err
 			}
 			if landing != 0 {

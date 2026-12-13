@@ -54,11 +54,21 @@ watch(
     preview.value = null
     choice.value =
       i.chain_target_kind === 'INBOUND'
-        ? { kind: 'INBOUND', id: i.chain_target_inbound_id, endpoint_id: i.chain_target_addr?.endpoint_id ?? 0 }
+        ? {
+            kind: 'INBOUND',
+            id: i.chain_target_inbound_id,
+            endpoint_id: i.chain_target_addr?.endpoint_id ?? 0,
+            egress_id: i.chain_target_egress_id ?? 0,
+          }
         : i.chain_target_kind === 'EXTERNAL'
           ? { kind: 'EXTERNAL', id: i.chain_target_external_id, endpoint_id: 0 }
           : i.chain_target_kind === 'RELAY'
-            ? { kind: 'RELAY', id: i.chain_target_relay_id, endpoint_id: i.chain_target_addr?.endpoint_id ?? 0 }
+            ? {
+                kind: 'RELAY',
+                id: i.chain_target_relay_id,
+                endpoint_id: i.chain_target_addr?.endpoint_id ?? 0,
+                egress_id: i.chain_target_egress_id ?? 0,
+              }
             : null
   },
   { immediate: true },
@@ -112,6 +122,7 @@ async function runApply(inbound: NodeInbound, revision: string) {
       target_external_id: v.kind === 'EXTERNAL' ? v.id : 0,
       target_relay_id: v.kind === 'RELAY' ? v.id : 0,
       target_endpoint_id: v.endpoint_id,
+      target_egress_id: v.egress_id ?? 0,
       revision,
     })
     if (r.error) message.error(r.error)

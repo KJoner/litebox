@@ -100,6 +100,11 @@ func ClashProxy(
 			HTTPOpts:  clashHTTP(p),
 		}, nil
 
+	case ProtocolSOCKS:
+		// SOCKS5 不进订阅(SubscribableAsEntry),这一支只为让"sing-box 说得出的,Clash 也说得出"这条
+		// 对称性成立 —— 能力矩阵与 parity 测试都按它判。
+		return &clashSocks5{clashBase: base, Type: "socks5", Username: p.Username, Password: p.Password, UDP: true}, nil
+
 	case ProtocolTrojan:
 		// Trojan 的 TLS 是协议自带的,没有 tls: 开关,域名那一项也换了名字
 		// 叫 sni。照着 VMess 那一支写 tls: true 的话 mihomo 会报一个
@@ -218,6 +223,14 @@ type clashVLESS struct {
 	WSOpts    *clashWSOpts   `yaml:"ws-opts,omitempty"`
 	GRPCOpts  *clashGRPCOpts `yaml:"grpc-opts,omitempty"`
 	HTTPOpts  *clashHTTPOpts `yaml:"http-opts,omitempty"`
+}
+
+type clashSocks5 struct {
+	clashBase `yaml:",inline"`
+	Type      string `yaml:"type"`
+	Username  string `yaml:"username,omitempty"`
+	Password  string `yaml:"password,omitempty"`
+	UDP       bool   `yaml:"udp"`
 }
 
 type clashTrojan struct {

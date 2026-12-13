@@ -218,16 +218,47 @@ func EntryCounterName(code string, inboundID int64) string {
 	return code + EntryCounterSep + strconv.FormatInt(inboundID, 10)
 }
 
+// EgressCounterSep 分开入口 id 与出口 id(多出口入口,v23.5)。用户代码、链路代码里都不会有它。
+const EgressCounterSep = "#"
+
+// RouteOnlyPrefix 开头的用户名只用于路由、不建计数器:不计流量的多出口入口仍然要靠名字分流
+// (auth_user),但它们不进 stats.users,于是没有计数器 —— 名字本身带着「不计流量」这件事。
+const RouteOnlyPrefix = "~"
+
+// EgressCounterName 是多出口入口上渲染进 users[].name 的值:「用户代码@入口 id#出口 id」。
+// 每个(入口, 出口)各有一份计数器,同步时拆回用户代码并按入口的倍率折算 —— 流量聚合回这个用户,
+// 本期不按出口计费。
+func EgressCounterName(code string, inboundID, egressID int64) string {
+	return EntryCounterName(code, inboundID) + EgressCounterSep + strconv.FormatInt(egressID, 10)
+}
+
 // SplitEntryCounter 拆开计数器里的用户名:没有入口后缀时 inboundID 为 0、ok 为真;
 // 后缀不是正整数时 ok 为假(不认识的形状,调用方按原样处理并记日志,不猜)。
+// 多出口的「@入口#出口」形状同样认得,出口 id 由 SplitEgressCounter 给出。
 func SplitEntryCounter(name string) (code string, inboundID int64, ok bool) {
-	i := strings.LastIndex(name, EntryCounterSep)
+	code, inboundID, _, ok = SplitEgressCounter(name)
+	return code, inboundID, ok
+}
+
+// SplitEgressCounter 与 SplitEntryCounter 相同,另外给出出口 id(没有出口后缀时为 0)。
+// 只用于路由的前缀(RouteOnlyPrefix)在这里去掉:它说的是「这个名字不计数」,不是用户代码的一部分。
+func SplitEgressCounter(name string) (code string, inboundID, egressID int64, ok bool) {
+	base := strings.TrimPrefix(name, RouteOnlyPrefix)
+	i := strings.LastIndex(base, EntryCounterSep)
 	if i < 0 {
-		return name, 0, true
+		return base, 0, 0, true
 	}
-	id, err := strconv.ParseInt(name[i+1:], 10, 64)
-	if err != nil || id <= 0 || name[:i] == "" {
-		return name, 0, false
+	suffix := base[i+1:]
+	if j := strings.Index(suffix, EgressCounterSep); j >= 0 {
+		eg, err := strconv.ParseInt(suffix[j+1:], 10, 64)
+		if err != nil || eg <= 0 {
+			return name, 0, 0, false
+		}
+		egressID, suffix = eg, suffix[:j]
 	}
-	return name[:i], id, true
+	id, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil || id <= 0 || base[:i] == "" {
+		return name, 0, 0, false
+	}
+	return base[:i], id, egressID, true
 }

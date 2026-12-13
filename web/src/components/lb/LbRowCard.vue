@@ -57,6 +57,7 @@ defineProps<{ danger?: boolean }>()
 
 .lb-rowcard__foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 10px var(--sp-4) 14px;

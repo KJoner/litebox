@@ -665,6 +665,8 @@ export interface MieruInbound {
   /** 下一跳是转发规则时的规则 id(v23.3) */
   chain_target_relay_id: number
   chain_target_addr: AddrSel
+  /** 落地是多出口入口时选的那个出口(v23.5);0 = 没选 */
+  chain_target_egress_id: number
   /** 这条链路在【落地】的流量统计里的计数器名。凭据本身永不下发到前端。 */
   chain_code: string
 
@@ -798,6 +800,14 @@ export interface NodeInbound {
    * 1× 与非 1× 之间切换要下发一次(用户名改成单独计数的写法);已经不是 1× 的改数值不用下发。
    */
   traffic_rate_pct: number
+  /** 出口模式(v23.5):FIXED 一个去向;MULTI 多出口 —— 同一个端口按凭据分到不同出口,订阅里每个出口一条。 */
+  egress_mode: EgressMode
+  /** 节点上正在生效的出口模式,订阅只看它。 */
+  deployed_egress_mode: EgressMode
+  /** 启用着的出口数 */
+  egress_count: number
+  /** 下一跳的认证终点是多出口入口时选的那个出口,0 = 没选 */
+  chain_target_egress_id: number
   /** sing-box 真正 bind 的端口 */
   listen_port: number
   /** 客户端连接的公网端口。0 表示跟随 listen_port。 */
@@ -3427,6 +3437,96 @@ export const portalApi = {
 // ---------- 接口 ----------
 
 
+/* ---------------- 多出口(v23.5) ---------------- */
+
+export type EgressMode = 'FIXED' | 'MULTI'
+export type EgressKind = 'DIRECT' | 'EXTERNAL' | 'INBOUND' | 'RELAY'
+
+/** 一个入口上的一个出口。凭据种子永不下发到前端。 */
+export interface InboundEgress {
+  id: number
+  inbound_id: number
+  kind: EgressKind
+  target_inbound_id: number
+  target_external_id: number
+  target_relay_id: number
+  target_addr: AddrSel
+  target_egress_id: number
+  /** 订阅里这个出口那几条节点的名字;空串 = 按「地址条目名-去向名」拼 */
+  display_name: string
+  sort_order: number
+  enabled: boolean
+  /** 节点上正在生效的配置里有没有它。订阅只下发已生效的出口。 */
+  deployed: boolean
+  target_name: string
+  target_protocol: string
+  created_at: string
+  updated_at: string
+}
+
+/** 保存出口列表时的一行。id 为 0 表示新增。 */
+export interface EgressInput {
+  id: number
+  kind: EgressKind
+  target_inbound_id?: number
+  target_external_id?: number
+  target_relay_id?: number
+  target_endpoint_id?: number
+  target_egress_id?: number
+  display_name: string
+  sort_order: number
+  enabled: boolean
+}
+
+export interface InboundEgressesView {
+  inbound_id: number
+  mode: EgressMode
+  deployed_mode: EgressMode
+  protocol: string
+  multi_supported: boolean
+  has_fixed_chain: boolean
+  max_egresses: number
+  items: InboundEgress[]
+  needs_deploy?: boolean
+  changes?: string[]
+}
+
+export type ImportAction = 'CREATE' | 'UPDATE' | 'UNCHANGED' | 'DIRECT' | 'INVALID' | 'SKIPPED' | 'DUPLICATE'
+
+/** sing-box 出站 JSON 导入预览的一行。凭据不在里面。 */
+export interface JsonImportRow {
+  index: number
+  tag: string
+  type: string
+  protocol: ExternalProtocol | ''
+  server: string
+  port: number
+  reason?: string
+  action: ImportAction
+  match_id?: number
+  match_name?: string
+  match_by?: 'identity' | 'name'
+  changes: string[]
+}
+
+export interface JsonImportResult {
+  index: number
+  action: ImportAction
+  id: number
+  name: string
+  error?: string
+}
+
+export interface JsonImportCommit {
+  results: JsonImportResult[]
+  created: number
+  updated: number
+  failed: number
+  attached?: number
+  attach_error?: string
+  needs_deploy?: boolean
+}
+
 /* ---------------- 外部代理 ---------------- */
 
 /**
@@ -3442,6 +3542,7 @@ export type ExternalProtocol =
   | 'TROJAN'
   | 'HYSTERIA2'
   | 'TUIC'
+  | 'SOCKS'
   | 'UNKNOWN'
 
 /** 给人看的协议名。程序内一律用常量判断,不要拿它做判断 —— 展示名以后会改。 */
@@ -3452,6 +3553,7 @@ export const EXTERNAL_PROTOCOL_LABEL: Record<ExternalProtocol, string> = {
   TROJAN: 'Trojan',
   HYSTERIA2: 'Hysteria2',
   TUIC: 'TUIC',
+  SOCKS: 'SOCKS5',
   UNKNOWN: '未知协议',
 }
 
@@ -3519,6 +3621,10 @@ export interface ExternalProxy {
   dialable_reason: string
   /** 能不能用 nginx 透传到它。QUIC 系是纯 UDP,而 stream 这边只搬 TCP 字节 */
   relayable: boolean
+  /** 允许把它当出口 / 落地的机器(v23.5),空 = 不限。只在某台主机内网才连得上的 SOCKS5 用它。 */
+  node_scope: number[]
+  /** 有没有原始分享链接。没有的非 SS 线路(从 sing-box 出站 JSON 导入的)只能当出口,不能进订阅。 */
+  has_share_link: boolean
   created_at: string
   updated_at: string
   /**
@@ -3895,6 +4001,8 @@ export interface QuickChainBody {
   target_id: number
   /** 目标入口上选定的那一条地址;0 只在目标恰好有零条或一条时可以 */
   target_endpoint_id?: number
+  /** 落地是多出口入口时选的那个出口(v23.5) */
+  target_egress_id?: number
   user_ids: number[]
 }
 
@@ -4156,6 +4264,10 @@ export const api = {
   /** 每个 Mieru 入口在节点上的生效状态(G01):库里应有的 mita 配置与节点上上一次生效的那份比哈希。 */
   mieruApplyStates: () =>
     request<{ states: Record<string, 'NEVER_DEPLOYED' | 'IN_SYNC' | 'PENDING' | 'UNKNOWN'> }>('/api/mieru-inbounds/apply-states'),
+  inboundEgresses: (id: number) => request<InboundEgressesView>(`/api/inbounds/${id}/egresses`),
+  /** 整体保存出口模式与列表。不自动部署。 */
+  saveInboundEgresses: (id: number, body: { mode?: EgressMode; egresses: EgressInput[] }) =>
+    request<InboundEgressesView>(`/api/inbounds/${id}/egresses`, { method: 'PUT', body }),
   rotateInboundPSK: (id: number) =>
     request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-psk`, { method: 'POST' }),
   deleteInbound: (id: number) =>
@@ -4502,6 +4614,25 @@ export const api = {
     ),
   deleteExternalProxy: (id: number) =>
     request<void>(`/api/external-proxies/${id}`, { method: 'DELETE' }),
+  /** sing-box 出站 JSON 导入预览(一个字节都不写) */
+  previewProxiesJSON: (content: string) =>
+    request<{ rows: JsonImportRow[] }>('/api/external-proxies/import-json', {
+      method: 'POST',
+      body: { content, commit: false },
+    }),
+  /** 提交导入:node_scope 为 null 不动范围;attach_inbound_id 非 0 时导入完加进那个入口的出口列表 */
+  commitProxiesJSON: (body: {
+    content: string
+    select: number[]
+    node_scope: number[] | null
+    attach_inbound_id?: number
+  }) =>
+    request<JsonImportCommit>('/api/external-proxies/import-json', {
+      method: 'POST',
+      body: { ...body, commit: true },
+    }),
+  setExternalProxyScope: (id: number, nodeIDs: number[]) =>
+    request<ExternalProxy>(`/api/external-proxies/${id}/scope`, { method: 'PUT', body: { node_ids: nodeIDs } }),
   setExternalProxyStatus: (id: number, status: ExternalProxyStatus) =>
     request<ExternalProxy>(`/api/external-proxies/${id}/status`, {
       method: 'POST',
@@ -4815,18 +4946,31 @@ export interface TopoEntry {
   direct_access: boolean
   endpoints: TopoEndpoint[]
   next?: TopoNext
-  egress: 'DIRECT' | 'NEXT' | 'NONE' | 'EXTERNAL'
+  egress: 'DIRECT' | 'NEXT' | 'NONE' | 'EXTERNAL' | 'MULTI'
   referenced: number
   transparent?: boolean
   note?: string
   sort_order: number
   problems: string[]
+  /** 多出口入口(v23.5)的出口列表;链到它时要选其中一个 */
+  egresses?: TopoEgress[]
+}
+export interface TopoEgress {
+  id: number
+  kind: EgressKind
+  name: string
+  target?: string
+  enabled: boolean
+  deployed: boolean
 }
 export interface TopoEdge {
   id: string
   from: string
   to: string
   kind: 'PROXY' | 'FORWARD'
+  /** 多出口入口的一个出口画出来的边 */
+  egress_id?: number
+  label?: string
   endpoint_id?: number
   addr_mode?: AddrSel['mode']
   dial?: string
@@ -4887,6 +5031,8 @@ export interface TopologyPreviewBody {
   target_kind: 'INBOUND' | 'EXTERNAL' | 'RELAY' | 'ADDRESS'
   target_id: number
   target_endpoint_id?: number
+  /** 落地是多出口入口时选的那个出口 */
+  target_egress_id?: number
   target_host?: string
   target_port?: number
 }

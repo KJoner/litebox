@@ -32,6 +32,8 @@ export interface NextHopValue {
   kind: 'INBOUND' | 'EXTERNAL' | 'RELAY' | 'ADDRESS'
   id: number
   endpoint_id: number
+  /** 落地是多出口入口时选的那个出口(v23.5);0 = 没选 */
+  egress_id?: number
   host?: string
   port?: number
 }
@@ -61,6 +63,7 @@ const loadError = ref('')
 const query = ref('')
 const selectedKey = ref('')
 const endpointID = ref(0)
+const egressID = ref(0)
 const manualHost = ref('')
 const manualPort = ref<number | null>(null)
 const preview = ref<NextHopPreview | null>(null)
@@ -96,6 +99,7 @@ async function load() {
       const hit = allCandidates.value.find((c) => matches(c, v))
       selectedKey.value = hit?.key ?? ''
       endpointID.value = v?.endpoint_id ?? 0
+      egressID.value = v?.egress_id ?? 0
       if (hit && !endpointID.value) preselectEndpoint(hit)
     }
   } catch (e) {
@@ -158,8 +162,24 @@ function choose(c: TargetCandidate) {
   if (c.disabled) return
   selectedKey.value = c.key
   preselectEndpoint(c)
+  egressID.value = 0
   emitValue()
 }
+
+/**
+ * 落地是多出口入口时要选它的哪一个出口:链路凭据在那里按出口派生、按出口分流,没选就会被拒绝。
+ * 透明转发只搬字节,不在这里选(选出口的是经它链过去的代理入口)。
+ */
+const egressChoices = computed(() => {
+  const c = selected.value
+  if (!c || c.kind !== 'SINGBOX' || !c.egresses?.length || fromTransparent.value) return []
+  return c.egresses
+})
+const fromTransparent = computed(() => {
+  const k = data.value?.from.kind
+  return k === 'NGINX' || k === 'REALM'
+})
+const needEgressPick = computed(() => egressChoices.value.length > 0 && !egressID.value)
 
 function chooseManual() {
   selectedKey.value = MANUAL
@@ -175,7 +195,8 @@ const value = computed<NextHopValue | null>(() => {
   if (!c) return null
   const needsEndpoint = endpointChoices.value.filter((e) => !e.default).length > 1
   if (needsEndpoint && !endpointID.value) return null
-  return { kind: hopKind(c), id: c.id, endpoint_id: endpointID.value }
+  if (needEgressPick.value) return null
+  return { kind: hopKind(c), id: c.id, endpoint_id: endpointID.value, egress_id: egressChoices.value.length ? egressID.value : 0 }
 })
 
 /** 选择是否完整:多条地址时没选连哪一条就不完整。 */
@@ -187,7 +208,7 @@ function emitValue() {
   emit('update:modelValue', value.value)
 }
 
-watch([endpointID, manualHost, manualPort], emitValue)
+watch([endpointID, egressID, manualHost, manualPort], emitValue)
 
 let previewSeq = 0
 watch(
@@ -205,6 +226,7 @@ watch(
         target_kind: v.kind,
         target_id: v.id,
         target_endpoint_id: v.endpoint_id,
+        target_egress_id: v.egress_id ?? 0,
         target_host: v.host,
         target_port: v.port ?? 0,
       })
@@ -319,6 +341,27 @@ defineExpose({ reload: load, revision: computed(() => preview.value?.revision ??
           <span class="lb-mono">{{ endpointText(ep) }}</span>
           <span class="nhp__dim">{{ familyText(ep.family) }}</span>
           <span v-if="ep.label" class="nhp__dim">{{ ep.label }}</span>
+        </a-radio>
+      </a-radio-group>
+    </div>
+
+    <div v-if="egressChoices.length" class="nhp__eps" data-testid="egress-choices">
+      <div class="nhp__label">
+        走「{{ selected ? entryTitle(selected) : '' }}」的哪一个出口
+        <span v-if="needEgressPick" class="nhp__warn">这是多出口入口,请选一个出口</span>
+      </div>
+      <a-radio-group v-model:value="egressID" class="nhp__epgroup">
+        <a-radio
+          v-for="eg in egressChoices"
+          :key="eg.id"
+          :value="eg.id"
+          :disabled="!eg.enabled"
+          class="nhp__ep"
+          :data-testid="`eg-${eg.id}`"
+        >
+          <span>{{ eg.name }}</span>
+          <span v-if="!eg.enabled" class="nhp__dim">已停用</span>
+          <span v-else-if="!eg.deployed" class="nhp__dim">未下发</span>
         </a-radio>
       </a-radio-group>
     </div>

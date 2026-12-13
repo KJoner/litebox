@@ -116,6 +116,14 @@ type Inbound struct {
 	// 已经不是 1× 的入口改数值不用下发,从下一次流量同步起按新值算。
 	TrafficRatePct int `json:"traffic_rate_pct"`
 
+	// EgressMode 是出口模式(v23.5,迁移 0061):FIXED 是原来的一个去向(直连或 chain_target_*),
+	// MULTI 是多出口 —— 去向由 inbound_egresses 给出,同一个端口上每个出口一份凭据,订阅里每个出口一条。
+	// DeployedEgressMode 是节点上正在生效的那一种,订阅只看它。
+	EgressMode         singbox.EgressMode `json:"egress_mode"`
+	DeployedEgressMode singbox.EgressMode `json:"deployed_egress_mode"`
+	// EgressCount 是启用着的出口数(派生,不落库)。
+	EgressCount int `json:"egress_count"`
+
 	// ListenPort 是 sing-box 在这台机器上实际监听的端口;
 	// PublicPort 是客户端连接的公网端口,0 表示跟随 ListenPort;
 	// IPv6PublicPort 是 IPv6 条目用的公网端口,0 表示跟随 PublicPort。
@@ -169,6 +177,8 @@ type Inbound struct {
 	// ChainTargetAddr 是下一跳为入站或转发规则时「连它的哪一条地址」,见 chaingraph.AddrSel。
 	// LEGACY 是迁移时没找到唯一等价条目而保留的兼容快照,界面上标「待确认地址选择」。
 	ChainTargetAddr chaingraph.AddrSel `json:"chain_target_addr"`
+	// ChainTargetEgressID 是下一跳的认证终点为多出口入口时选的那个出口(v23.5);0 = 没选。
+	ChainTargetEgressID int64 `json:"chain_target_egress_id"`
 	// ChainCode 是链路凭据在【落地入站】的流量统计里的计数器名(chain_000001)。
 	ChainCode       string `json:"chain_code"`
 	ChainUUID       string `json:"-"`
@@ -225,6 +235,8 @@ const inboundColumns = `i.id, i.node_id, n.name, n.display_name,
 	i.deployed_snell_version, i.deployed_snell_obfs_mode,
 	i.deployed_snell_v6_mode, i.deployed_snell_shared_psk,
 	i.unmetered, i.deployed_unmetered, i.traffic_rate_pct,
+	i.egress_mode, i.deployed_egress_mode,
+	(SELECT COUNT(*) FROM inbound_egresses e WHERE e.inbound_id = i.id AND e.enabled = 1),
 	i.listen_port, i.public_port, i.ipv6_public_port,
 	i.ipv6_enabled, i.ipv6_display_name,
 	i.tcp_fast_open, i.deployed_tcp_fast_open,
@@ -232,7 +244,7 @@ const inboundColumns = `i.id, i.node_id, n.name, n.display_name,
 	i.reality_short_id, i.handshake_max_record_size, i.handshake_checked_at,
 	i.chain_target_kind, i.chain_target_inbound_id, i.chain_target_external_id,
 	i.chain_target_relay_id, i.chain_target_endpoint_id, i.chain_target_addr_mode,
-	i.chain_target_legacy_host, i.chain_target_legacy_port,
+	i.chain_target_legacy_host, i.chain_target_legacy_port, i.chain_target_egress_id,
 	i.chain_code, i.chain_uuid_encrypted, i.chain_ss_password_encrypted,
 	i.access_tier_id, t.code, t.name, t.level,
 	i.sort_order, i.subscription_enabled, i.public_remark, i.enabled, i.restricted,
@@ -248,7 +260,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 	var in Inbound
 	var realityKeyEnc, ssKeyEnc, chainUUIDEnc, chainSSEnc, snellPSKEnc string
 	// 目标列可空:直连的入站这两列是 NULL,扫进 int64 会报错。
-	var chainInboundID, chainExternalID, chainRelayID, chainEndpointID sql.NullInt64
+	var chainInboundID, chainExternalID, chainRelayID, chainEndpointID, chainEgressID sql.NullInt64
 	var chainAddrMode string
 	err := scan(
 		&in.ID, &in.NodeID, &in.NodeName, &in.NodeDisplayName,
@@ -259,6 +271,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		&in.DeployedSnellVersion, &in.DeployedSnellObfsMode,
 		&in.DeployedSnellV6Mode, &in.DeployedSnellSharedPSK,
 		&in.Unmetered, &in.DeployedUnmetered, &in.TrafficRatePct,
+		&in.EgressMode, &in.DeployedEgressMode, &in.EgressCount,
 		&in.ListenPort, &in.PublicPort, &in.IPv6PublicPort,
 		&in.IPv6Enabled, &in.IPv6DisplayName,
 		&in.TCPFastOpen, &in.DeployedTCPFastOpen,
@@ -266,7 +279,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		&in.RealityShortID, &in.HandshakeMaxRecordSize, &in.HandshakeCheckedAt,
 		&in.ChainTargetKind, &chainInboundID, &chainExternalID,
 		&chainRelayID, &chainEndpointID, &chainAddrMode,
-		&in.ChainTargetAddr.LegacyHost, &in.ChainTargetAddr.LegacyPort,
+		&in.ChainTargetAddr.LegacyHost, &in.ChainTargetAddr.LegacyPort, &chainEgressID,
 		&in.ChainCode, &chainUUIDEnc, &chainSSEnc,
 		&in.AccessTierID, &in.AccessTierCode, &in.AccessTierName, &in.AccessTierLevel,
 		&in.SortOrder, &in.SubscriptionEnabled, &in.PublicRemark, &in.Enabled, &in.Restricted,
@@ -280,6 +293,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 	in.ChainTargetRelayID = chainRelayID.Int64
 	in.ChainTargetAddr.Mode = chaingraph.AddrMode(chainAddrMode)
 	in.ChainTargetAddr.EndpointID = chainEndpointID.Int64
+	in.ChainTargetEgressID = chainEgressID.Int64
 	for _, f := range []struct {
 		enc  string
 		dest *string
@@ -374,6 +388,9 @@ type InboundParams struct {
 	// TrafficRatePct 为 nil:新增时 1×,编辑时保持原值 —— 漏传把一个 0.1× 的入口改回 1×,
 	// 用户的额度会凭空多扣九倍,而且不报错。
 	TrafficRatePct *int
+	// EgressMode 留空:新增时 FIXED,编辑时保持原值。新增时不收 MULTI —— 那时一个出口都还没有;
+	// 接口层先建入口、存出口列表,再切到多出口(SetEgressMode 的同一套校验)。
+	EgressMode string
 	// ListenPort 必填;PublicPort 留 0 表示跟随 ListenPort;
 	// IPv6PublicPort 留 0 表示跟随 PublicPort。
 	ListenPort     int
@@ -450,6 +467,11 @@ func (s *Store) createInboundTx(
 	}
 	if err := checkSingBoxSupportsProtocol(singBoxVersion, p.Protocol); err != nil {
 		return 0, err
+	}
+	if mode, err := singbox.ParseEgressMode(p.EgressMode); err != nil {
+		return 0, err
+	} else if mode == singbox.EgressMulti {
+		return 0, fmt.Errorf("%w:新建入口时还没有出口,先建好入口再在出口列表里切到多出口", ErrMultiEgress)
 	}
 	clearIPv6PortWithoutAddress(ipv6, &p.IPv6PublicPort)
 	if p.AccessTierID == 0 {
@@ -611,6 +633,15 @@ func (s *Store) UpdateInbound(
 	enabled := boolOr(p.Enabled, cur.Enabled)
 	v6Enabled := boolOr(p.IPv6Enabled, cur.IPv6Enabled)
 	rate := intOr(p.TrafficRatePct, cur.TrafficRatePct)
+	egressMode := cur.EgressMode
+	if strings.TrimSpace(p.EgressMode) != "" {
+		if egressMode, err = singbox.ParseEgressMode(p.EgressMode); err != nil {
+			return nil, InboundEffect{}, err
+		}
+	}
+	if err := s.checkEgressMode(ctx, cur, singbox.Protocol(p.Protocol), egressMode); err != nil {
+		return nil, InboundEffect{}, err
+	}
 	effect := InboundEffect{
 		// 进入配置文件的字段才要重新部署。公网端口、名称与排序只影响订阅内容,
 		// 为它们重启 sing-box 会把这台机器上全部在线连接踢掉一次,换不来任何东西。
@@ -627,6 +658,7 @@ func (s *Store) UpdateInbound(
 			p.TCPFastOpen != cur.TCPFastOpen ||
 			p.RealityDest != cur.RealityDest ||
 			p.RealityDestPort != cur.RealityDestPort ||
+			egressMode != cur.EgressMode ||
 			enabled != cur.Enabled,
 		TierChanged: tierID != cur.AccessTierID,
 		// IPv6 的开关与名称只改订阅内容 —— 它们一个字节都不进节点配置,
@@ -680,6 +712,7 @@ func (s *Store) UpdateInbound(
 		meteredLabel(cur.Unmetered), meteredLabel(p.Unmetered))
 	track("流量倍率", rate != cur.TrafficRatePct,
 		billing.RateLabel(cur.TrafficRatePct), billing.RateLabel(rate))
+	track("出口模式", egressMode != cur.EgressMode, egressModeLabel(cur.EgressMode), egressModeLabel(egressMode))
 	track("主机监听端口", p.ListenPort != cur.ListenPort, cur.ListenPort, p.ListenPort)
 	track("公网端口", p.PublicPort != cur.PublicPort,
 		followLabel(cur.PublicPort, "监听端口"), followLabel(p.PublicPort, "监听端口"))
@@ -715,7 +748,7 @@ func (s *Store) UpdateInbound(
 		       ipv6_enabled = ?, ipv6_display_name = ?, tcp_fast_open = ?,
 		       reality_dest = ?, reality_dest_port = ?,
 		       access_tier_id = ?, sort_order = ?, subscription_enabled = ?,
-		       public_remark = ?, enabled = ?, updated_at = ?
+		       public_remark = ?, enabled = ?, egress_mode = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		p.DisplayName, p.Protocol, p.SSMethod,
 		p.SnellVersion, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
@@ -724,7 +757,7 @@ func (s *Store) UpdateInbound(
 		v6Enabled, p.IPv6DisplayName, p.TCPFastOpen,
 		p.RealityDest, p.RealityDestPort,
 		tierID, p.SortOrder, boolOr(p.SubscriptionEnabled, cur.SubscriptionEnabled),
-		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, cur.Enabled),
+		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, cur.Enabled), string(egressMode),
 		time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
 		if isUniqueViolation(err) {

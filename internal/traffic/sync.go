@@ -160,10 +160,13 @@ func (s *Syncer) apply(ctx context.Context, nodeID int64, snap v2rayapi.Snapshot
 	if err != nil {
 		return result, err
 	}
-	batches := map[int64]string{0: result.BatchID}
+	// 多出口入口(v23.5)的名字是「用户代码@入口 id#出口 id」:同一个用户在同一个入口上每个出口各一份计数器,
+	// 所以 batch 按完整的(入口, 出口)分,不能只按入口 —— 只按入口分的话,同一个人的第二个出口照样撞唯一索引。
+	type batchKey struct{ inbound, egress int64 }
+	batches := map[batchKey]string{{}: result.BatchID}
 	for _, key := range keys {
 		value := snap.Counters[key]
-		code, inboundID, ok := billing.SplitEntryCounter(key.UserCode)
+		code, inboundID, egressID, ok := billing.SplitEgressCounter(key.UserCode)
 		if !ok {
 			s.logger.Warn("计数器名里的入口后缀认不出,按 1× 记在原名下",
 				"node_id", nodeID, "counter", key.UserCode)
@@ -178,10 +181,11 @@ func (s *Syncer) apply(ctx context.Context, nodeID int64, snap v2rayapi.Snapshot
 				rate = r
 			}
 		}
-		batch, seen := batches[inboundID]
+		bk := batchKey{inboundID, egressID}
+		batch, seen := batches[bk]
 		if !seen {
 			batch = newBatchID()
-			batches[inboundID] = batch
+			batches[bk] = batch
 		}
 		delta, err := s.recordCounter(ctx, tx, nodeID, key, value, batch, now, sourceSingBox,
 			ledgerTarget{code: code, ratePct: rate})

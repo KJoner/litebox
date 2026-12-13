@@ -236,6 +236,8 @@ type QuickChainParams struct {
 	TargetID     int64
 	// TargetEndpointID 是目标入口上选定的那一条地址(v23.3);0 只在目标恰好有零条或一条时可以。
 	TargetEndpointID int64
+	// TargetEgressID 是落地为多出口入口时选的那个出口(v23.5)。
+	TargetEgressID int64
 }
 
 // QuickChainPreview 回答「这么建之后完整路径是什么、哪些对象会新建、哪些会被改动、有什么注定不可用的问题」。
@@ -280,7 +282,7 @@ func (s *Store) PreviewQuickChain(ctx context.Context, p QuickChainParams) (*Qui
 
 	// 校验与真正保存走同一个函数(validateProxyNextHop),只是发起方还不存在:用一个只有机器的占位入口。
 	src := &chaingraph.Entry{Ref: chaingraph.Ref{Kind: chaingraph.KindSingBox}, NodeID: entry.ID, NodeName: entry.Name, Name: name}
-	hop := NextHop{Kind: p.TargetKind, ID: p.TargetID, EndpointID: p.TargetEndpointID}
+	hop := NextHop{Kind: p.TargetKind, ID: p.TargetID, EndpointID: p.TargetEndpointID, EgressID: p.TargetEgressID}
 	next, verr := s.validateProxyNextHop(ctx, s.db, src, hop)
 	if verr != nil {
 		out.Problems = append(out.Problems, verr.Error())

@@ -84,6 +84,11 @@ type ChainInboundTarget struct {
 
 	SSMethod    singbox.SSMethod
 	SSServerKey string
+
+	// Multi 表示这个落地是多出口入口(v23.5)。那时链路凭据按发起方选的出口派生:EgressID / EgressSeed 是那个出口。
+	Multi      bool
+	EgressID   int64
+	EgressSeed string
 }
 
 // ChainExternalTarget 是落地为外部代理时的连接参数。
@@ -139,6 +144,8 @@ type NextHop struct {
 	Kind       ChainTargetKind `json:"target_kind"`
 	ID         int64           `json:"target_id"`
 	EndpointID int64           `json:"target_endpoint_id"`
+	// EgressID 是认证终点为多出口入口时选的那个出口(v23.5);认证终点不是多出口入口时必须为 0。
+	EgressID int64 `json:"target_egress_id"`
 }
 
 // SetChain 把一个入站的出站指向落地(目标的地址按 PickAddr 的规则选)。见 SetChainTarget。
@@ -170,6 +177,11 @@ func (s *Store) SetChainTarget(ctx context.Context, inboundID int64, hop NextHop
 func (s *Store) setChainTx(ctx context.Context, tx *sql.Tx, inboundID int64, hop NextHop) error {
 	if !hop.Kind.Enabled() {
 		return errors.New("链式去向不能为空,清除请用 ClearChain")
+	}
+	var srcMode string
+	if err := tx.QueryRowContext(ctx, `SELECT egress_mode FROM node_inbounds WHERE id = ? AND deleted_at IS NULL`,
+		inboundID).Scan(&srcMode); err == nil && singbox.EgressMode(srcMode) == singbox.EgressMulti {
+		return fmt.Errorf("%w:这个入口是多出口模式,去向由出口列表决定;要链到别的入口,在出口列表里加一个", ErrMultiEgress)
 	}
 	src, err := chaingraph.Load(ctx, tx, chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: inboundID})
 	if errors.Is(err, chaingraph.ErrNotFound) {
@@ -205,18 +217,19 @@ func (s *Store) setChainTx(ctx context.Context, tx *sql.Tx, inboundID int64, hop
 			UPDATE node_inbounds SET chain_target_kind = ?, chain_target_inbound_id = ?,
 			       chain_target_external_id = ?, chain_target_relay_id = ?, chain_target_endpoint_id = ?,
 			       chain_target_addr_mode = ?, chain_target_legacy_host = ?, chain_target_legacy_port = ?,
+			       chain_target_egress_id = ?,
 			       chain_code = ?, chain_uuid_encrypted = ?, chain_ss_password_encrypted = ?, updated_at = ?
 			 WHERE id = ?`,
-			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort,
+			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort, c.egress,
 			code, uuidEnc, ssEnc, now, inboundID)
 	} else {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE node_inbounds SET chain_target_kind = ?, chain_target_inbound_id = ?,
 			       chain_target_external_id = ?, chain_target_relay_id = ?, chain_target_endpoint_id = ?,
 			       chain_target_addr_mode = ?, chain_target_legacy_host = ?, chain_target_legacy_port = ?,
-			       updated_at = ?
+			       chain_target_egress_id = ?, updated_at = ?
 			 WHERE id = ?`,
-			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort,
+			c.kind, c.inbound, c.external, c.relay, c.endpoint, c.mode, c.legacyHost, c.legacyPort, c.egress,
 			now, inboundID)
 	}
 	if err != nil {
@@ -226,7 +239,16 @@ func (s *Store) setChainTx(ctx context.Context, tx *sql.Tx, inboundID int64, hop
 	if err != nil {
 		return err
 	}
-	return noteAuthChange(ctx, tx, chaingraph.KindSingBox, inboundID, src.NodeID, code, oldLanding, newLanding)
+	return noteAuthChange(ctx, tx, chaingraph.KindSingBox, inboundID, src.NodeID, code,
+		oldLanding, pinOf(src.Next), newLanding, pinOf(next))
+}
+
+// pinOf 是一个下一跳选的多出口落地的出口(没有为 0)。
+func pinOf(h *chaingraph.Hop) int64 {
+	if h == nil {
+		return 0
+	}
+	return h.Egress
 }
 
 func (s *Store) newChainSecrets() (uuidEnc, ssEnc string, err error) {
@@ -250,6 +272,7 @@ func (s *Store) newChainSecrets() (uuidEnc, ssEnc string, err error) {
 // hopColumns 是一个下一跳落进 *_target_* 那几列的样子。不属于这种去向的列一律 NULL / 空 ——
 // 表上的 CHECK 要求另外几组为空,而表单可能把上一次选的 id 一起带上来。
 type hopColumns struct {
+	egress                             any
 	kind                               string
 	inbound, external, relay, endpoint any
 	mode, legacyHost                   string
@@ -260,6 +283,9 @@ func hopColumnsOf(h *chaingraph.Hop) hopColumns {
 	c := hopColumns{}
 	if h == nil {
 		return c
+	}
+	if h.Egress > 0 {
+		c.egress = h.Egress
 	}
 	switch {
 	case h.To.Kind == chaingraph.KindSingBox:
@@ -304,6 +330,9 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 	}
 	switch hop.Kind {
 	case ChainTargetExternal:
+		if hop.EgressID != 0 {
+			return nil, errors.New("外部代理不是多出口入口,不能选出口")
+		}
 		// **在写库这一步就拦住**,不等到渲染或部署。放它过去的话,数据库改了、
 		// 界面显示"出口已改",而失败要到下一次部署才出现,报错落在部署记录里
 		// —— 走 QUIC 的是渲染期一句 "QUIC is not included in this build",
@@ -333,6 +362,9 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 			return nil, err
 		}
 		next := &chaingraph.Hop{To: target.Ref, Addr: sel}
+		if next.Egress, err = landingEgressPin(ctx, q, target, hop.EgressID); err != nil {
+			return nil, err
+		}
 		if err := checkNoLoop(ctx, q, src.Ref, next); err != nil {
 			return nil, err
 		}
@@ -350,7 +382,7 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 		if err != nil {
 			return nil, err
 		}
-		next := &chaingraph.Hop{To: relayEntry.Ref, Addr: sel}
+		next := &chaingraph.Hop{To: relayEntry.Ref, Addr: sel, Egress: hop.EgressID}
 		path, err := chaingraph.Walk(ctx, q, next)
 		if err != nil {
 			return nil, err
@@ -380,7 +412,13 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 			if err := checkLandingInbound(src, auth); err != nil {
 				return nil, fmt.Errorf("经转发「%s」到达的认证终点「%s / %s」:%w", relayEntry.Name, auth.NodeName, auth.Name, err)
 			}
+			if next.Egress, err = landingEgressPin(ctx, q, auth, hop.EgressID); err != nil {
+				return nil, fmt.Errorf("经转发「%s」到达的认证终点「%s / %s」:%w", relayEntry.Name, auth.NodeName, auth.Name, err)
+			}
 		case chaingraph.KindExternal:
+			if hop.EgressID != 0 {
+				return nil, errors.New("认证终点是外部代理,不能选出口")
+			}
 			if err := s.externalEgressPreflight(ctx, q, auth.ID); err != nil {
 				return nil, fmt.Errorf("经转发「%s」到达的外部代理:%w", relayEntry.Name, err)
 			}
@@ -409,6 +447,36 @@ func checkLandingInbound(src, target *chaingraph.Entry) error {
 		return ErrChainTargetDisabled
 	}
 	return nil
+}
+
+// ErrEgressPinRequired 认证终点是多出口入口,没选走它的哪一个出口。
+var ErrEgressPinRequired = errors.New("下一跳是多出口入口,要选它的一个出口:链路凭据在那里按出口分流,没选的话连接会被拒绝")
+
+// landingEgressPin 校验发起方给多出口认证终点选的出口:终点是多出口入口时必须选它自己的、启用着的出口;
+// 不是时必须不选(返回 0)。
+func landingEgressPin(ctx context.Context, q chaingraph.Queryer, landing *chaingraph.Entry, egressID int64) (int64, error) {
+	if !landing.Multi {
+		if egressID != 0 {
+			return 0, errors.New("下一跳不是多出口入口,不能选出口")
+		}
+		return 0, nil
+	}
+	if egressID == 0 {
+		return 0, ErrEgressPinRequired
+	}
+	var enabled bool
+	err := q.QueryRowContext(ctx, `SELECT enabled FROM inbound_egresses WHERE id = ? AND inbound_id = ?`,
+		egressID, landing.ID).Scan(&enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w:所选出口不属于「%s / %s」", ErrEgressNotFound, landing.NodeName, landing.Name)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !enabled {
+		return 0, fmt.Errorf("所选的「%s / %s」的出口已停用,先启用它", landing.NodeName, landing.Name)
+	}
+	return egressID, nil
 }
 
 // checkNoLoop 回答「把 src 指向 next 之后会不会成环」:沿 next 走到底(穿过转发与代理入口),碰到 src 就是环。
@@ -473,8 +541,11 @@ func authLandingOf(ctx context.Context, q chaingraph.Queryer, hop *chaingraph.Ho
 // 不保留的话,旧终点只要被任何别的原因先下发一次,就会把一份发起方**远端那份旧配置还在用的**凭据撤掉 ——
 // 数据库的旧边已经被覆盖,不代表远端已经切过去了。发起方那台机器的 sing-box 成功下发一次之后才放掉
 // (Service.releaseChainHolds),那时再把旧终点标脏去撤。换回到原来的终点时,把那一行删掉。
+//
+// 落地是多出口入口时还要记旧的出口(oldEgress):凭据在那里按出口派生、按出口分流。同一个落地只换了出口
+// 也要保留旧出口那一份 —— 发起方远端那份旧配置用的是旧出口派生出来的凭据。
 func noteAuthChange(ctx context.Context, tx *sql.Tx, kind chaingraph.Kind, sourceID, sourceNodeID int64,
-	code string, oldLanding, newLanding int64) error {
+	code string, oldLanding, oldEgress, newLanding, newEgress int64) error {
 	if code == "" {
 		return nil
 	}
@@ -484,14 +555,18 @@ func noteAuthChange(ctx context.Context, tx *sql.Tx, kind chaingraph.Kind, sourc
 			return err
 		}
 	}
-	if oldLanding == 0 || oldLanding == newLanding {
+	if oldLanding == 0 || (oldLanding == newLanding && oldEgress == newEgress) {
 		return nil
 	}
+	var egress any
+	if oldEgress > 0 {
+		egress = oldEgress
+	}
 	_, err := tx.ExecContext(ctx, `
-		INSERT INTO chain_credential_holds (source_kind, source_id, source_node_id, landing_inbound_id, chain_code, created_at)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO chain_credential_holds (source_kind, source_id, source_node_id, landing_inbound_id, landing_egress_id, chain_code, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (source_kind, source_id, landing_inbound_id) DO NOTHING`,
-		string(kind), sourceID, sourceNodeID, oldLanding, code, holdTime(time.Now()))
+		string(kind), sourceID, sourceNodeID, oldLanding, egress, code, holdTime(time.Now()))
 	return err
 }
 
@@ -531,12 +606,13 @@ func (s *Store) clearChainTx(ctx context.Context, tx *sql.Tx, inboundID int64) e
 		UPDATE node_inbounds SET chain_target_kind = '', chain_target_inbound_id = NULL,
 		       chain_target_external_id = NULL, chain_target_relay_id = NULL, chain_target_endpoint_id = NULL,
 		       chain_target_addr_mode = '', chain_target_legacy_host = '', chain_target_legacy_port = 0,
-		       updated_at = ?
+		       chain_target_egress_id = NULL, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		time.Now().UTC().Format(time.RFC3339), inboundID); err != nil {
 		return err
 	}
-	return noteAuthChange(ctx, tx, chaingraph.KindSingBox, inboundID, src.NodeID, src.ChainCode, oldLanding, 0)
+	return noteAuthChange(ctx, tx, chaingraph.KindSingBox, inboundID, src.NodeID, src.ChainCode,
+		oldLanding, pinOf(src.Next), 0, 0)
 }
 
 // ChainUsersForInbound 返回应当出现在这个落地入站里的链路凭据。
@@ -588,15 +664,18 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 		ph[i], args[i] = "?", id
 		want[id] = true
 	}
+	// egress 是发起方给多出口落地选的出口(落地上按它分流;落地是固定出口时不看它)。
 	type cred struct {
 		target               int64
+		egress               int64
 		code, uuidEnc, ssEnc string
 	}
 	var creds []cred
 
 	// 1. 直接指向这些入站的。
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT chain_target_inbound_id, chain_code, chain_uuid_encrypted, chain_ss_password_encrypted
+		SELECT chain_target_inbound_id, COALESCE(chain_target_egress_id, 0),
+		       chain_code, chain_uuid_encrypted, chain_ss_password_encrypted
 		  FROM `+src.table+`
 		 WHERE deleted_at IS NULL
 		   AND chain_target_kind = 'INBOUND'
@@ -607,7 +686,7 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 	}
 	for rows.Next() {
 		var c cred
-		if err := rows.Scan(&c.target, &c.code, &c.uuidEnc, &c.ssEnc); err != nil {
+		if err := rows.Scan(&c.target, &c.egress, &c.code, &c.uuidEnc, &c.ssEnc); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -625,7 +704,8 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 	}
 	var viaRelay []relaySrc
 	rows, err = s.db.QueryContext(ctx, `
-		SELECT chain_target_relay_id, chain_code, chain_uuid_encrypted, chain_ss_password_encrypted
+		SELECT chain_target_relay_id, COALESCE(chain_target_egress_id, 0),
+		       chain_code, chain_uuid_encrypted, chain_ss_password_encrypted
 		  FROM `+src.table+`
 		 WHERE deleted_at IS NULL AND chain_target_kind = 'RELAY' AND chain_code != ''`)
 	if err != nil {
@@ -633,7 +713,7 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 	}
 	for rows.Next() {
 		var r relaySrc
-		if err := rows.Scan(&r.relayID, &r.c.code, &r.c.uuidEnc, &r.c.ssEnc); err != nil {
+		if err := rows.Scan(&r.relayID, &r.c.egress, &r.c.code, &r.c.uuidEnc, &r.c.ssEnc); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -662,7 +742,8 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 	// 3. 认证终点刚换走、发起方还没切过去的保留凭据。凭据本身取发起方那一行(一经分配不变);
 	// 发起方已经删掉的也照样保留,直到它那台机器下发过一次。
 	rows, err = s.db.QueryContext(ctx, `
-		SELECT h.landing_inbound_id, src.chain_code, src.chain_uuid_encrypted, src.chain_ss_password_encrypted
+		SELECT h.landing_inbound_id, COALESCE(h.landing_egress_id, 0),
+		       src.chain_code, src.chain_uuid_encrypted, src.chain_ss_password_encrypted
 		  FROM chain_credential_holds h
 		  JOIN `+src.table+` src ON src.id = h.source_id
 		 WHERE h.source_kind = ? AND h.landing_inbound_id IN (`+strings.Join(ph, ",")+`)
@@ -672,7 +753,7 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 	}
 	for rows.Next() {
 		var c cred
-		if err := rows.Scan(&c.target, &c.code, &c.uuidEnc, &c.ssEnc); err != nil {
+		if err := rows.Scan(&c.target, &c.egress, &c.code, &c.uuidEnc, &c.ssEnc); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -683,20 +764,34 @@ func (s *Store) chainUsersFor(ctx context.Context, src chainSource, inboundIDs [
 		return nil, err
 	}
 
+	// 4. 多出口入口的链式出口(v23.5):凭据是那个入口自己的链路凭据。只有 sing-box 入站有出口列表。
+	if src.kind == chaingraph.KindSingBox {
+		egressCreds, err := s.egressChainCreds(ctx, want)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range egressCreds {
+			creds = append(creds, cred{target: c.target, egress: c.egress, code: c.code, uuidEnc: c.uuidEnc, ssEnc: c.ssEnc})
+		}
+	}
+
 	sort.SliceStable(creds, func(i, j int) bool {
 		if creds[i].target != creds[j].target {
 			return creds[i].target < creds[j].target
 		}
-		return creds[i].code < creds[j].code
+		if creds[i].code != creds[j].code {
+			return creds[i].code < creds[j].code
+		}
+		return creds[i].egress < creds[j].egress
 	})
 	seen := map[string]bool{}
 	for _, c := range creds {
-		key := strconv.FormatInt(c.target, 10) + "|" + c.code
+		key := strconv.FormatInt(c.target, 10) + "|" + c.code + "|" + strconv.FormatInt(c.egress, 10)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		u := singbox.User{Code: c.code}
+		u := singbox.User{Code: c.code, Link: true, EgressID: c.egress}
 		if c.uuidEnc != "" {
 			if u.UUID, err = s.cipher.Decrypt(c.uuidEnc); err != nil {
 				return nil, fmt.Errorf("解密链路 %s 的 UUID: %w", c.code, err)
@@ -900,11 +995,13 @@ func (s *Store) ResolveChainTarget(ctx context.Context, in *Inbound) (*ChainTarg
 func hopOfInbound(in *Inbound) *chaingraph.Hop {
 	switch in.ChainTargetKind {
 	case ChainTargetInbound:
-		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: in.ChainTargetInboundID}, Addr: in.ChainTargetAddr}
+		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: in.ChainTargetInboundID},
+			Addr: in.ChainTargetAddr, Egress: in.ChainTargetEgressID}
 	case ChainTargetExternal:
 		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindExternal, ID: in.ChainTargetExternalID}}
 	case ChainTargetRelay:
-		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindNginx, ID: in.ChainTargetRelayID}, Addr: in.ChainTargetAddr}
+		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindNginx, ID: in.ChainTargetRelayID},
+			Addr: in.ChainTargetAddr, Egress: in.ChainTargetEgressID}
 	}
 	return nil
 }
@@ -980,6 +1077,26 @@ func (s *Store) resolveHop(ctx context.Context, hop *chaingraph.Hop) (*ChainTarg
 	if !deployed {
 		return nil, fmt.Errorf("%w: %s", ErrChainTargetNotDeployed, t.DisplayName)
 	}
+	if t.Multi {
+		// 发起方选的出口在第一跳上(经转发时也是:转发只搬字节)。没选或那个出口不在了一律报错,
+		// 不挑一个出口顶上 —— 那会让流量悄悄从管理员没选过的出口出去。
+		if hop.Egress == 0 {
+			return nil, fmt.Errorf("%w(%s)", ErrEgressPinRequired, t.DisplayName)
+		}
+		var enabled bool
+		err := s.db.QueryRowContext(ctx, `SELECT cred_seed, enabled FROM inbound_egresses WHERE id = ? AND inbound_id = ?`,
+			hop.Egress, t.ID).Scan(&t.EgressSeed, &enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w:「%s」上选定的出口已经不在了,请重新选择", ErrEgressNotFound, t.DisplayName)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !enabled {
+			return nil, fmt.Errorf("「%s」上选定的出口已停用,链路凭据在那里没有去处", t.DisplayName)
+		}
+		t.EgressID = hop.Egress
+	}
 	t.Host, t.Port = dial.Host, dial.Port
 	return &ChainTarget{Kind: ChainTargetInbound, Inbound: t, Via: via, Dial: dial}, nil
 }
@@ -997,20 +1114,20 @@ func (s *Store) resolveHop(ctx context.Context, hop *chaingraph.Hop) (*ChainTarg
 //     整份配置都下发不了 —— 而那条线路本来就还没进任何人的订阅。
 func (s *Store) chainInboundTarget(ctx context.Context, id int64) (*ChainInboundTarget, bool, error) {
 	var t ChainInboundTarget
-	var protocol, ssMethod, ssKeyEnc string
+	var protocol, ssMethod, ssKeyEnc, egressMode string
 	var publicPort, listenPort int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT i.id, i.node_id, i.display_name, n.display_name, n.host,
 		       n.ssh_port, i.public_port, i.listen_port,
 		       i.deployed_protocol, i.deployed_ss_method, i.deployed_tcp_fast_open,
-		       i.ss_password_encrypted, i.reality_dest, i.reality_pubkey, i.reality_short_id
+		       i.ss_password_encrypted, i.reality_dest, i.reality_pubkey, i.reality_short_id, i.egress_mode
 		  FROM node_inbounds i
 		  JOIN nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
 		 WHERE i.id = ? AND i.deleted_at IS NULL`, id).Scan(
 		&t.ID, &t.NodeID, &t.DisplayName, &t.NodeName, &t.Host,
 		&t.NodeSSHPort, &publicPort, &listenPort,
 		&protocol, &ssMethod, &t.TCPFastOpen,
-		&ssKeyEnc, &t.RealityDest, &t.RealityPublicKey, &t.RealityShortID)
+		&ssKeyEnc, &t.RealityDest, &t.RealityPublicKey, &t.RealityShortID, &egressMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, fmt.Errorf("%w: 落地入站 id=%d", ErrInboundNotFound, id)
 	}
@@ -1021,6 +1138,7 @@ func (s *Store) chainInboundTarget(ctx context.Context, id int64) (*ChainInbound
 	if t.Port == 0 {
 		t.Port = listenPort
 	}
+	t.Multi = singbox.EgressMode(egressMode) == singbox.EgressMulti
 	// 落地还没部署成功过就没有生效协议。这时**不猜 VLESS** —— 猜错的表现是
 	// 中转用错协议去连落地,拨测失败、中转回滚,而报错落在中转身上。
 	if protocol == "" {

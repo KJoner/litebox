@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/litebox/litebox/internal/billing"
@@ -50,8 +52,9 @@ func Compare(old, new Config) Diff {
 	// 「N 个用户更换了凭据」,而真正的凭据轮换正是靠这句话被看见的。
 	// 入站的增减在 compareNodeAttrs 里已经单独报过。
 	common := commonInboundTags(old, new)
-	oldUsers := userMap(old, common)
-	newUsers := userMap(new, common)
+	commonEgress := commonEgresses(old, new)
+	oldUsers := userMap(old, common, commonEgress)
+	newUsers := userMap(new, common, commonEgress)
 
 	for code, uuid := range newUsers {
 		oldUUID, existed := oldUsers[code]
@@ -87,13 +90,19 @@ func Compare(old, new Config) Diff {
 // 协议不同则形状也不同)。指纹取【全部入站上凭据的有序拼接】——
 // 只取第一个入站的话,管理员在另一个入站上重置了凭据,这里会说"无变化",
 // 而那次部署恰恰会把那个入站上的在线用户全部踢掉。
-func userMap(cfg Config, tags map[string]bool) map[string]string {
+func userMap(cfg Config, tags map[string]bool, egresses map[string]bool) map[string]string {
 	parts := make(map[string][]string)
 	for _, in := range cfg.Inbounds {
 		if !tags[in.Tag] {
 			continue
 		}
 		for _, u := range in.Users {
+			// 多出口入站:只比两边都有的出口上的凭据 —— 加一个出口会让每个人多一份凭据,
+			// 那与「加一个入站」同理,不是凭据更换;出口的增减由 compareEgressAttrs 单独报。
+			if _, _, eg, ok := billing.SplitEgressCounter(u.Name); ok && eg > 0 &&
+				!egresses[in.Tag+"#"+strconv.FormatInt(eg, 10)] {
+				continue
+			}
 			// 不计流量入口上的用户没有名字,分不出是谁 —— 跳过而不是把
 			// 一整个入口的凭据合到一个 "" 键上:后者会让任何一个人的凭据
 			// 轮换都被报成「一个叫 "" 的用户更换了凭据」。这一类入口上的
@@ -189,6 +198,7 @@ func compareNodeAttrs(old, new Config) []string {
 		changes = append(changes, prefixed("入站 "+in.Tag+":", compareInboundAttrs(o, in))...)
 		changes = append(changes, prefixed("入站 "+in.Tag+":",
 			compareChainAttrs(chainOutboundOf(old, in.Tag), chainOutboundOf(new, in.Tag)))...)
+		changes = append(changes, prefixed("入站 "+in.Tag+":", compareEgressAttrs(old, new, in.Tag))...)
 	}
 
 	if old.Experimental.V2RayAPI.Listen != new.Experimental.V2RayAPI.Listen {
@@ -296,7 +306,16 @@ func compareInboundAttrs(oldIn, newIn Inbound) []string {
 	// (没有名字就分不出是谁),而流量不记到任何人、也不记到这台机器头上。
 	// 单独计数同样不是一个独立字段,它体现为 users[].name 带不带「@入站 id」。用户差异按用户代码归并了
 	// (见 userMap),这里单独说一句:名字变了,计数器换了一份,倍率从这次下发起按入口折算。
-	if SeparateCounterOf(oldIn) != SeparateCounterOf(newIn) {
+	// 多出口入站的名字天然带入口与出口后缀,「单独计数」那一行由出口模式那一行代替。
+	if MultiEgressOf(oldIn) != MultiEgressOf(newIn) {
+		if MultiEgressOf(newIn) {
+			changes = append(changes,
+				"改为多出口(每个用户在每个出口上各有一份凭据,按认证身份分流;原来的凭据在这个入口上不再有效,"+
+					"用户要重新拉订阅)")
+		} else {
+			changes = append(changes, "改回固定出口(多出口的凭据失效,用户恢复用自己原来的凭据)")
+		}
+	} else if !MultiEgressOf(newIn) && SeparateCounterOf(oldIn) != SeparateCounterOf(newIn) {
 		if SeparateCounterOf(newIn) {
 			changes = append(changes,
 				"改为单独计数(流量倍率不是 1×:用户名带上入口 id,这个入口的流量单独记、按倍率计入用户额度)")
@@ -304,7 +323,7 @@ func compareInboundAttrs(oldIn, newIn Inbound) []string {
 			changes = append(changes, "改回合并计数(流量倍率 1×:用户名恢复成用户代码)")
 		}
 	}
-	if UnmeteredOf(oldIn) != UnmeteredOf(newIn) {
+	if UnmeteredOf(oldIn) != UnmeteredOf(newIn) && len(oldIn.Users) > 0 && len(newIn.Users) > 0 {
 		if UnmeteredOf(newIn) {
 			changes = append(changes,
 				"改为不计流量(用户凭据照旧下发,但不再写 name:流量不计入任何用户额度、"+
@@ -511,4 +530,114 @@ func summarize(d Diff) string {
 	}
 	parts = append(parts, d.NodeAttr...)
 	return strings.Join(parts, ";")
+}
+
+// commonEgresses 是两份配置里都出现过的「入站#出口」(按用户名里的出口后缀认)。
+// 一边一个都没有时退化成另一边的全部,与 commonInboundTags 同理。
+func commonEgresses(old, new Config) map[string]bool {
+	oldSet, newSet := egressKeys(old), egressKeys(new)
+	if len(oldSet) == 0 || len(newSet) == 0 {
+		for k := range oldSet {
+			newSet[k] = true
+		}
+		return newSet
+	}
+	common := make(map[string]bool)
+	for k := range newSet {
+		if oldSet[k] {
+			common[k] = true
+		}
+	}
+	return common
+}
+
+func egressKeys(cfg Config) map[string]bool {
+	keys := make(map[string]bool)
+	for _, in := range cfg.Inbounds {
+		for _, u := range in.Users {
+			if _, _, eg, ok := billing.SplitEgressCounter(u.Name); ok && eg > 0 {
+				keys[in.Tag+"#"+strconv.FormatInt(eg, 10)] = true
+			}
+		}
+	}
+	return keys
+}
+
+// egressRoutesOf 取出一个多出口入站的「出口 id → 出站」。出口 id 从规则里的用户名后缀认,
+// 出站参数按 tag 从出站列表里取 —— 与渲染同一个来源,配置里没有别的痕迹。
+func egressRoutesOf(cfg Config, inboundTag string) map[int64]*Outbound {
+	out := make(map[int64]*Outbound)
+	if cfg.Route == nil {
+		return out
+	}
+	byTag := make(map[string]*Outbound, len(cfg.Outbounds))
+	for i := range cfg.Outbounds {
+		byTag[cfg.Outbounds[i].Tag] = &cfg.Outbounds[i]
+	}
+	for _, rule := range cfg.Route.Rules {
+		if len(rule.AuthUser) == 0 || !containsString(rule.Inbound, inboundTag) {
+			continue
+		}
+		for _, name := range rule.AuthUser {
+			if _, _, eg, ok := billing.SplitEgressCounter(name); ok && eg > 0 {
+				out[eg] = byTag[rule.Outbound]
+			}
+		}
+	}
+	return out
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+// compareEgressAttrs 比较一个多出口入站的出口:增减、去向换了、出站参数变了。
+//
+// 出站参数里有外部代理的认证信息,所以这里只说「参数变了」,不写变成了什么 —— diff 会进部署记录与浏览器。
+func compareEgressAttrs(old, new Config, inboundTag string) []string {
+	oldE, newE := egressRoutesOf(old, inboundTag), egressRoutesOf(new, inboundTag)
+	ids := make([]int64, 0, len(oldE)+len(newE))
+	seen := make(map[int64]bool)
+	for id := range oldE {
+		ids, seen[id] = append(ids, id), true
+	}
+	for id := range newE {
+		if !seen[id] {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var changes []string
+	for _, id := range ids {
+		o, n := oldE[id], newE[id]
+		switch {
+		case o == nil:
+			changes = append(changes, fmt.Sprintf("新增出口 %d(%s)", id, egressOutboundLabel(n)))
+		case n == nil:
+			changes = append(changes, fmt.Sprintf("移除出口 %d(%s),用这个出口的订阅节点下发后立即断线",
+				id, egressOutboundLabel(o)))
+		case o.Tag != n.Tag:
+			changes = append(changes, fmt.Sprintf("出口 %d 的去向 %s → %s",
+				id, egressOutboundLabel(o), egressOutboundLabel(n)))
+		case !reflect.DeepEqual(*o, *n):
+			changes = append(changes, fmt.Sprintf("出口 %d(%s)的出站参数变了(地址、端口或认证)",
+				id, egressOutboundLabel(n)))
+		}
+	}
+	return changes
+}
+
+func egressOutboundLabel(o *Outbound) string {
+	if o == nil {
+		return "未知出站"
+	}
+	if o.Tag == OutboundTag {
+		return "直连"
+	}
+	return o.Tag + " · " + o.Type
 }

@@ -30,6 +30,8 @@ func paramsFor(p Protocol) Params {
 		return Params{Password: "pw", UpMbps: 50, DownMbps: 200}
 	case ProtocolTUIC:
 		return Params{UUID: "11111111-2222-3333-4444-555555555555", Password: "pw"}
+	case ProtocolSOCKS:
+		return Params{Username: "u", Password: "pw"}
 	}
 	return Params{}
 }
@@ -41,7 +43,7 @@ func paramsFor(p Protocol) Params {
 // 加协议时请把它加进来,那一步会逼你把下面两个断言都过一遍。
 var allProtocols = []Protocol{
 	ProtocolShadowsocks, ProtocolVMess, ProtocolVLESS,
-	ProtocolTrojan, ProtocolHysteria2, ProtocolTUIC,
+	ProtocolTrojan, ProtocolHysteria2, ProtocolTUIC, ProtocolSOCKS,
 }
 
 // 每一种 SingBoxOutbound 认的协议,ClashProxy 也必须认。

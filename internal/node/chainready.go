@@ -8,6 +8,7 @@ import (
 
 	"github.com/litebox/litebox/internal/applyintent"
 	"github.com/litebox/litebox/internal/chaingraph"
+	"github.com/litebox/litebox/internal/singbox"
 )
 
 // ErrChainTargetOutOfSync 落地上跑的配置还不包含这条链路的凭据。
@@ -81,7 +82,27 @@ func (s *Service) checkChainTargetsReady(ctx context.Context, inbounds []*Inboun
 	var problems []string
 
 	for _, in := range inbounds {
-		if !in.Enabled || (in.ChainTargetKind != ChainTargetInbound && in.ChainTargetKind != ChainTargetRelay) {
+		if !in.Enabled {
+			continue
+		}
+		// 多出口入口(v23.5):链到入口的那几个出口一样要等认证终点同步。
+		if in.EgressMode == singbox.EgressMulti {
+			list, err := s.store.Egresses(ctx, in.ID)
+			if err != nil {
+				return err
+			}
+			for _, e := range list {
+				if !e.Enabled {
+					continue
+				}
+				if h := egressHopOf(e); h != nil {
+					problems = append(problems, s.hopReadiness(ctx,
+						"入口「"+in.DisplayName+"」的出口「"+orDash(e.TargetName)+"」", h, seen)...)
+				}
+			}
+			continue
+		}
+		if in.ChainTargetKind != ChainTargetInbound && in.ChainTargetKind != ChainTargetRelay {
 			continue
 		}
 		problems = append(problems, s.hopReadiness(ctx, "入口「"+in.DisplayName+"」", hopOfInbound(in), seen)...)

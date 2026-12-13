@@ -37,6 +37,16 @@ type ProbeTarget struct {
 	// Mieru 打的都是设置里那一个 URL(见 httpprobe.go),按入站区分目标的
 	// 理由(链式打回环会落到落地的 sshd 上)随 sshd 这个终点一起消失了。
 	Chain *ChainProbe
+	// Egresses 是多出口入站(v23.5)要逐个拨的出口:派生凭据的种子与报错里写的去向。
+	// 非空时这个入站按多出口拨测(multidial.go),不走单用户那一条。
+	Egresses []EgressProbe
+}
+
+// EgressProbe 是多出口入站上一个出口的拨测参数。
+type EgressProbe struct {
+	ID    int64
+	Seed  string
+	Label string
 }
 
 // ChainProbe 描述一个链式入站的出口去向。
@@ -117,6 +127,9 @@ func dialSkipReason(req Request, inbound singbox.InboundParams) (ProbeTarget, st
 	// 那种入站的凭据是 psk 本身,与用户列表无关 —— 按"没有用户"跳过的话,
 	// 一个完全可用(而且所有人都连得上)的入口会被记成"没验证过",
 	// 而它恰恰是最需要验的那一种:它对每一个拿到 psk 的人开放。
+	if inbound.MultiEgress && !hasRealUser(inbound) {
+		return ProbeTarget{}, "这个多出口入站上没有用户(只有链路凭据或一个都没有),无法拨测"
+	}
 	if len(inbound.Users) == 0 && !inbound.SharedCredential() {
 		// 没有用户可拨测。这不是故障,但必须显式记录,
 		// 否则会被误读成"健康检查全过"。
@@ -476,6 +489,9 @@ func (d *Deployer) runTransaction(
 			continue
 		}
 		if err := rec.run(dialStep, func() (string, error) {
+			if inbound.MultiEgress {
+				return d.checkDialEgresses(ctx, client, inbound, probe, init)
+			}
 			return d.checkDial(ctx, client, req, inbound, probe, init)
 		}); err != nil {
 			return d.rollback(ctx, client, req, rec, result, init, hasBackup, backupPath, err)

@@ -27,6 +27,7 @@ import { LbEmptyState, LbRowCard, LbStatusTag, configStatusMeta, lbDangerConfirm
 import type { LbStatusMeta } from '@/components/lb/statusMeta'
 import { configState, needsDeploy } from '@/components/lb/derive'
 import InboundChainModal from '@/components/node/InboundChainModal.vue'
+import InboundEgressesModal from '@/components/node/InboundEgressesModal.vue'
 import InboundDestModal from '@/components/node/InboundDestModal.vue'
 import InboundFormModal from '@/components/node/InboundFormModal.vue'
 import EntrySortModal, { type SortTarget } from '@/components/node/EntrySortModal.vue'
@@ -531,6 +532,10 @@ function exitText(r: Row): string {
       : `透传到 ${r.relay.target_name || '落地'}`
   }
   if (r.kind === 'external') return '成品线路,出口由对方决定'
+  if (r.kind === 'singbox' && r.inbound.egress_mode === 'MULTI') {
+    const pending = r.inbound.deployed_egress_mode !== 'MULTI' ? '(待下发)' : ''
+    return `多出口 · ${r.inbound.egress_count} 个${pending}`
+  }
   const kind = r.kind === 'singbox' ? r.inbound.chain_target_kind : r.mieru.chain_target_kind
   const inboundID =
     r.kind === 'singbox' ? r.inbound.chain_target_inbound_id : r.mieru.chain_target_inbound_id
@@ -594,6 +599,19 @@ function nodeEntriesPath(r: Row): string {
 
 const formOpen = ref(false)
 const chainOpen = ref(false)
+// 多出口(v23.5):只有 sing-box 的 VLESS + REALITY 与 Shadowsocks 入口能做
+const egressOpen = ref(false)
+const egressTarget = ref<NodeInbound | null>(null)
+function openEgresses(r: SingBoxRow) {
+  egressTarget.value = r.inbound
+  egressOpen.value = true
+}
+function egressCapable(r: Row): r is SingBoxRow {
+  return (
+    r.kind === 'singbox' &&
+    (r.inbound.protocol === 'VLESS_REALITY' || r.inbound.protocol === 'SHADOWSOCKS' || r.inbound.egress_mode === 'MULTI')
+  )
+}
 const destOpen = ref(false)
 // **弹窗的 target 只装 sing-box 行。** Mieru 有自己的一套弹窗
 // (MieruInboundFormModal / MieruChainModal),它们收的是 MieruInbound。
@@ -1084,6 +1102,7 @@ const columns = [
           <template v-else>
             <a-button size="small" :disabled="!!running" @click="openEdit(r)">编辑</a-button>
             <a-button size="small" :disabled="!!running" @click="openChain(r)">出口</a-button>
+            <a-button v-if="egressCapable(r)" size="small" :disabled="!!running" @click="openEgresses(r)">多出口</a-button>
             <a-button v-if="r.kind === 'mieru'" size="small" :disabled="!!running" @click="deployMieru(r)">下发</a-button>
             <a-button v-else size="small" :disabled="!!running" @click="doDeploy(r.node)">下发整台</a-button>
             <a-button size="small" danger :disabled="!!running" @click="remove(r)">删除</a-button>
@@ -1243,6 +1262,7 @@ const columns = [
               <template #overlay>
                 <a-menu>
                   <a-menu-item @click="openChain(record as SingBoxRow | MieruRow)">出口去向</a-menu-item>
+                  <a-menu-item v-if="egressCapable(record as Row)" @click="openEgresses(record as SingBoxRow)">多出口</a-menu-item>
                   <a-menu-item @click="openAccess(record as SingBoxRow | MieruRow)">入口授权(仅指定用户)</a-menu-item>
                   <a-menu-item @click="openQuickAsEntry((record as SingBoxRow | MieruRow).node.id)">作为入口组链(在这台机器上新建)</a-menu-item>
                   <a-menu-item
@@ -1309,6 +1329,8 @@ const columns = [
       />
       <InboundDestModal v-model:open="destOpen" :inbound="target.inbound" @applied="load" />
     </template>
+
+    <InboundEgressesModal v-model:open="egressOpen" :inbound="egressTarget" @saved="load" />
 
     <!-- Mieru 有自己的一套弹窗:它们收的是 MieruInbound,而且确认文案不一样
          —— 那边下发会踢掉这台机器上全部 sing-box 入口,这边只断一个入口。 -->

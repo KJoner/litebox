@@ -16,7 +16,11 @@ func TestTrojanInboundRender(t *testing.T) {
 		Users: []User{{Code: "user_000002", UUID: "11111111-2222-4333-8444-555555555555"},
 			{Code: "user_000001", UUID: "66666666-7777-4888-9999-aaaaaaaaaaaa"}},
 	}
-	got, err := buildInbound(in, 0)
+	plan, err := planUsers(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := buildInbound(in, plan, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

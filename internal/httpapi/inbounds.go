@@ -44,6 +44,8 @@ func (s *Server) writeInboundError(w http.ResponseWriter, err error, fallback st
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.As(err, new(*node.ReferencedError)):
 		writeReferenceOrBadRequest(w, err)
+	case errors.Is(err, node.ErrEgressInUse):
+		writeError(w, http.StatusConflict, err.Error())
 	default:
 		writeError(w, http.StatusBadRequest, fallback+":"+err.Error())
 	}
@@ -83,6 +85,8 @@ type inboundRequest struct {
 	Unmetered bool `json:"unmetered"`
 	// TrafficRatePct 是流量倍率(百分比,100 = 1×),null:新增 1×,编辑时保持原值(迁移 0060)。
 	TrafficRatePct *int `json:"traffic_rate_pct"`
+	// EgressMode 留空:新增 FIXED,编辑时保持原值(v23.5)。出口列表走 /api/inbounds/{id}/egresses。
+	EgressMode string `json:"egress_mode"`
 	// ListenPort 是节点上 sing-box 真正 bind 的端口;
 	// PublicPort 留 0 表示跟随 ListenPort;IPv6PublicPort 留 0 表示跟随 PublicPort。
 	ListenPort     int `json:"listen_port"`
@@ -123,6 +127,7 @@ func (req inboundRequest) params() node.InboundParams {
 		SnellSharedPSK:      req.SnellSharedPSK,
 		Unmetered:           req.Unmetered,
 		TrafficRatePct:      req.TrafficRatePct,
+		EgressMode:          strings.TrimSpace(req.EgressMode),
 		ListenPort:          req.ListenPort,
 		PublicPort:          req.PublicPort,
 		IPv6PublicPort:      req.IPv6PublicPort,

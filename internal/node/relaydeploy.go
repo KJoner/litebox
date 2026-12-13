@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"time"
@@ -297,7 +298,46 @@ func (s *Service) probeOutboundForNode(
 		// 一句"跳过"会被读成"没什么事",而"落地上一个用户都没有"是要处理的。
 		return nil, fmt.Sprintf("落地「%s」上没有任何用户,无法拨测", target.DisplayName), nil
 	}
-	return relayProbeOutbound(target, users[0], listenPort)
+	user := users[0]
+	// 落地是多出口入口(v23.5):节点上只认按出口派生的凭据,基础凭据连不上。挑一个已生效的出口
+	// (直连优先,拨测只验转发这一段,不让上游代理的状态掺进来)派生一份。
+	seed, egressName, multi, err := s.store.probeEgress(ctx, target.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	if multi {
+		if seed == "" {
+			return nil, fmt.Sprintf("落地「%s」是多出口入口,但没有已生效的出口,无法拨测", target.DisplayName), nil
+		}
+		if user, err = singbox.DeriveEgressUser(user, target.Protocol, target.ID, seed); err != nil {
+			return nil, fmt.Sprintf("落地「%s」的出口「%s」派生不出拨测凭据:%v", target.DisplayName, egressName, err), nil
+		}
+	}
+	return relayProbeOutbound(target, user, listenPort)
+}
+
+// probeEgress 回答落地入站此刻在节点上是不是多出口,是的话给出拨测用的那个出口的种子与名字。
+// 判据用已生效的模式与已生效的出口:拨测打的是节点上此刻那份配置。
+func (s *Store) probeEgress(ctx context.Context, inboundID int64) (seed, name string, multi bool, err error) {
+	var mode string
+	if err = s.db.QueryRowContext(ctx, `SELECT deployed_egress_mode FROM node_inbounds WHERE id = ?`, inboundID).Scan(&mode); err != nil {
+		return "", "", false, fmt.Errorf("读取落地入站 %d 的出口模式: %w", inboundID, err)
+	}
+	if singbox.EgressMode(mode) != singbox.EgressMulti {
+		return "", "", false, nil
+	}
+	err = s.db.QueryRowContext(ctx, `
+		SELECT cred_seed, display_name FROM inbound_egresses
+		 WHERE inbound_id = ? AND enabled = 1 AND deployed = 1
+		 ORDER BY CASE WHEN kind = 'DIRECT' THEN 0 ELSE 1 END, sort_order, id
+		 LIMIT 1`, inboundID).Scan(&seed, &name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", true, nil
+	}
+	if err != nil {
+		return "", "", true, fmt.Errorf("读取落地入站 %d 的出口: %w", inboundID, err)
+	}
+	return seed, name, true, nil
 }
 
 // relayProbeOutbound 按落地协议生成探测出站,server 指向本机的转发端口。

@@ -12,6 +12,7 @@ import {
   EXTERNAL_PROTOCOL_LABEL,
 } from '@/api/client'
 import ExternalProxyModal from '@/components/external/ExternalProxyModal.vue'
+import ProxyJsonImportModal from '@/components/external/ProxyJsonImportModal.vue'
 import ProxySourceModal from '@/components/external/ProxySourceModal.vue'
 import ExpiryModal from '@/components/expiry/ExpiryModal.vue'
 import {
@@ -70,6 +71,7 @@ const showExcluded = ref(false)
 const keyword = ref('')
 
 const proxyModal = reactive({ open: false, target: null as ExternalProxy | null })
+const jsonImportOpen = ref(false)
 const sourceModal = reactive({ open: false, target: null as ProxySource | null })
 /** 「续费 / 修改到期时间」弹窗(V20):条目与源共用一个。 */
 const expiryModal = reactive({
@@ -345,6 +347,11 @@ function sourceStatusTags(src: ProxySource): LbStatusMeta[] {
  * 走 QUIC 的那两种(Hysteria2 / TUIC)不能当自建入口的出口,也不能被 nginx 透传。
  * 界限不在协议身上,在我们这一侧 —— 说清楚是哪一侧,管理员才知道这不是他配错了。
  */
+/** 进不了订阅的线路:SOCKS5,以及没有分享链接的非 Shadowsocks 线路(后端同一判据 CheckSubscribable)。 */
+function onlyEgress(p: ExternalProxy): boolean {
+  return p.protocol === 'SOCKS' || (p.protocol !== 'SHADOWSOCKS' && !p.has_share_link)
+}
+
 function protocolLabel(p: ExternalProxy): string {
   return EXTERNAL_PROTOCOL_LABEL[p.protocol] ?? p.protocol
 }
@@ -389,6 +396,9 @@ const columns = [
         <a-button @click="proxyModal.target = null; proxyModal.open = true">
           <template #icon><LbIcon name="plus" :size="15" /></template>
           添加代理
+        </a-button>
+        <a-button title="粘贴或上传 sing-box 出站 JSON,批量新增或更新" @click="jsonImportOpen = true">
+          导入 JSON
         </a-button>
         <a-button type="primary" @click="sourceModal.target = null; sourceModal.open = true">
           <template #icon><LbIcon name="download" :size="15" /></template>
@@ -568,6 +578,13 @@ const columns = [
             >
               · 只能直连
             </span>
+            <span v-if="onlyEgress(record)" title="没有分享链接,不能进订阅,只能当入口的出口"> · 仅作出口</span>
+            <span
+              v-if="record.node_scope?.length"
+              :title="'只有这几台机器能把它当出口(机器 ID):' + record.node_scope.join('、')"
+            >
+              · 限 {{ record.node_scope.length }} 台机器
+            </span>
           </div>
           <div v-if="sourceExpiredNote(record)" class="xp__warn">
             {{ sourceExpiredNote(record) }}
@@ -607,6 +624,8 @@ const columns = [
           <a-switch
             :checked="record.subscription_enabled"
             :loading="!!busy[record.id]"
+            :disabled="onlyEgress(record) && !record.subscription_enabled"
+            :title="onlyEgress(record) ? '只能当出口,不能进订阅' : undefined"
             size="small"
             @change="toggleSubscription(record)"
           />
@@ -645,6 +664,7 @@ const columns = [
     </div>
     </section>
 
+    <ProxyJsonImportModal v-model:open="jsonImportOpen" @done="load" />
     <ExternalProxyModal
       v-model:open="proxyModal.open"
       :proxy="proxyModal.target"

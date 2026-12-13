@@ -143,7 +143,21 @@ func (s *Service) candidateReason(ctx context.Context, src, e *TopoEntry) string
 			return err.Error()
 		}
 	}
-	if _, err := s.store.validateProxyNextHop(ctx, s.store.db, entry, NextHop{Kind: ChainTargetKind(kind), ID: id, EndpointID: endpoint}); err != nil {
+	// 多出口终点(v23.5):要选它的一个出口才能保存;候选这一步拿第一个启用的出口去校验,能不能选由别的条件决定。
+	egress := int64(0)
+	if len(e.Egresses) > 0 {
+		for _, eg := range e.Egresses {
+			if eg.Enabled {
+				egress = eg.ID
+				break
+			}
+		}
+		if egress == 0 {
+			return "这个多出口入口没有启用的出口"
+		}
+	}
+	if _, err := s.store.validateProxyNextHop(ctx, s.store.db, entry,
+		NextHop{Kind: ChainTargetKind(kind), ID: id, EndpointID: endpoint, EgressID: egress}); err != nil {
 		return err.Error()
 	}
 	return ""

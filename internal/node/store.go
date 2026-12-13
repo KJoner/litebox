@@ -1062,8 +1062,11 @@ type DeployedInbound struct {
 	SnellSharedPSK bool
 	// Unmetered 是这次下发时这个入口有没有计量(V15),采集按它判。
 	Unmetered bool
-	// RateSeparated 是这次下发时这个入口的用户名是不是单独计数的写法(倍率不是 1×)。
+	// RateSeparated 是这次下发时这个入口的用户名是不是单独计数的写法(倍率不是 1×,或多出口)。
 	RateSeparated bool
+	// MultiEgress 与 EgressIDs 是这次下发时的出口模式与渲染进去的出口(v23.5)。订阅只下发这些出口。
+	MultiEgress bool
+	EgressIDs   []int64
 }
 
 // MarkDeployed 记录部署成功后的配置哈希、各入站的生效参数与节点状态。
@@ -1110,6 +1113,9 @@ func (s *Store) MarkDeployed(
 			now, in.ID, id); err != nil {
 			return err
 		}
+		if err := markEgressesDeployed(ctx, tx, in, now); err != nil {
+			return err
+		}
 	}
 
 	rows, err := tx.QueryContext(ctx,
@@ -1139,8 +1145,12 @@ func (s *Store) MarkDeployed(
 			       deployed_tcp_fast_open = 0, deployed_snell_version = 0,
 			       deployed_snell_obfs_mode = '', deployed_snell_v6_mode = '',
 			       deployed_snell_shared_psk = 0, deployed_unmetered = 0,
-			       deployed_rate_separated = 0, updated_at = ?
+			       deployed_rate_separated = 0, deployed_egress_mode = 'FIXED', updated_at = ?
 			 WHERE id = ?`, now, inboundID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE inbound_egresses SET deployed = 0 WHERE inbound_id = ? AND deployed = 1`, inboundID); err != nil {
 			return err
 		}
 	}
@@ -1305,4 +1315,30 @@ func (s *Store) SetQuotaSource(ctx context.Context, id int64, source string) (bo
 	_, err := s.db.ExecContext(ctx, `UPDATE nodes SET traffic_quota_source = ?, traffic_quota_source_since = ?, updated_at = ? WHERE id = ?`,
 		source, since, now, id)
 	return err == nil, err
+}
+
+// markEgressesDeployed 记下这次下发时一个入口的出口模式与生效的出口。固定出口时它的出口一个都不生效。
+func markEgressesDeployed(ctx context.Context, tx *sql.Tx, in DeployedInbound, now string) error {
+	mode := singbox.EgressFixed
+	if in.MultiEgress {
+		mode = singbox.EgressMulti
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE node_inbounds SET deployed_egress_mode = ? WHERE id = ?`,
+		string(mode), in.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE inbound_egresses SET deployed = 0 WHERE inbound_id = ? AND deployed = 1`, in.ID); err != nil {
+		return err
+	}
+	if !in.MultiEgress {
+		return nil
+	}
+	for _, id := range in.EgressIDs {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE inbound_egresses SET deployed = 1 WHERE id = ? AND inbound_id = ?`, id, in.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -45,6 +45,7 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 		       COALESCE(b.ss_password_encrypted, ''),
 		       COALESCE(b.reality_dest, ''), COALESCE(b.reality_pubkey, ''),
 		       COALESCE(b.reality_short_id, ''),
+		       COALESCE(b.id, 0), COALESCE(b.deployed_egress_mode, 'FIXED'),
 		       COALESCE(p.protocol, ''), COALESCE(p.params_encrypted, ''),
 		       COALESCE(p.raw_uri_encrypted, ''), COALESCE(p.server, '')
 		  FROM node_relays r
@@ -78,12 +79,15 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 			realityDest, realityPub, realitySI string
 			extProtocol, extParamsEnc, extURI  string
 			extServer                          string
+			landingID                          int64
+			landingMode                        string
 		)
 		if err := rows.Scan(&p.Order.NodeSort, &p.Order.NodeID, &p.Order.Sort, &p.Order.ID,
 			&p.DisplayName, &p.Host, &p.SubIPv4Address, &p.IPv6Address,
 			&p.Port, &p.IPv6Port,
 			&engine, &kind, &protocol, &ssMethod, &tfo, &ssKeyEnc,
 			&realityDest, &realityPub, &realitySI,
+			&landingID, &landingMode,
 			&extProtocol, &extParamsEnc, &extURI, &extServer); err != nil {
 			return nil, err
 		}
@@ -98,6 +102,8 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 		switch kind {
 		case "INBOUND":
 			landing := &RelayNodeLanding{
+				InboundID:        landingID,
+				MultiEgress:      singbox.EgressMode(landingMode) == singbox.EgressMulti,
 				TCPFastOpen:      tfo,
 				RealityDest:      realityDest,
 				RealityPublicKey: realityPub,
@@ -172,6 +178,24 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 	for i := range relays {
 		if e := merged[relays[i].Order.ID]; len(e) > 0 {
 			relays[i].Endpoints = e
+		}
+	}
+	// 落地是多出口入口时,这条转发按落地已生效的出口展开(v23.5)。
+	var multi []int64
+	for _, r := range relays {
+		if r.Node != nil && r.Node.MultiEgress {
+			multi = append(multi, r.Node.InboundID)
+		}
+	}
+	if len(multi) > 0 {
+		egresses, err := s.deployedEgresses(ctx, multi)
+		if err != nil {
+			return nil, err
+		}
+		for i := range relays {
+			if relays[i].Node != nil && relays[i].Node.MultiEgress {
+				relays[i].Node.Egresses = egresses[relays[i].Node.InboundID]
+			}
 		}
 	}
 	return ExpandAllRelays(relays), nil

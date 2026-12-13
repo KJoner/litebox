@@ -67,6 +67,8 @@ export function egressText(e: TopoEntry): string {
       return '之后由外部服务决定'
     case 'NONE':
       return '没有去向'
+    case 'MULTI':
+      return `多出口 · ${(e.egresses ?? []).filter((x) => x.enabled).length} 个`
   }
   return ''
 }

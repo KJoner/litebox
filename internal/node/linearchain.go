@@ -183,6 +183,7 @@ func (s *Store) buildLinear(ctx context.Context, tx *sql.Tx, c LinearChain, comm
 	}
 	// 摘掉之前先记下每一跳原来的认证终点:换走的那几处要在旧终点上暂时保留凭据(noteAuthChange)。
 	oldLandings := make([]int64, len(hops))
+	oldPins := make([]int64, len(hops))
 	for i, h := range hops {
 		e, err := chaingraph.Load(ctx, tx, chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: h.ID})
 		if err != nil {
@@ -191,6 +192,7 @@ func (s *Store) buildLinear(ctx context.Context, tx *sql.Tx, c LinearChain, comm
 		if oldLandings[i], err = authLandingOf(ctx, tx, e.Next); err != nil {
 			return nil, err
 		}
+		oldPins[i] = pinOf(e.Next)
 	}
 	// 先摘掉路径上每一跳原来的去向(F02):在最终的图上校验,而不是新旧边混着的图。只动去向,链路凭据不动。
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -243,7 +245,8 @@ func (s *Store) buildLinear(ctx context.Context, tx *sql.Tx, c LinearChain, comm
 			if err != nil {
 				return nil, err
 			}
-			if err := noteAuthChange(ctx, tx, chaingraph.KindSingBox, h.ID, h.NodeID, e.ChainCode, oldLandings[i], newLanding); err != nil {
+			if err := noteAuthChange(ctx, tx, chaingraph.KindSingBox, h.ID, h.NodeID, e.ChainCode,
+				oldLandings[i], oldPins[i], newLanding, pinOf(e.Next)); err != nil {
 				return nil, err
 			}
 		}

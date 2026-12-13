@@ -91,6 +91,16 @@ type Node struct {
 	// 逐用户凭据,psk 就是全部 —— 客户端配置里不写 userkey,
 	// 而 Clash / mihomo 也因此终于能用它。
 	SnellSharedPSK bool
+
+	// Egress 非 nil 表示这是多出口入口(v23.5)上一个出口的条目:凭据由用户的基础凭据按
+	// (入口, 出口种子) 派生,不是用户手上那一份原样。派生只在 EntryFor 里做一次。
+	Egress *EgressCred
+}
+
+// EgressCred 是派生一个多出口条目的凭据所需的东西。
+type EgressCred struct {
+	InboundID int64
+	Seed      string
 }
 
 // Entry 是订阅里的一个条目,已经与协议无关。
@@ -141,6 +151,13 @@ type Entry struct {
 
 // EntryFor 把一个节点连同用户凭据转成订阅条目。
 func EntryFor(cred Credentials, node Node) (Entry, error) {
+	if node.Egress != nil {
+		derived, err := egressCredentials(cred, node)
+		if err != nil {
+			return Entry{}, fmt.Errorf("节点 %s:%w", node.DisplayName, err)
+		}
+		cred = derived
+	}
 	e, err := entryFor(cred, node)
 	if err == nil {
 		e.Facts = SelfHostedFacts(cred, node)
@@ -209,4 +226,17 @@ func entryFor(cred Credentials, node Node) (Entry, error) {
 			Proxy:       func(name string) any { return vlessProxy(name, cred.UUID, node) },
 		}, nil
 	}
+}
+
+// egressCredentials 派生用户在一个多出口条目上的凭据。与节点那一侧渲染 users 用的是同一个函数
+// (singbox.DeriveEgressUser),两边各算一遍才对得上 —— 订阅里写错一位,这条节点就是一条认证被拒的线路。
+func egressCredentials(cred Credentials, node Node) (Credentials, error) {
+	d, err := singbox.DeriveEgressUser(singbox.User{Code: cred.UserCode, UUID: cred.UUID, SSPassword: cred.SSPassword},
+		node.Protocol, node.Egress.InboundID, node.Egress.Seed)
+	if err != nil {
+		return Credentials{}, err
+	}
+	out := cred
+	out.UUID, out.SSPassword = d.UUID, d.SSPassword
+	return out, nil
 }

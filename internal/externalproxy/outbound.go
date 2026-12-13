@@ -59,6 +59,18 @@ func SingBoxOutbound(
 		// 先怀疑配置串了。
 		return out, nil
 
+	case ProtocolSOCKS:
+		// SOCKS5 不挂 TLS、不挂 transport。version 显式写 5:sing-box 默认就是 5,但写出来读配置的人
+		// 不必去查默认值;它只出现在节点配置里(SOCKS5 不进订阅)。
+		out.Type = "socks"
+		out.Version = "5"
+		out.Username = p.Username
+		out.Password = p.Password
+		if p.UDPOverTCP {
+			out.UDPOverTCP = &singbox.UDPOverTCP{Enabled: true}
+		}
+		return out, nil
+
 	case ProtocolVMess:
 		out.Type = "vmess"
 		out.UUID = p.UUID

@@ -359,6 +359,8 @@ type mieruChainRequest struct {
 	TargetID int64 `json:"target_id"`
 	// TargetEndpointID 是目标入口上选定的那一条地址;0 只在目标恰好有零条或一条时可以。
 	TargetEndpointID int64 `json:"target_endpoint_id"`
+	// TargetEgressID 是落地为多出口入口时选的那个出口(v23.5)。
+	TargetEgressID int64 `json:"target_egress_id"`
 	// Revision 是预览时拿到的拓扑修订;非空时与此刻的不一致就拒绝(数据在预览之后变过)。
 	Revision string `json:"revision"`
 	// SocksPort 是 mita 与本机 sing-box 之间那一跳的回环端口,必填。
@@ -396,7 +398,7 @@ func (s *Server) handleSetMieruChain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.nodes.Store().SetMieruChainTarget(
-		r.Context(), id, node.NextHop{Kind: kind, ID: req.TargetID, EndpointID: req.TargetEndpointID}, req.SocksPort); err != nil {
+		r.Context(), id, node.NextHop{Kind: kind, ID: req.TargetID, EndpointID: req.TargetEndpointID, EgressID: req.TargetEgressID}, req.SocksPort); err != nil {
 		s.writeMieruError(w, err, "设置出口失败")
 		return
 	}

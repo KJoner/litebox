@@ -105,6 +105,9 @@ type Hop struct {
 	// Host / Port 只在 To 是 ADDRESS 时有值。
 	Host string
 	Port int
+	// Egress 是认证终点为多出口入口时选的那个出口(v23.5):发起方的链路凭据在那里按它分流。
+	// 经透明转发时它跟着走到认证终点;0 = 没选。
+	Egress int64
 }
 
 // Entry 是读出来的一个入口(只有拓扑需要的那几项)。
@@ -124,9 +127,11 @@ type Entry struct {
 	// Server / ServerPort 只对外部代理有值。
 	Server     string
 	ServerPort int
-	// Next 为 nil 表示直连出网(代理入口)或没有去向。
+	// Next 为 nil 表示直连出网(代理入口)或没有去向。多出口入口的去向不在这里:按到达它的那条链选的出口走(Walk)。
 	Next      *Hop
 	ChainCode string
+	// Multi 表示这个 sing-box 入站是多出口模式(期望值)。
+	Multi bool
 }
 
 // Queryer 是 *sql.DB 与 *sql.Tx 共有的那两个方法。
@@ -176,6 +181,8 @@ func Load(ctx context.Context, q Queryer, ref Ref) (*Entry, error) {
 	var kind, engine, mode, legacyHost string
 	var inboundID, externalID, relayID, endpointID sql.NullInt64
 	var legacyPort int
+	var egressPin int64
+	var egressMode string
 	var err error
 	switch ref.Kind {
 	case KindSingBox:
@@ -184,16 +191,22 @@ func Load(ctx context.Context, q Queryer, ref Ref) (*Entry, error) {
 			       i.listen_port, i.public_port, i.chain_code,
 			       i.chain_target_kind, i.chain_target_inbound_id, i.chain_target_external_id, i.chain_target_relay_id,
 			       COALESCE(tr.engine, ''), i.chain_target_endpoint_id, i.chain_target_addr_mode,
-			       i.chain_target_legacy_host, i.chain_target_legacy_port
+			       i.chain_target_legacy_host, i.chain_target_legacy_port,
+			       COALESCE(i.chain_target_egress_id, 0), i.egress_mode
 			  FROM node_inbounds i
 			  JOIN nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
 			  LEFT JOIN node_relays tr ON tr.id = i.chain_target_relay_id
 			 WHERE i.id = ? AND i.deleted_at IS NULL`, ref.ID).Scan(
 			&e.NodeID, &e.NodeName, &e.NodeHost, &e.Name, &e.Enabled, &e.Protocol, &e.DeployedProtocol,
 			&e.ListenPort, &e.PublicPort, &e.ChainCode,
-			&kind, &inboundID, &externalID, &relayID, &engine, &endpointID, &mode, &legacyHost, &legacyPort)
+			&kind, &inboundID, &externalID, &relayID, &engine, &endpointID, &mode, &legacyHost, &legacyPort,
+			&egressPin, &egressMode)
 		if err == nil {
+			e.Multi = egressMode == "MULTI"
 			e.Next = hopFromRow(kind, inboundID, externalID, relayID, endpointID, engine, mode, legacyHost, legacyPort, "", 0)
+			if e.Next != nil {
+				e.Next.Egress = egressPin
+			}
 		}
 	case KindMieru:
 		e.Protocol = "MIERU"
@@ -203,19 +216,22 @@ func Load(ctx context.Context, q Queryer, ref Ref) (*Entry, error) {
 			       m.listen_port_start, m.public_port_start, m.chain_code,
 			       m.chain_target_kind, m.chain_target_inbound_id, m.chain_target_external_id, m.chain_target_relay_id,
 			       COALESCE(tr.engine, ''), m.chain_target_endpoint_id, m.chain_target_addr_mode,
-			       m.chain_target_legacy_host, m.chain_target_legacy_port
+			       m.chain_target_legacy_host, m.chain_target_legacy_port, COALESCE(m.chain_target_egress_id, 0)
 			  FROM node_mieru_inbounds m
 			  JOIN nodes n ON n.id = m.node_id AND n.deleted_at IS NULL
 			  LEFT JOIN node_relays tr ON tr.id = m.chain_target_relay_id
 			 WHERE m.id = ? AND m.deleted_at IS NULL`, ref.ID).Scan(
 			&e.NodeID, &e.NodeName, &e.NodeHost, &e.Name, &e.Enabled, &deployedTransport,
 			&e.ListenPort, &e.PublicPort, &e.ChainCode,
-			&kind, &inboundID, &externalID, &relayID, &engine, &endpointID, &mode, &legacyHost, &legacyPort)
+			&kind, &inboundID, &externalID, &relayID, &engine, &endpointID, &mode, &legacyHost, &legacyPort, &egressPin)
 		if err == nil {
 			if deployedTransport != "" {
 				e.DeployedProtocol = "MIERU"
 			}
 			e.Next = hopFromRow(kind, inboundID, externalID, relayID, endpointID, engine, mode, legacyHost, legacyPort, "", 0)
+			if e.Next != nil {
+				e.Next.Egress = egressPin
+			}
 		}
 	case KindNginx, KindRealm:
 		var ownEngine, host string
@@ -266,6 +282,8 @@ type Step struct {
 	Via *Hop
 	// Missing 表示 Via 指向的入口已删除或不存在。
 	Missing bool
+	// Egress 是这一步是多出口入口时,到达它的那条链选的出口(0 = 没选,路径在这里停)。
+	Egress int64
 }
 
 // Path 是从一个下一跳出发走到底的结果。
@@ -317,6 +335,9 @@ func Walk(ctx context.Context, q Queryer, hop *Hop) (*Path, error) {
 			return nil, err
 		}
 		step := Step{Ref: e.Ref, Entry: e, Via: cur}
+		if e.Kind == KindSingBox && e.Multi {
+			step.Egress = cur.Egress
+		}
 		p.Steps = append(p.Steps, step)
 		if p.Auth == nil {
 			if e.Kind.IsRelay() {
@@ -326,9 +347,64 @@ func Walk(ctx context.Context, q Queryer, hop *Hop) (*Path, error) {
 				p.Auth = &s
 			}
 		}
-		cur = e.Next
+		next, err := nextOf(ctx, q, e, cur)
+		if err != nil {
+			return nil, err
+		}
+		cur = next
 	}
 	return p, nil
+}
+
+// nextOf 是路径上 e 之后的那一跳。
+//
+// 透明转发把发起方选的出口带到下游(它只搬字节,认证终点是谁、选哪个出口都还是发起方的);
+// 多出口入口没有自己的去向,按到达它的那条链选的出口走 —— 没选或那个出口不在了,路径在这里停。
+func nextOf(ctx context.Context, q Queryer, e *Entry, via *Hop) (*Hop, error) {
+	if e.Kind.IsRelay() {
+		if e.Next == nil {
+			return nil, nil
+		}
+		n := *e.Next
+		n.Egress = via.Egress
+		return &n, nil
+	}
+	if e.Kind == KindSingBox && e.Multi {
+		if via.Egress == 0 {
+			return nil, nil
+		}
+		h, _, err := LoadEgressHop(ctx, q, e.ID, via.Egress)
+		return h, err
+	}
+	return e.Next, nil
+}
+
+// LoadEgressHop 读多出口入口 inboundID 上出口 egressID 的去向。直连返回 nil;出口不在(或不属于这个入口)
+// 第二个返回值为假。
+func LoadEgressHop(ctx context.Context, q Queryer, inboundID, egressID int64) (*Hop, bool, error) {
+	var kind, engine, mode string
+	var inboundTarget, externalID, relayID, endpointID, pin sql.NullInt64
+	err := q.QueryRowContext(ctx, `
+		SELECT e.kind, e.target_inbound_id, e.target_external_id, e.target_relay_id,
+		       COALESCE(tr.engine, ''), e.target_endpoint_id, e.target_addr_mode, e.target_egress_id
+		  FROM inbound_egresses e
+		  LEFT JOIN node_relays tr ON tr.id = e.target_relay_id
+		 WHERE e.id = ? AND e.inbound_id = ?`, egressID, inboundID).Scan(
+		&kind, &inboundTarget, &externalID, &relayID, &engine, &endpointID, &mode, &pin)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if kind == "DIRECT" {
+		return nil, true, nil
+	}
+	h := hopFromRow(kind, inboundTarget, externalID, relayID, endpointID, engine, mode, "", 0, "", 0)
+	if h != nil {
+		h.Egress = pin.Int64
+	}
+	return h, true, nil
 }
 
 // Contains 表示路径上出现过 ref(用来判断「把 X 指向这条路径会不会成环」)。
@@ -491,7 +567,7 @@ func (r Referrer) Describe() string {
 }
 
 // referrerQueries 按三张表各查一遍:谁的下一跳满足 cond。cond 里用 %s 代表那张表的目标列前缀。
-func collectReferrers(ctx context.Context, q Queryer, condInbound, condMieru, condRelay string, args ...any) ([]Referrer, error) {
+func collectReferrers(ctx context.Context, q Queryer, condInbound, condMieru, condRelay, condEgress string, args ...any) ([]Referrer, error) {
 	out := []Referrer{}
 	queries := []struct {
 		kind Kind
@@ -506,6 +582,12 @@ func collectReferrers(ctx context.Context, q Queryer, condInbound, condMieru, co
 		{KindNginx, `SELECT r.id, r.node_id, n.name, r.display_name, COALESCE(r.target_endpoint_id, 0), r.engine
 			  FROM node_relays r JOIN nodes n ON n.id = r.node_id AND n.deleted_at IS NULL
 			 WHERE r.deleted_at IS NULL AND ` + condRelay},
+		// 多出口入口的出口(v23.5):引用者是出口所在的那个入口。
+		{KindSingBox, `SELECT DISTINCT i.id, i.node_id, n.name, i.display_name, COALESCE(e.target_endpoint_id, 0), ''
+			  FROM inbound_egresses e
+			  JOIN node_inbounds i ON i.id = e.inbound_id AND i.deleted_at IS NULL
+			  JOIN nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
+			 WHERE ` + condEgress},
 	}
 	for _, qq := range queries {
 		rows, err := q.QueryContext(ctx, qq.sql, args...)
@@ -540,17 +622,20 @@ func Referrers(ctx context.Context, q Queryer, ref Ref) ([]Referrer, error) {
 		return collectReferrers(ctx, q,
 			`i.chain_target_kind = 'INBOUND' AND i.chain_target_inbound_id = ?`,
 			`m.chain_target_kind = 'INBOUND' AND m.chain_target_inbound_id = ?`,
-			`r.target_kind = 'INBOUND' AND r.target_inbound_id = ?`, ref.ID)
+			`r.target_kind = 'INBOUND' AND r.target_inbound_id = ?`,
+			`e.kind = 'INBOUND' AND e.target_inbound_id = ?`, ref.ID)
 	case ref.Kind.IsRelay():
 		return collectReferrers(ctx, q,
 			`i.chain_target_kind = 'RELAY' AND i.chain_target_relay_id = ?`,
 			`m.chain_target_kind = 'RELAY' AND m.chain_target_relay_id = ?`,
-			`r.target_kind = 'RELAY' AND r.target_relay_id = ?`, ref.ID)
+			`r.target_kind = 'RELAY' AND r.target_relay_id = ?`,
+			`e.kind = 'RELAY' AND e.target_relay_id = ?`, ref.ID)
 	case ref.Kind == KindExternal:
 		return collectReferrers(ctx, q,
 			`i.chain_target_kind = 'EXTERNAL' AND i.chain_target_external_id = ?`,
 			`m.chain_target_kind = 'EXTERNAL' AND m.chain_target_external_id = ?`,
-			`r.target_kind = 'EXTERNAL' AND r.target_external_id = ?`, ref.ID)
+			`r.target_kind = 'EXTERNAL' AND r.target_external_id = ?`,
+			`e.kind = 'EXTERNAL' AND e.target_external_id = ?`, ref.ID)
 	}
 	return []Referrer{}, nil
 }
@@ -560,7 +645,8 @@ func EndpointReferrers(ctx context.Context, q Queryer, endpointID int64) ([]Refe
 	return collectReferrers(ctx, q,
 		`i.chain_target_addr_mode = 'ENDPOINT' AND i.chain_target_endpoint_id = ?`,
 		`m.chain_target_addr_mode = 'ENDPOINT' AND m.chain_target_endpoint_id = ?`,
-		`r.target_addr_mode = 'ENDPOINT' AND r.target_endpoint_id = ?`, endpointID)
+		`r.target_addr_mode = 'ENDPOINT' AND r.target_endpoint_id = ?`,
+		`e.target_addr_mode = 'ENDPOINT' AND e.target_endpoint_id = ?`, endpointID)
 }
 
 // Upstream 返回经任意条路径最终把流量送到 ref 的全部入口(反向走,含直接引用者),带深度保护。

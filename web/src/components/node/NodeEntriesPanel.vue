@@ -24,6 +24,7 @@ import {
   type LbStatusMeta,
 } from '@/components/lb'
 import InboundChainModal from './InboundChainModal.vue'
+import InboundEgressesModal from './InboundEgressesModal.vue'
 import InboundDestModal from './InboundDestModal.vue'
 import InboundFormModal from './InboundFormModal.vue'
 import MieruChainModal from './MieruChainModal.vue'
@@ -1439,6 +1440,27 @@ function openChain(i: NodeInbound) {
   chainOpen.value = true
 }
 
+// ---------------------------------------------------------------- 多出口(v23.5)
+
+const egressOpen = ref(false)
+const egressTarget = ref<NodeInbound | null>(null)
+
+function openEgresses(i: NodeInbound) {
+  egressTarget.value = i
+  egressOpen.value = true
+}
+
+/** 只有 VLESS + REALITY 与 Shadowsocks 能做多出口;已经是多出口的入口任何时候都要能打开(切回固定)。 */
+function egressCapable(i: NodeInbound) {
+  return i.protocol === 'VLESS_REALITY' || i.protocol === 'SHADOWSOCKS' || i.egress_mode === 'MULTI'
+}
+
+function multiChip(i: NodeInbound) {
+  if (i.egress_mode !== 'MULTI' && i.deployed_egress_mode !== 'MULTI') return ''
+  const pending = i.egress_mode !== i.deployed_egress_mode ? '(待下发)' : ''
+  return i.egress_mode === 'MULTI' ? `多出口 · ${i.egress_count}${pending}` : `改回固定出口${pending}`
+}
+
 // ---------------------------------------------------------------- nginx / realm 转发
 
 // 表单本身在 RelayFormModal 里(v23.3 抽出来,链路画布也用它):转发目标走统一的选择器,
@@ -1571,6 +1593,9 @@ onMounted(async () => {
           <span class="nr__sb-name">{{ rowName(row) }}</span>
           <LbStatusTag :meta="familyOf(row)" />
           <LbStatusTag v-if="row.kind === 'singbox' && row.inbound.unmetered" :meta="unmeteredMeta" />
+          <span v-if="row.kind === 'singbox' && multiChip(row.inbound)" class="lb-chip" title="同一个端口按凭据分到多个出口,订阅里每个出口一条节点">
+            {{ multiChip(row.inbound) }}
+          </span>
           <span v-if="rowRate(row)" class="lb-chip lb-tabular" title="流量倍率:这个入口的用户流量按这个倍数计入用户额度">
             {{ rowRate(row) }}
           </span>
@@ -1595,6 +1620,7 @@ onMounted(async () => {
               握手目标
             </a-button>
             <a-button size="small" type="link" @click="openChain(row.inbound)">出口</a-button>
+            <a-button v-if="egressCapable(row.inbound)" size="small" type="link" @click="openEgresses(row.inbound)">多出口</a-button>
             <a-button size="small" type="link" title="按顺序编排入口 → 中间跳 → 落地(最多四台机器)" @click="openLinear(row.inbound)">
               多跳
             </a-button>
@@ -1648,6 +1674,13 @@ onMounted(async () => {
               v-if="record.kind === 'singbox' && record.inbound.unmetered"
               :meta="unmeteredMeta"
             />
+            <span
+              v-if="record.kind === 'singbox' && multiChip(record.inbound)"
+              class="lb-chip"
+              title="同一个端口按凭据分到多个出口,订阅里每个出口一条节点"
+            >
+              {{ multiChip(record.inbound) }}
+            </span>
             <span
               v-if="rowRate(record)"
               class="lb-chip lb-tabular"
@@ -1717,6 +1750,7 @@ onMounted(async () => {
               握手目标
             </a-button>
             <a-button size="small" type="link" @click="openChain(record.inbound)">出口</a-button>
+            <a-button v-if="egressCapable(record.inbound)" size="small" type="link" @click="openEgresses(record.inbound)">多出口</a-button>
             <a-button size="small" type="link" title="按顺序编排入口 → 中间跳 → 落地(最多四台机器)" @click="openLinear(record.inbound)">
               多跳
             </a-button>
@@ -1890,6 +1924,11 @@ onMounted(async () => {
       :node-label="nodeLabel"
       :landings="landingInbounds"
       @changed="emit('changed')"
+    />
+    <InboundEgressesModal
+      v-model:open="egressOpen"
+      :inbound="egressTarget"
+      @saved="emit('changed')"
     />
     <InboundChainModal
       v-model:open="chainOpen"

@@ -56,6 +56,7 @@ function body() {
     target_kind: (form.value.target?.kind ?? 'INBOUND') as 'INBOUND' | 'EXTERNAL' | 'RELAY',
     target_id: form.value.target?.id ?? 0,
     target_endpoint_id: form.value.target?.endpoint_id ?? 0,
+    target_egress_id: form.value.target?.egress_id ?? 0,
     user_ids: form.value.user_ids,
   }
 }
@@ -161,6 +162,7 @@ async function doSave(apply: boolean) {
       target_external_id: b.target_kind === 'EXTERNAL' ? b.target_id : 0,
       target_relay_id: b.target_kind === 'RELAY' ? b.target_id : 0,
       target_endpoint_id: b.target_endpoint_id,
+      target_egress_id: b.target_egress_id,
     })
     if (r.error) message.error(`入口已保存,但下发没完成:${r.error}`)
     else message.success('链路已生效')

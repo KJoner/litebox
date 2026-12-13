@@ -69,6 +69,12 @@ type Proxy struct {
 
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
+
+	// NodeScope 是允许把它当出口 / 落地的机器(external_proxy_node_scope),空 = 不限(v23.5)。
+	// 只在某台主机内网才连得上的 SOCKS5 用它:别的机器拿去当出口只会得到一条永远连不上的出口。
+	NodeScope []int64 `json:"node_scope"`
+	// HasRawURI 表示有原始分享链接。没有的非 SS 线路(比如从 sing-box 出站 JSON 导入的)只能当出口。
+	HasRawURI bool `json:"has_share_link"`
 }
 
 // EffectiveDisplayName 是最终发给用户的名字。
@@ -157,6 +163,8 @@ func (s *Store) scan(scan func(dest ...any) error) (*Proxy, error) {
 			return nil, fmt.Errorf("解密外部代理 %d 的原始链接: %w", p.ID, err)
 		}
 	}
+	p.HasRawURI = p.RawURI != ""
+	p.NodeScope = []int64{}
 	return &p, nil
 }
 
@@ -217,7 +225,7 @@ func (s *Store) Create(ctx context.Context, p CreateParams) (*Proxy, error) {
 		p.SourceID, p.Name, p.DisplayName, p.RawName, string(p.Protocol), p.Server, p.Port,
 		paramsEnc, rawURIEnc, p.AccessTierID, p.SubscriptionEnabled,
 		p.SortOrder, p.PublicRemark, p.MaintenanceMessage, p.ExpiresAt,
-		string(p.Origin), IdentityKey(p.Protocol, p.Server, p.Port), string(p.Status), now, now)
+		string(p.Origin), ProxyIdentity(p.Protocol, p.Server, p.Port, p.Params.Username), string(p.Status), now, now)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrNameConflict
@@ -253,9 +261,11 @@ func (s *Store) normalizeCreate(ctx context.Context, p *CreateParams) error {
 	// 参数 —— 而丢掉之后用户能连上、网页能开,只有某些场景不通,
 	// 没有人会往「订阅生成时丢了一个参数」上想。
 	// 有原始链接就没有这个问题:URI 与 base64 格式一律原样透传。
-	if p.Protocol != ProtocolShadowsocks && strings.TrimSpace(p.RawURI) == "" {
-		return fmt.Errorf("%s 线路请粘贴它的分享链接添加,面板不按字段拼这类链接",
-			p.Protocol.Label())
+	//
+	// v23.5 起只在【要进订阅】时才要求:没有分享链接的线路(从 sing-box 出站 JSON 导入的那种)
+	// 照样能登记,只是只能当出口 —— 当出口用的是 Params,不需要链接。
+	if err := CheckSubscribable(p.Protocol, p.RawURI, p.SubscriptionEnabled); err != nil {
+		return err
 	}
 	if err := p.Params.Validate(p.Protocol); err != nil {
 		return err
@@ -328,7 +338,13 @@ func (s *Store) Get(ctx context.Context, id int64) (*Proxy, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return p, err
+	if err != nil {
+		return nil, err
+	}
+	if p.NodeScope, err = s.NodeScope(ctx, p.ID); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // ListFilter 是列表查询的过滤条件。
@@ -372,7 +388,20 @@ func (s *Store) List(ctx context.Context, f ListFilter) ([]*Proxy, error) {
 		}
 		out = append(out, p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	scopes, err := s.NodeScopes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range out {
+		if sc := scopes[p.ID]; sc != nil {
+			p.NodeScope = sc
+		}
+	}
+	return out, nil
 }
 
 // CountExcluded 供界面上那个「显示已排除(N)」的开关用。
@@ -437,6 +466,11 @@ func (s *Store) Update(ctx context.Context, id int64, p UpdateParams) (*Proxy, U
 	subEnabled := old.SubscriptionEnabled
 	if p.SubscriptionEnabled != nil {
 		subEnabled = *p.SubscriptionEnabled
+	}
+	if subEnabled && !old.SubscriptionEnabled {
+		if err := CheckSubscribable(old.Protocol, old.RawURI, true); err != nil {
+			return nil, effect, err
+		}
 	}
 	expiresAt := old.ExpiresAt
 	if p.ExpiresAt != nil {
@@ -564,6 +598,15 @@ func (s *Store) SetStatus(ctx context.Context, id int64, status Status) error {
 
 // SetSubscriptionEnabled 单独开关某条条目是否进订阅。
 func (s *Store) SetSubscriptionEnabled(ctx context.Context, id int64, enabled bool) error {
+	if enabled {
+		old, err := s.Get(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := CheckSubscribable(old.Protocol, old.RawURI, true); err != nil {
+			return err
+		}
+	}
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE external_proxies SET subscription_enabled = ?, updated_at = ?
 		  WHERE id = ? AND deleted_at IS NULL`,
@@ -607,9 +650,8 @@ func (s *Store) ReplaceEndpoint(
 	// 只能整条链接换。少了这一句,改一次地址就会把原始链接清空,
 	// 而那条线路此后在订阅里下发不出来 —— 面板不报错,
 	// 只是它从用户的客户端里消失了。
-	if old.Protocol != ProtocolShadowsocks && strings.TrimSpace(rawURI) == "" {
-		return nil, fmt.Errorf("%s 线路请粘贴新的分享链接,面板不按字段拼这类链接",
-			old.Protocol.Label())
+	if err := CheckSubscribable(old.Protocol, rawURI, old.SubscriptionEnabled); err != nil {
+		return nil, err
 	}
 	if err := params.Validate(old.Protocol); err != nil {
 		return nil, err
@@ -641,7 +683,7 @@ func (s *Store) ReplaceEndpoint(
 		       identity_key = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		normalized, port, paramsEnc, rawURIEnc,
-		IdentityKey(old.Protocol, normalized, port),
+		ProxyIdentity(old.Protocol, normalized, port, params.Username),
 		time.Now().UTC().Format(time.RFC3339), id); err != nil {
 		return nil, err
 	}

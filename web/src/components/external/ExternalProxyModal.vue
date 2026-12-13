@@ -8,6 +8,7 @@ import {
   type AccessTier,
   type ExternalProtocol,
   type ExternalProxy,
+  type Node,
 } from '@/api/client'
 import ExpiryFields from '@/components/expiry/ExpiryFields.vue'
 import { useExpiryForm } from '@/components/expiry/useExpiryForm'
@@ -54,6 +55,23 @@ const parsedNote = ref('')
 
 /** Shadowsocks 之外的协议不按字段拼链接,那几个输入框整个不显示。 */
 const isSS = computed(() => protocol.value === 'SHADOWSOCKS')
+/** SOCKS5(v23.5)只能当出口:没有分享链接、不进订阅,地址与认证按字段填。 */
+const isSocks = computed(() => protocol.value === 'SOCKS')
+/** 地址与凭据按字段填的两种协议。 */
+const byFields = computed(() => isSS.value || isSocks.value)
+/** 进不了订阅的线路:SOCKS5,以及没有分享链接的非 Shadowsocks 线路(从 sing-box 出站 JSON 导入的)。 */
+const notSubscribable = computed(() => {
+  if (isSocks.value) return '只能当出口,不能进订阅:SOCKS5 没有通用的分享链接,用户的客户端也不该拿到它的认证'
+  const p = props.proxy
+  if (p && !isSS.value && !p.has_share_link) return '没有分享链接(从 sing-box 出站 JSON 导入),只能当出口,不能进订阅'
+  return ''
+})
+/** 可用范围:空 = 不限。只在某台主机内网才连得上的线路要设。 */
+const scope = ref<number[]>([])
+const nodes = ref<Node[]>([])
+const nodeOptions = computed(() =>
+  nodes.value.map((n) => ({ value: n.id, label: n.display_name ? `${n.display_name}(${n.name})` : n.name })),
+)
 
 const blank = {
   uri: '',
@@ -65,6 +83,7 @@ const blank = {
   password: '',
   plugin: '',
   plugin_opts: '',
+  username: '',
   access_tier_id: 1,
   subscription_enabled: true,
   sort_order: 0,
@@ -96,6 +115,11 @@ watch(
     const p = props.proxy
     // 供应商到期:有来源的条目默认跟随来源,没档案时不单独设置。
     expiryForm.fill(p?.expiry, !!p?.source_id)
+    scope.value = [...(p?.node_scope ?? [])]
+    void api
+      .nodes()
+      .then((r) => (nodes.value = r.items))
+      .catch(() => (nodes.value = []))
     if (!p) {
       protocol.value = 'SHADOWSOCKS'
       Object.assign(form, blank, { access_tier_id: props.tiers[0]?.id ?? 1 })
@@ -166,6 +190,11 @@ function close() {
   emit('update:open', false)
 }
 
+function socksAddrChanged() {
+  const p = props.proxy
+  return !!p && (form.server !== p.server || (form.port ?? 0) !== p.port)
+}
+
 async function submit() {
   if (!form.name.trim()) {
     serverError.value = '请填写内部名称'
@@ -188,15 +217,25 @@ async function submit() {
         password: form.password,
         plugin: form.plugin,
         plugin_opts: form.plugin_opts,
+        username: form.username,
         access_tier_id: form.access_tier_id,
-        subscription_enabled: form.subscription_enabled,
+        subscription_enabled: notSubscribable.value ? false : form.subscription_enabled,
         sort_order: form.sort_order,
         public_remark: form.public_remark,
         maintenance_message: form.maintenance_message,
         expires_at: form.expires_at || null,
       })
+      let scopeErr = ''
+      if (scope.value.length) {
+        try {
+          await api.setExternalProxyScope(created.id, scope.value)
+        } catch (e) {
+          scopeErr = e instanceof ApiError ? e.message : '设置失败'
+        }
+      }
       const expiryErr = await expiryForm.save('EXTERNAL_PROXY', created.id)
       if (expiryErr) message.warning(`已添加,但到期档案没能保存:${expiryErr}`)
+      else if (scopeErr) message.warning(`已添加,但可用范围没能保存:${scopeErr}`)
       else message.success('已添加')
     } else {
       const id = props.proxy!.id
@@ -213,6 +252,18 @@ async function submit() {
           plugin: form.plugin,
           plugin_opts: form.plugin_opts,
         })
+      } else if (!endpointReadonly.value && isSocks.value && (form.username || form.password || socksAddrChanged())) {
+        // 认证不回显,改了地址也要把认证一起填上(留空表示无认证)。id 不变,多出口节点的用户凭据不变。
+        await api.replaceExternalProxyEndpoint(id, {
+          server: form.server,
+          port: form.port ?? 0,
+          username: form.username,
+          password: form.password,
+        })
+      }
+      const oldScope = [...(props.proxy!.node_scope ?? [])].sort((a, b) => a - b).join(',')
+      if ([...scope.value].sort((a, b) => a - b).join(',') !== oldScope) {
+        await api.setExternalProxyScope(id, scope.value)
       }
       const { effect } = await api.updateExternalProxy(id, {
         name: form.name,
@@ -282,6 +333,17 @@ async function submit() {
           </div>
         </a-form-item>
 
+        <a-form-item v-if="mode === 'manual'" label="协议">
+          <a-radio-group v-model:value="protocol" size="small">
+            <a-radio-button value="SHADOWSOCKS">Shadowsocks</a-radio-button>
+            <a-radio-button value="SOCKS">SOCKS5</a-radio-button>
+          </a-radio-group>
+          <div v-if="isSocks" class="ep__help">
+            SOCKS5 只能当入口的出口(包括多出口入口的一个出口),不进订阅。
+            批量登记用「外部代理」页上的「导入 JSON」(sing-box 出站格式)。
+          </div>
+        </a-form-item>
+
         <a-form-item v-if="mode === 'uri'" label="分享链接" required>
           <a-input-group compact>
             <a-input
@@ -336,7 +398,7 @@ async function submit() {
         description="这些字段是你改过的,下次同步不会被上游覆盖。要让它重新跟随上游,把对应输入框清空即可。"
       />
 
-      <a-row v-if="isSS" :gutter="12">
+      <a-row v-if="byFields" :gutter="12">
         <a-col :span="14">
           <a-form-item label="服务器地址">
             <a-input v-model:value="form.server" :disabled="endpointReadonly" />
@@ -370,11 +432,28 @@ async function submit() {
         <a-input-password v-model:value="form.password" :disabled="endpointReadonly" />
       </a-form-item>
 
-      <a-descriptions v-if="!isSS" :column="2" size="small" bordered class="ep__gap">
+      <a-row v-if="isSocks" :gutter="12">
+        <a-col :span="12">
+          <a-form-item label="用户名">
+            <a-input v-model:value="form.username" :disabled="endpointReadonly" autocomplete="off" />
+          </a-form-item>
+        </a-col>
+        <a-col :span="12">
+          <a-form-item label="密码">
+            <a-input-password v-model:value="form.password" :disabled="endpointReadonly" autocomplete="new-password" />
+          </a-form-item>
+        </a-col>
+      </a-row>
+      <div v-if="isSocks && isEdit" class="ep__help ep__help--row">
+        认证不回显。改地址或认证时把用户名与密码一起填上(都留空且地址没改表示不动);
+        这条线路的 id 不变,多出口入口上用户手里的凭据也不变,只要把用到它的机器重新下发。
+      </div>
+
+      <a-descriptions v-if="!byFields" :column="2" size="small" bordered class="ep__gap">
         <a-descriptions-item label="协议">{{ protocol }}</a-descriptions-item>
         <a-descriptions-item label="地址">{{ form.server }}:{{ form.port }}</a-descriptions-item>
       </a-descriptions>
-      <div v-if="!isSS" class="ep__help ep__help--row">
+      <div v-if="!byFields" class="ep__help ep__help--row">
         这类线路的地址与凭据只跟着<strong>分享链接</strong>走,面板不按字段拼它们。
         换了地址或密码,把新链接整条粘进来。
       </div>
@@ -431,7 +510,23 @@ async function submit() {
       <ExpiryFields v-model="expiryForm.form.value" :disabled="expiryForm.inherit.value" compact />
 
       <a-form-item label="下发到用户订阅">
-        <a-switch v-model:checked="form.subscription_enabled" />
+        <a-switch v-model:checked="form.subscription_enabled" :disabled="!!notSubscribable" />
+        <div v-if="notSubscribable" class="ep__help">{{ notSubscribable }}</div>
+      </a-form-item>
+
+      <a-form-item label="可用范围">
+        <a-select
+          v-model:value="scope"
+          mode="multiple"
+          :options="nodeOptions"
+          placeholder="不限(任何机器都能把它当出口)"
+          option-filter-prop="label"
+          allow-clear
+        />
+        <div class="ep__help">
+          只在某台主机内网才连得上的线路(例如那台机器局域网里的 SOCKS5)在这里限定机器:
+          别的机器拨不到它,选它当出口会被拒绝。收窄范围时,范围外还在用它的入口会挡住这次保存。
+        </div>
       </a-form-item>
 
       <a-form-item label="公开备注">
