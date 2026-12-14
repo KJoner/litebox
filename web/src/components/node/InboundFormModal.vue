@@ -21,9 +21,12 @@ import {
   type SnellV6Mode,
   type NodeAddress,
   type InboundEndpointInput,
+  type ChainApplyResult,
+  type LinearChainPlan,
   usesReality,
 } from '@/api/client'
 import EndpointsEditor from './EndpointsEditor.vue'
+import InboundExitPanel from './InboundExitPanel.vue'
 import { LbStatusTag, lbDangerConfirm } from '@/components/lb'
 
 /**
@@ -36,6 +39,10 @@ import { LbStatusTag, lbDangerConfirm } from '@/components/lb'
  *
  * 新增与编辑共用一个表单,与后端 InboundParams 的约定一致:
  * 两边各写一份校验,某天加了一项只改到一处,就会出现同样的怪事。
+ *
+ * 出口(单出口 / 多出口 / 多跳链式)是同一个弹窗的第二个 Tab(InboundExitPanel)。
+ * 新增时出口跟入口在同一个请求里写进库(不先建成直连再改,CHAIN05);编辑时先存入口、再按出口模式各自的规矩保存
+ * (单出口与多跳要按顺序下发,之前确认一次;多出口只写库)。没打开过「出口设置」就不碰出口。
  */
 const props = defineProps<{
   open: boolean
@@ -46,6 +53,8 @@ const props = defineProps<{
   tiers: AccessTier[]
   /** 这台机器已有的入口数,新增时用来给排序一个不重复的默认值。 */
   existingCount: number
+  /** 打开时落在哪个 Tab:行上的「出口」按钮直接打开出口设置 */
+  initialTab?: 'entry' | 'exit'
 }>()
 
 const emit = defineEmits<{
@@ -54,9 +63,24 @@ const emit = defineEmits<{
   saved: []
   /** 有请求在跑时抬起,容器据此屏蔽遮罩点击与 ESC。 */
   busy: [label: string]
+  /** 出口改了并按顺序下发过(或下发失败):两台机器各自的结果,调用方据此显示停在哪一步 */
+  chainApplied: [ChainApplyResult | null]
 }>()
 
 const running = ref('')
+
+// ---------------------------------------------------------------- 两个 Tab
+//
+// 出口面板第一次切过去才挂上(之后切回入口设置也留着它的状态):没看过出口就保存时,一个出口相关的请求都不发,
+// 也不为一次只改名字的编辑去读出口列表与候选。每次打开换一个 key,上一次没保存的出口选择不会带进来。
+const tab = ref<'entry' | 'exit'>('entry')
+const exitVisited = ref(false)
+const panelKey = ref(0)
+const exitPanel = ref<InstanceType<typeof InboundExitPanel> | null>(null)
+
+watch(tab, (t) => {
+  if (t === 'exit') exitVisited.value = true
+})
 
 // V16:订阅地址条目。addresses 是这台机器的地址池(host 之外),
 // endpoints 是这个入口下发哪几条地址。
@@ -124,12 +148,21 @@ const rateNotApplicable = computed(() => {
   return ''
 })
 
+// 握手目标的扫描结果(用法见下面「握手目标」那一段)。**必须声明在下面那个 immediate 的 watch 之前**:
+// 入口管理页是在打开的同一刻才挂上这个弹窗的,immediate 回调在 setup 里当场执行,
+// 那时还没声明的 const 会抛 TDZ 错误(Vue 只记一行日志),表单就停在空白 —— 端口 0、名字为空。
+const dests = ref<DestCheckResult[]>([])
+const destError = ref('')
+
 // 每次打开都按当前 inbound 重置。留着上一次的值会让"新增"带上刚编辑过的
 // 那个入口的端口,而端口冲突是保存时才报的 —— 管理员会以为是自己填错了。
 watch(
   () => props.open,
   (open) => {
     if (!open) return
+    tab.value = props.initialTab ?? 'entry'
+    exitVisited.value = tab.value === 'exit'
+    panelKey.value++
     dests.value = []
     destError.value = ''
     void loadAddrsEndpoints()
@@ -212,9 +245,6 @@ watch(
 //
 // 后者是硬约束:切协议要求 handshake_checked_at 不为 NULL,
 // 而那一列只有 ApplyHandshakeDest 会写。
-
-const dests = ref<DestCheckResult[]>([])
-const destError = ref('')
 
 /** 扫描是只读的:它只是从节点出口去看那几个域名长什么样。 */
 async function scanDests() {
@@ -354,58 +384,179 @@ const ipv6NameWillChange = computed(() => {
   return after === '' && form.value.display_name.trim() !== cur.display_name
 })
 
+function entryProblem(): string {
+  if (!form.value.display_name.trim()) return '请填写入口名称'
+  if (!form.value.listen_port) return '请填写主机监听端口'
+  return ''
+}
+
+function setBusy(label: string) {
+  running.value = label
+  emit('busy', label)
+}
+
 async function submit() {
-  if (!form.value.display_name.trim()) {
-    message.warning('请填写入口名称')
+  const bad = entryProblem()
+  if (bad) {
+    tab.value = 'entry'
+    message.warning(bad)
     return
   }
-  if (!form.value.listen_port) {
-    message.warning('请填写主机监听端口')
+  const plan = exitPanel.value?.plan()
+  if (plan?.changed && plan.blocked) {
+    tab.value = 'exit'
+    message.warning(`出口设置还不能保存:${plan.blocked}`)
     return
   }
-  // 改名是【改不回来】的那一类:把名字改回去也删不掉用户客户端里那份旧节点。
-  // 所以它比普通保存多一档摩擦 —— 但没到打字确认那一档,因为没有人会因此断线。
+  // 两种后果合在一个确认框里说:改 IPv6 条目名是【改不回来】的那一类(把名字改回去也删不掉用户客户端里那份旧节点),
+  // 改出口去向会按顺序下发、重启 sing-box。各弹一次的话,第二个框出现时第一件事已经做完了。
+  const impacts: string[] = []
   if (ipv6NameWillChange.value) {
-    lbDangerConfirm({
-      title: '确认修改 IPv6 条目的名称?',
-      okType: 'primary',
-      okText: '确认保存',
-      impacts: [
-        '已经导入过订阅的用户,客户端里会多出一份新的 IPv6 节点。',
-        '旧的那一份不会自己消失,要用户手工删掉 —— 把名字改回去也删不掉它。',
-        '两份都连得上同一台机器,所以不会有人因此断线。',
-      ],
-      footer: '还没导入订阅、或者之后会重新拉一次订阅的人不受影响。',
-      onOk: () => doSave(),
-    })
+    impacts.push(
+      'IPv6 条目改名:已经导入过订阅的用户,客户端里会多出一份新的 IPv6 节点;旧的那一份不会自己消失,要用户手工删掉 —— 把名字改回去也删不掉它。两份都连得上同一台机器,不会有人因此断线。',
+    )
+  }
+  const deploys = plan?.changed && !plan.blocked ? plan.deployImpacts : []
+  impacts.push(...deploys)
+  if (!impacts.length) {
+    await doSave()
     return
   }
-  await doSave()
+  lbDangerConfirm({
+    title: deploys.length ? `保存入口,并${plan?.summary ?? '改出口'}?` : '确认修改 IPv6 条目的名称?',
+    okType: deploys.length ? 'danger' : 'primary',
+    okText: deploys.length ? '保存并下发' : '确认保存',
+    impacts,
+    footer: deploys.length
+      ? '先保存入口,再写入出口并按顺序下发。多台机器分阶段下发,不是一个能原子回滚的事务:失败时已下发的那台保持新配置,这台机器自动回滚。'
+      : '还没导入订阅、或者之后会重新拉一次订阅的人不受影响。',
+    onOk: () => {
+      void doSave()
+    },
+  })
 }
 
 async function doSave() {
-  running.value = props.inbound ? '正在保存入口' : '正在新增入口'
-  emit('busy', running.value)
+  if (props.inbound) await saveExisting(props.inbound.id)
+  else await saveNew()
+}
+
+/** 新增:入口与出口一个请求写进库;出口要按顺序下发的,建好之后再问一次。 */
+async function saveNew() {
+  setBusy('正在新增入口')
+  const panel = exitPanel.value
+  let entryID = 0
   try {
-    let entryID: number
-    if (props.inbound) {
-      await api.updateInbound(props.inbound.id, { ...form.value })
-      entryID = props.inbound.id
-    } else {
-      entryID = (await api.createInbound(props.node.id, { ...form.value })).inbound.id
-    }
+    const exit = panel?.createExit()
+    const res = await api.createInbound(props.node.id, { ...form.value, ...(exit ? { exit } : {}) })
+    entryID = res.inbound.id
     // 订阅地址条目单独保存(V16)。空列表表示按「管理 IP + 跟随」下发一条。
     await api.saveInboundEndpoints('SINGBOX', entryID, endpoints.value)
-    emit('update:open', false)
-    emit('saved')
+  } catch (e) {
+    setBusy('')
+    if (e instanceof ApiError && e.status === 409 && e.payload && typeof e.payload === 'object' && 'plan' in e.payload) {
+      panel?.showLinearPlan((e.payload as { plan: LinearChainPlan }).plan)
+      tab.value = 'exit'
+      message.warning('多跳路径通不过,入口没有建。逐段原因见「出口设置」')
+      return
+    }
+    if (entryID) {
+      // 入口与出口已经建好,只是地址条目没存进去:关掉弹窗让列表刷新,再说清楚哪一步没做成。
+      emit('update:open', false)
+      emit('saved')
+      message.error(`入口已建好,但订阅地址没存进去:${e instanceof ApiError ? e.message : '保存失败'}`)
+      return
+    }
+    message.error(e instanceof ApiError ? e.message : '保存失败')
+    return
+  }
+  setBusy('')
+  emit('update:open', false)
+  emit('saved')
+  if (!panel?.createdNeedsOrderedDeploy()) {
     // 说「下次部署后生效」而不是「已保存」:自动部署会重启 sing-box,
     // 把这台机器上全部入口的在线连接一起踢掉,而他动的只是其中一个。
     message.success('已保存。入口的变更要重新部署这台机器才会生效')
+    return
+  }
+  lbDangerConfirm({
+    title: '入口与出口已保存,现在按顺序下发?',
+    okText: '现在下发',
+    cancelText: '稍后再下发',
+    impacts: [
+      '先下发出口那一头(写入这条链路的凭据),再下发这台机器;多跳时从落地往入口逐台下发',
+      `每台都会重启 sing-box,断开它上面【全部入口】的在线连接 —— 包括 ${props.node.display_name || props.node.name}`,
+      '分阶段下发,不是一个能原子回滚的事务:失败时已下发的那台保持新配置,这台机器自动回滚',
+    ],
+    footer: '选「稍后再下发」的话,入口与出口都已经写进库,之后在入口列表里点「下发」。这台机器的下发会先检查出口那一头有没有同步。',
+    onOk: () => {
+      void deployNew(entryID)
+    },
+  })
+}
+
+async function deployNew(entryID: number) {
+  const panel = exitPanel.value
+  if (!panel) return
+  emit('busy', '正在按顺序下发')
+  try {
+    const r = await panel.deployCreated(entryID)
+    if (r.error) message.error(`入口已保存,但下发没完成:${r.error}`)
+    else message.success(r.message || '链路已生效')
+    emit('chainApplied', r.chain ?? null)
   } catch (e) {
-    message.error(e instanceof ApiError ? e.message : '保存失败')
+    message.error(`入口已保存,但下发没完成:${e instanceof ApiError ? e.message : '下发失败'}`)
+    emit('chainApplied', null)
   } finally {
-    running.value = ''
     emit('busy', '')
+  }
+}
+
+/** 编辑:先存入口,再存出口(改了才存)。出口那一步失败时入口已经存了,弹窗留在出口设置上说清楚。 */
+async function saveExisting(entryID: number) {
+  const panel = exitPanel.value
+  const plan = panel?.plan()
+  setBusy('正在保存入口')
+  try {
+    await api.updateInbound(entryID, { ...form.value })
+    await api.saveInboundEndpoints('SINGBOX', entryID, endpoints.value)
+  } catch (e) {
+    setBusy('')
+    message.error(e instanceof ApiError ? e.message : '保存失败')
+    return
+  }
+  if (!panel || !plan?.changed) {
+    setBusy('')
+    emit('update:open', false)
+    emit('saved')
+    message.success('已保存。入口的变更要重新部署这台机器才会生效')
+    return
+  }
+  setBusy(plan.deployImpacts.length ? '正在写入出口并按顺序下发' : '正在保存出口')
+  try {
+    const r = await panel.commitEdit()
+    emit('saved')
+    if (r.error) {
+      if (r.chain !== undefined) {
+        // 出口已写进库,只是下发没走完:与原来的出口弹窗一样关掉,把两台机器各自的结果交给调用方。
+        emit('update:open', false)
+        emit('chainApplied', r.chain ?? null)
+        message.error(`入口已保存,出口已写入,但下发没完成:${r.error}`)
+        return
+      }
+      tab.value = 'exit'
+      message.warning(`入口已保存;出口:${r.error}`)
+      return
+    }
+    emit('update:open', false)
+    if (r.chain !== undefined) emit('chainApplied', r.chain ?? null)
+    message.success(r.message ? `入口已保存。${r.message}` : '已保存。入口的变更要重新部署这台机器才会生效')
+  } catch (e) {
+    emit('saved')
+    tab.value = 'exit'
+    message.error(`入口已保存,但出口没保存成:${e instanceof ApiError ? e.message : '保存失败'}`)
+  } finally {
+    setBusy('')
   }
 }
 </script>
@@ -414,10 +565,11 @@ async function doSave() {
   <a-modal
     :open="open"
     :title="inbound ? `编辑入口「${inbound.display_name}」` : '新增 sing-box 入口'"
-    :confirm-loading="!!running"
-    :ok-button-props="{ disabled: !!protocolSwitchBlocked }"
+    width="880px"
+    :mask-closable="!running"
+    :closable="!running"
+    :keyboard="!running"
     @update:open="(v: boolean) => emit('update:open', v)"
-    @ok="submit"
   >
     <!-- 跨节点的入口管理页里,同名入口可以有好几个 —— 不写清楚是哪台机器,
          管理员会改到另一台上去,而那一下要重启的是别人的连接。 -->
@@ -425,7 +577,21 @@ async function doSave() {
       所属机器 <b>{{ node.display_name || node.name }}</b>
       <span class="ifm__dim"> · {{ node.host }}</span>
     </p>
-    <a-form layout="vertical" size="small">
+    <a-tabs v-model:active-key="tab" size="small" class="ifm__tabs">
+      <a-tab-pane key="entry" tab="入口设置" />
+      <a-tab-pane key="exit" tab="出口设置" />
+    </a-tabs>
+    <div v-if="exitVisited" v-show="tab === 'exit'" class="ifm__exit">
+      <InboundExitPanel
+        :key="panelKey"
+        ref="exitPanel"
+        :inbound="inbound"
+        :node="node"
+        :protocol="form.protocol"
+        @imported="emit('saved')"
+      />
+    </div>
+    <a-form v-show="tab === 'entry'" layout="vertical" size="small" class="ifm__form">
       <a-form-item label="入口名称(会发给用户)">
         <a-input v-model:value="form.display_name" placeholder="例如:洛杉矶 01-SS" />
       </a-form-item>
@@ -687,6 +853,23 @@ async function doSave() {
         <a-checkbox v-model:checked="form.subscription_enabled">下发到订阅</a-checkbox>
       </a-form-item>
     </a-form>
+    <template #footer>
+      <span v-if="running" class="ifm__running">{{ running }}…</span>
+      <a-button :disabled="!!running" @click="emit('update:open', false)">取消</a-button>
+      <a-button v-if="tab === 'entry'" :disabled="!!running" data-testid="inbound-next-exit" @click="tab = 'exit'">
+        下一步:设置出口
+      </a-button>
+      <a-button v-else :disabled="!!running" @click="tab = 'entry'">上一步:入口设置</a-button>
+      <a-button
+        type="primary"
+        :loading="!!running"
+        :disabled="!!protocolSwitchBlocked"
+        :title="protocolSwitchBlocked"
+        @click="submit"
+      >
+        保存
+      </a-button>
+    </template>
   </a-modal>
 </template>
 
@@ -698,6 +881,29 @@ async function doSave() {
   color: var(--text);
 }
 .ifm__dim {
+  color: var(--text3);
+}
+.ifm__tabs :deep(.ant-tabs-nav) {
+  margin-bottom: 12px;
+}
+/* 两栏排开:弹窗宽了之后单列表单的每一栏都被拉得很长,读起来要横跨整个屏幕。 */
+.ifm__form {
+  column-count: 2;
+  column-gap: 28px;
+}
+.ifm__form :deep(.ant-form-item) {
+  break-inside: avoid;
+}
+@media (max-width: 767px) {
+  .ifm__form {
+    column-count: 1;
+  }
+}
+.ifm__running {
+  margin-right: auto;
+  float: left;
+  line-height: 32px;
+  font-size: var(--fs-xs);
   color: var(--text3);
 }
 .ifm__hint {

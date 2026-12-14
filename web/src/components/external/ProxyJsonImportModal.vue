@@ -27,7 +27,14 @@ const props = defineProps<{
   attachLabel?: string
   /** 入口所在的机器:作为可用范围的默认建议 */
   nodeId?: number
+  /**
+   * 为一个还没保存的新入口收集出口:与关联入口时一样可以勾直连与无变化的行,但服务端不关联任何入口,
+   * 由调用方把结果加进它自己的出口列表,跟着入口一起保存。
+   */
+  collect?: boolean
 }>()
+
+const pickingForEntry = computed(() => !!props.attachInboundId || !!props.collect)
 
 const emit = defineEmits<{
   'update:open': [boolean]
@@ -75,14 +82,14 @@ const ACTION_LABEL: Record<ImportAction, string> = {
 /** 默认勾选:会产生变化的,以及关联入口时的直连。 */
 function defaultChecked(r: JsonImportRow): boolean {
   if (r.action === 'CREATE' || r.action === 'UPDATE') return true
-  if (r.action === 'DIRECT') return !!props.attachInboundId
-  if (r.action === 'UNCHANGED') return !!props.attachInboundId
+  if (r.action === 'DIRECT') return pickingForEntry.value
+  if (r.action === 'UNCHANGED') return pickingForEntry.value
   return false
 }
 
 function selectable(r: JsonImportRow): boolean {
   if (r.action === 'INVALID' || r.action === 'SKIPPED' || r.action === 'DUPLICATE') return false
-  if (r.action === 'DIRECT') return !!props.attachInboundId
+  if (r.action === 'DIRECT') return pickingForEntry.value
   return true
 }
 

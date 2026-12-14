@@ -3515,6 +3515,8 @@ export interface JsonImportResult {
   id: number
   name: string
   error?: string
+  /** 协议、地址或认证换了(用它的机器要重新下发);只改名字或排序时没有 */
+  definition_changed?: boolean
 }
 
 export interface JsonImportCommit {
@@ -4242,8 +4244,9 @@ export const api = {
   // 在线连接一起踢掉,而管理员做的只是动其中一个。界面上写明「下次部署后生效」。
   nodeInbounds: (nodeID: number) =>
     request<{ items: NodeInbound[] }>(`/api/nodes/${nodeID}/inbounds`),
+  /** body.exit 可选:出口在建入口的同一步写进库(单出口 / 多出口 / 多跳),不下发;写不进去时入口不建 */
   createInbound: (nodeID: number, body: Record<string, unknown>) =>
-    request<{ inbound: NodeInbound; needs_deploy: boolean }>(`/api/nodes/${nodeID}/inbounds`, {
+    request<{ inbound: NodeInbound; needs_deploy: boolean; linear_plan?: LinearChainPlan }>(`/api/nodes/${nodeID}/inbounds`, {
       method: 'POST',
       body,
     }),
@@ -4266,7 +4269,8 @@ export const api = {
     request<{ states: Record<string, 'NEVER_DEPLOYED' | 'IN_SYNC' | 'PENDING' | 'UNKNOWN'> }>('/api/mieru-inbounds/apply-states'),
   inboundEgresses: (id: number) => request<InboundEgressesView>(`/api/inbounds/${id}/egresses`),
   /** 整体保存出口模式与列表。不自动部署。 */
-  saveInboundEgresses: (id: number, body: { mode?: EgressMode; egresses: EgressInput[] }) =>
+  /** replace_chain:配着固定出口(链式)的入口直接切到多出口(同一个事务里解除链式去向) */
+  saveInboundEgresses: (id: number, body: { mode?: EgressMode; egresses: EgressInput[]; replace_chain?: boolean }) =>
     request<InboundEgressesView>(`/api/inbounds/${id}/egresses`, { method: 'PUT', body }),
   rotateInboundPSK: (id: number) =>
     request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-psk`, { method: 'POST' }),

@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"github.com/litebox/litebox/internal/audit"
 	"github.com/litebox/litebox/internal/chaingraph"
 	"github.com/litebox/litebox/internal/node"
+	"github.com/litebox/litebox/internal/singbox"
 )
 
 // 入站相关的审计动作。
@@ -157,12 +160,70 @@ func (s *Server) handleListNodeInbounds(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+// inboundExitRequest 是新增入口时一并写入的出口(入口表单的「出口设置」)。
+//
+// 出口在建入口的同一步写进库,不先建成直连再改:中间那段时间里任何一次顺带触发的下发都会把新入口
+// 按直连推上节点,而管理员以为它走的是他选的出口(CHAIN05 禁止的静默回退,与快速组链同一条规矩)。
+// 只写库、不下发;写不进去就把刚建的入口删掉,整个新增失败。
+type inboundExitRequest struct {
+	// Mode:DIRECT(或空)/ NEXT_HOP(单出口,链到一个下一跳)/ MULTI(多出口)/ LINEAR(多跳)。
+	Mode     string             `json:"mode"`
+	NextHop  *node.NextHop      `json:"next_hop"`
+	Egresses []node.EgressInput `json:"egresses"`
+	// Linear 与 /api/chains/linear 的请求体相同,只是 hops[0] 留 0 —— 那是正在新建的这个入口。
+	Linear *node.LinearChain `json:"linear"`
+}
+
+// createInboundRequest 是新增入口的请求:入口参数(与编辑同一个结构体)加可选的出口。
+type createInboundRequest struct {
+	inboundRequest
+	Exit *inboundExitRequest `json:"exit"`
+}
+
+// applyCreateExit 把新入口的出口写进库;返回 LINEAR 的路径计划(只在多跳时有)。
+func (s *Server) applyCreateExit(ctx context.Context, in *node.Inbound, x *inboundExitRequest) (*node.LinearPlan, string, error) {
+	switch strings.ToUpper(strings.TrimSpace(x.Mode)) {
+	case "", "DIRECT":
+		return nil, "", nil
+	case "NEXT_HOP":
+		if x.NextHop == nil || !x.NextHop.Kind.Enabled() || x.NextHop.ID <= 0 {
+			return nil, "", errors.New("请选择出口的下一跳")
+		}
+		if err := s.nodes.Store().SetChainTarget(ctx, in.ID, *x.NextHop); err != nil {
+			return nil, "", err
+		}
+		return nil, "出口 " + string(x.NextHop.Kind) + "#" + strconv.FormatInt(x.NextHop.ID, 10), nil
+	case "MULTI":
+		if x.Egresses == nil {
+			x.Egresses = []node.EgressInput{}
+		}
+		if _, err := s.nodes.Store().ApplyEgresses(ctx, in.ID, singbox.EgressMulti, x.Egresses); err != nil {
+			return nil, "", err
+		}
+		return nil, "多出口 " + strconv.Itoa(len(x.Egresses)) + " 个", nil
+	case "LINEAR":
+		if x.Linear == nil || len(x.Linear.Hops) == 0 || x.Linear.Hops[0] != 0 {
+			return nil, "", errors.New("多跳路径的第一跳必须留给新建的入口(hops[0] = 0)")
+		}
+		c := *x.Linear
+		c.EntryKind = "SINGBOX"
+		c.Hops = append([]int64{in.ID}, c.Hops[1:]...)
+		plan, err := s.nodes.Store().SetChainPath(ctx, c)
+		if err != nil {
+			return plan, "", err
+		}
+		return plan, fmt.Sprintf("多跳 %d 跳,落地 %s #%d", len(c.Hops), c.LandingKind, c.LandingID), nil
+	default:
+		return nil, "", fmt.Errorf("未知的出口模式 %q", x.Mode)
+	}
+}
+
 func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	nodeID, ok := s.nodeIDFromPath(w, r)
 	if !ok {
 		return
 	}
-	var req inboundRequest
+	var req createInboundRequest
 	if err := decodeJSON(r, &req); err != nil {
 		badRequest(w, err)
 		return
@@ -174,17 +235,48 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 		s.writeInboundError(w, err, "新增入口失败")
 		return
 	}
+	exitDetail := ""
+	var plan *node.LinearPlan
+	if req.Exit != nil {
+		var exitErr error
+		plan, exitDetail, exitErr = s.applyCreateExit(r.Context(), in, req.Exit)
+		if exitErr != nil {
+			if delErr := s.nodes.Store().DeleteInbound(r.Context(), in.ID); delErr != nil {
+				s.logger.Error("新增入口:写出口失败后删除刚建的入口也失败", "inbound", in.ID, "error", delErr)
+			}
+			if errors.Is(exitErr, node.ErrLinearInvalid) && plan != nil {
+				writeJSON(w, http.StatusConflict, map[string]any{
+					"error": "多跳路径通不过,入口没有建:" + strings.Join(plan.Problems, ";"), "plan": plan})
+				return
+			}
+			s.writeEgressError(w, exitErr, "出口没写进去,入口没有建")
+			return
+		}
+		// 新入口的出口里可能链到别的入口:那几台机器上的链路凭据要等它们下发才有,与快速组链一样由
+		// 「按顺序下发」(或管理员逐台下发、就绪检查拦住顺序反了的)完成,这里不自动下发。
+		if in, err = s.nodes.Store().GetInbound(r.Context(), in.ID); err != nil {
+			s.writeInboundError(w, err, "新增入口失败")
+			return
+		}
+	}
 	// 新增入站【不自动部署】:它会重启 sing-box 踢掉这台机器上全部在线连接,
 	// 而管理员刚做的事情是"加一个入口",他多半还要接着配等级与握手目标。
 	// 与协议变更同档 —— 可用性问题交给管理员挑时机,安全问题才自动下发。
+	detail := "节点 " + in.NodeName + " 新增入口 " + in.DisplayName +
+		"(" + string(in.Protocol) + ",主机端口 " + strconv.Itoa(in.ListenPort) + ")"
+	if exitDetail != "" {
+		detail += "," + exitDetail
+	}
 	s.audit.Record(r.Context(), audit.Entry{
 		AdminUserID: &admin.ID, Action: actionInboundCreate,
 		TargetType: "inbound", TargetID: strconv.FormatInt(in.ID, 10),
-		Detail: "节点 " + in.NodeName + " 新增入口 " + in.DisplayName +
-			"(" + string(in.Protocol) + ",主机端口 " + strconv.Itoa(in.ListenPort) + ")",
-		ClientIP: clientIP(r, s.trustProxy), Succeeded: true,
+		Detail: detail, ClientIP: clientIP(r, s.trustProxy), Succeeded: true,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"inbound": in, "needs_deploy": true})
+	resp := map[string]any{"inbound": in, "needs_deploy": true}
+	if plan != nil {
+		resp["linear_plan"] = plan
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleUpdateInbound(w http.ResponseWriter, r *http.Request) {

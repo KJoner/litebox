@@ -34,3 +34,11 @@ func (s *Store) SetSortOrder(ctx context.Context, id int64, sortOrder int) error
 	}
 	return nil
 }
+
+// MaxSortOrder 是未删除的外部代理里最大的排序值(一条都没有时为 0)。JSON 导入排到最后时用。
+func (s *Store) MaxSortOrder(ctx context.Context) (int, error) {
+	var v int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(sort_order), 0) FROM external_proxies WHERE deleted_at IS NULL`).Scan(&v)
+	return v, err
+}

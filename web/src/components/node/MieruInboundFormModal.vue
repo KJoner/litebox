@@ -15,6 +15,7 @@ import {
 } from '@/api/client'
 import { lbDangerConfirm } from '@/components/lb/lbDangerConfirm'
 import EndpointsEditor from './EndpointsEditor.vue'
+import MieruExitPanel from './MieruExitPanel.vue'
 
 /**
  * 新增 / 编辑一个 Mieru 入口。
@@ -25,6 +26,9 @@ import EndpointsEditor from './EndpointsEditor.vue'
  * 而管理员分不出哪些是"这个协议没有"、哪些是"还没填"。
  *
  * **端口在这里是一段而不是一个数** —— 多端口跳跃是 mieru 的主要抗封锁特性。
+ *
+ * 出口是第二个 Tab(MieruExitPanel,原来是单独的「出口」弹窗),只在编辑时可用:
+ * 出口的候选与路径预览要以这个入口为起点,而新建时它还不存在。保存出口只写库,与原来一样。
  */
 const props = defineProps<{
   open: boolean
@@ -35,6 +39,8 @@ const props = defineProps<{
   tiers: AccessTier[]
   /** 这台机器已有的入口数,新增时用来给排序一个不重复的默认值。 */
   existingCount: number
+  /** 打开时落在哪个 Tab:行上的「出口」按钮直接打开出口设置 */
+  initialTab?: 'entry' | 'exit'
 }>()
 
 const emit = defineEmits<{
@@ -44,6 +50,14 @@ const emit = defineEmits<{
 }>()
 
 const running = ref('')
+
+const tab = ref<'entry' | 'exit'>('entry')
+const exitVisited = ref(false)
+const panelKey = ref(0)
+const exitPanel = ref<InstanceType<typeof MieruExitPanel> | null>(null)
+watch(tab, (t) => {
+  if (t === 'exit') exitVisited.value = true
+})
 
 const MULTIPLEXING_LABEL: Record<MieruMultiplexing, string> = {
   MULTIPLEXING_OFF: '关闭',
@@ -111,6 +125,9 @@ watch(
   () => props.open,
   (open) => {
     if (!open) return
+    tab.value = props.inbound ? (props.initialTab ?? 'entry') : 'entry'
+    exitVisited.value = tab.value === 'exit'
+    panelKey.value++
     void loadAddrsEndpoints()
     const i = props.inbound
     form.value = i
@@ -164,37 +181,51 @@ const ipv6NameWillChange = computed(() => {
   return after === '' && form.value.display_name.trim() !== cur.display_name
 })
 
+function entryProblem(): string {
+  if (!form.value.display_name.trim()) return '请填写入口名称'
+  if (!form.value.listen_port_start || !form.value.listen_port_end) return '请填写监听端口段的起止端口'
+  // 倒过来的区间在 mita 那边是一个空集合:服务照常起来、一个端口都不听,
+  // 而面板显示"已下发"。这种失败完全静默,所以在这里就拦住。
+  if (form.value.listen_port_end < form.value.listen_port_start) return '监听端口段的结束端口不能小于起始端口'
+  return ''
+}
+
 async function submit() {
-  if (!form.value.display_name.trim()) {
-    message.warning('请填写入口名称')
+  const bad = entryProblem()
+  if (bad) {
+    tab.value = 'entry'
+    message.warning(bad)
     return
   }
-  if (!form.value.listen_port_start || !form.value.listen_port_end) {
-    message.warning('请填写监听端口段的起止端口')
+  const plan = exitPanel.value?.plan()
+  if (plan?.changed && plan.blocked) {
+    tab.value = 'exit'
+    message.warning(`出口设置还不能保存:${plan.blocked}`)
     return
   }
-  if (form.value.listen_port_end < form.value.listen_port_start) {
-    // 倒过来的区间在 mita 那边是一个空集合:服务照常起来、一个端口都不听,
-    // 而面板显示"已下发"。这种失败完全静默,所以在这里就拦住。
-    message.warning('监听端口段的结束端口不能小于起始端口')
-    return
-  }
+  const impacts: string[] = []
   if (ipv6NameWillChange.value) {
-    lbDangerConfirm({
-      title: '确认修改 IPv6 条目的名称?',
-      okType: 'primary',
-      okText: '确认保存',
-      impacts: [
-        '已经导入过订阅的用户,客户端里会多出一份新的 IPv6 节点。',
-        '旧的那一份不会自己消失,要用户手工删掉 —— 把名字改回去也删不掉它。',
-        '两份都连得上同一台机器,所以不会有人因此断线。',
-      ],
-      footer: '还没导入订阅、或者之后会重新拉一次订阅的人不受影响。',
-      onOk: () => doSave(),
-    })
+    impacts.push(
+      'IPv6 条目改名:已经导入过订阅的用户,客户端里会多出一份新的 IPv6 节点;旧的那一份不会自己消失,要用户手工删掉 —— 把名字改回去也删不掉它。两份都连得上同一台机器,不会有人因此断线。',
+    )
+  }
+  if (plan?.changed) impacts.push(...(exitPanel.value?.impacts() ?? []))
+  if (!impacts.length) {
+    await doSave()
     return
   }
-  await doSave()
+  lbDangerConfirm({
+    title: plan?.changed ? `保存「${form.value.display_name.trim()}」的入口与出口设置?` : '确认修改 IPv6 条目的名称?',
+    okType: 'primary',
+    okText: '确认保存',
+    impacts,
+    footer: plan?.changed
+      ? 'mita 的出口代理只认 SOCKS5,拨不出 VLESS 或 Shadowsocks —— 中间借道本机 sing-box 那一跳是协议限制,不是面板绕的路。'
+      : '还没导入订阅、或者之后会重新拉一次订阅的人不受影响。',
+    onOk: () => {
+      void doSave()
+    },
+  })
 }
 
 async function doSave() {
@@ -209,11 +240,30 @@ async function doSave() {
       entryID = (await api.createMieruInbound(props.node.id, { ...form.value })).inbound.id
     }
     await api.saveInboundEndpoints('MIERU', entryID, endpoints.value)
+    let exitNote = ''
+    const panel = exitPanel.value
+    if (props.inbound && panel?.plan().changed) {
+      running.value = '正在保存出口设置'
+      emit('busy', running.value)
+      try {
+        exitNote = await panel.commit()
+      } catch (e) {
+        emit('saved')
+        tab.value = 'exit'
+        if (e instanceof ApiError && e.code === 'STALE_PREVIEW') {
+          panel.reload()
+          message.warning('入口已保存;预览之后链路数据变过了,请重新确认出口')
+        } else {
+          message.error(`入口已保存,但出口没保存成:${e instanceof ApiError ? e.message : '保存失败'}`)
+        }
+        return
+      }
+    }
     emit('update:open', false)
     emit('saved')
     // 说「下次下发后生效」而不是「已保存」:自动下发会重启 mita,
     // 把这台机器上全部 Mieru 连接一起踢掉,而他动的只是其中一个入口。
-    message.success('已保存。Mieru 入口的变更要重新下发这台机器才会生效')
+    message.success(exitNote ? `入口已保存。${exitNote}` : '已保存。Mieru 入口的变更要重新下发这台机器才会生效')
   } catch (e) {
     message.error(e instanceof ApiError ? e.message : '保存失败')
   } finally {
@@ -227,14 +277,28 @@ async function doSave() {
   <a-modal
     :open="open"
     :title="inbound ? `编辑 Mieru 入口「${inbound.display_name}」` : '新增 Mieru 入口'"
-    :confirm-loading="!!running"
+    width="760px"
+    :mask-closable="!running"
+    :closable="!running"
+    :keyboard="!running"
     @update:open="(v: boolean) => emit('update:open', v)"
-    @ok="submit"
   >
     <p class="mfm__where">
       所属机器 <b>{{ node.display_name || node.name }}</b>
       <span class="mfm__dim"> · {{ node.host }}</span>
     </p>
+    <a-tabs v-model:active-key="tab" size="small" class="mfm__tabs">
+      <a-tab-pane key="entry" tab="入口设置" />
+      <a-tab-pane key="exit" :disabled="!inbound">
+        <template #tab>
+          <span :title="inbound ? '' : 'Mieru 入口建好之后才能设出口:出口的候选与路径预览要以这个入口为起点'">出口设置</span>
+        </template>
+      </a-tab-pane>
+    </a-tabs>
+    <div v-if="inbound && exitVisited" v-show="tab === 'exit'">
+      <MieruExitPanel :key="panelKey" ref="exitPanel" :inbound="inbound" :node="node" />
+    </div>
+    <div v-show="tab === 'entry'">
 
     <a-alert type="info" show-icon banner class="mfm__intro">
       <template #message>Mieru 跑在独立的 mita 服务上,不是 sing-box 入站</template>
@@ -350,6 +414,16 @@ async function doSave() {
         <a-input v-model:value="form.public_remark" :maxlength="128" placeholder="用户可见" />
       </a-form-item>
     </a-form>
+    </div>
+    <template #footer>
+      <span v-if="running" class="mfm__running">{{ running }}…</span>
+      <a-button :disabled="!!running" @click="emit('update:open', false)">取消</a-button>
+      <template v-if="inbound">
+        <a-button v-if="tab === 'entry'" :disabled="!!running" @click="tab = 'exit'">下一步:设置出口</a-button>
+        <a-button v-else :disabled="!!running" @click="tab = 'entry'">上一步:入口设置</a-button>
+      </template>
+      <a-button type="primary" :loading="!!running" @click="submit">保存</a-button>
+    </template>
   </a-modal>
 </template>
 
@@ -381,6 +455,15 @@ async function doSave() {
   font-size: var(--fs-xs);
   line-height: 1.6;
   color: var(--warn);
+}
+.mfm__tabs :deep(.ant-tabs-nav) {
+  margin-bottom: 12px;
+}
+.mfm__running {
+  float: left;
+  line-height: 32px;
+  font-size: var(--fs-xs);
+  color: var(--text3);
 }
 .mfm__inline {
   margin-left: 8px;

@@ -79,7 +79,8 @@ func TestPreviewAndCommitJSON(t *testing.T) {
 			t.Errorf("第 %d 行 = %s(%s),应为 %s", i, r.Action, r.Reason, want[i])
 		}
 	}
-	res, err := e.store.CommitJSON(ctx, []byte(sampleOutbounds), ImportOptions{Select: []int{0, 1, 2, 3, 4, 5}})
+	end := 5000
+	res, err := e.store.CommitJSON(ctx, []byte(sampleOutbounds), ImportOptions{Select: []int{0, 1, 2, 3, 4, 5}, EndSort: &end})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +104,10 @@ func TestPreviewAndCommitJSON(t *testing.T) {
 	if p.SubscriptionEnabled || p.Protocol != ProtocolSOCKS || p.Params.Password != "p1" || p.HasRawURI {
 		t.Fatalf("导入的 SOCKS5 = %+v", p)
 	}
+	// 新建的条目按导入顺序排到最后(从 EndSort 起),不再都挤在 0 号位。
+	if p.SortOrder != 5000 || end != 5004 {
+		t.Fatalf("新建条目的排序 = %d,下一个 = %d", p.SortOrder, end)
+	}
 
 	// 第二次导入:换了认证、换了地址(按名字对上),id 不变。
 	changed := strings.Replace(sampleOutbounds, `"password": "p1"`, `"password": "p1-new"`, 1)
@@ -125,8 +130,14 @@ func TestPreviewAndCommitJSON(t *testing.T) {
 	if rows[3].Action != ImportUnchanged {
 		t.Fatalf("没变的应当是 UNCHANGED:%+v", rows[3])
 	}
-	if _, err := e.store.CommitJSON(ctx, []byte(changed), ImportOptions{Select: []int{1, 2}}); err != nil {
+	res, err = e.store.CommitJSON(ctx, []byte(changed), ImportOptions{Select: []int{1, 2}})
+	if err != nil {
 		t.Fatal(err)
+	}
+	for _, r := range res {
+		if !r.DefinitionChanged {
+			t.Fatalf("换了认证 / 地址的行要标 definition_changed(用它的机器要重新下发):%+v", r)
+		}
 	}
 	p, _ = e.store.Get(ctx, ids["家宽-01"])
 	if p.Params.Password != "p1-new" {
@@ -135,6 +146,75 @@ func TestPreviewAndCommitJSON(t *testing.T) {
 	p2, _ := e.store.Get(ctx, ids["家宽-02"])
 	if p2.Port != 20802 {
 		t.Fatal("地址没有更新")
+	}
+}
+
+// 只改了名字重新导入:按地址对上,识别成改名并改过来;定义没变,用它的机器不用重新下发。
+// 新名字被另一条占用时不改名并写明原因;早先导入、排序还是 0 的条目一并挪到最后。
+func TestReimportRenamesAndPlacesAtEnd(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	const one = `[{"type":"socks","tag":"家宽-01","server":"192.0.2.10","server_port":10801,"username":"u1","password":"p1"},
+{"type":"socks","tag":"家宽-02","server":"192.0.2.10","server_port":10802,"username":"u2","password":"p2"}]`
+	// 模拟 v23.5.0 导入的条目:排序都是 0。
+	if _, err := e.store.CommitJSON(ctx, []byte(one), ImportOptions{Select: []int{0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.Create(ctx, CreateParams{Name: "占用", Protocol: ProtocolShadowsocks, Server: "198.51.100.9",
+		Port: 8388, Params: Params{Method: "aes-128-gcm", Password: "x"}, Origin: OriginManual}); err != nil {
+		t.Fatal(err)
+	}
+	renamed := strings.Replace(one, `"家宽-01"`, `"家宽-01-洛杉矶"`, 1)
+	renamed = strings.Replace(renamed, `"家宽-02"`, `"占用"`, 1)
+	rows, err := e.store.PreviewJSON(ctx, []byte(renamed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].Action != ImportUpdate || rows[0].MatchBy != "identity" || rows[0].defChanged || rows[0].rename != "家宽-01-洛杉矶" {
+		t.Fatalf("只改名字的一行 = %+v", rows[0])
+	}
+	if !strings.Contains(strings.Join(rows[0].Changes, ";"), "名称 家宽-01 → 家宽-01-洛杉矶") {
+		t.Fatalf("预览没写出改名:%v", rows[0].Changes)
+	}
+	if rows[1].rename != "" || !strings.Contains(strings.Join(rows[1].Changes, ";"), "已被另一条外部代理占用") {
+		t.Fatalf("新名字被占用时不该改名:%+v", rows[1])
+	}
+	if !rows[0].placeEnd || !rows[1].placeEnd {
+		t.Fatal("排序还是 0 的已有条目要挪到最后")
+	}
+	end := 7000
+	res, err := e.store.CommitJSON(ctx, []byte(renamed), ImportOptions{Select: []int{0, 1}, EndSort: &end})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range res {
+		if r.Error != "" || r.DefinitionChanged {
+			t.Fatalf("改名 / 挪排序不该失败,也不该要求重新下发:%+v", r)
+		}
+	}
+	p, err := e.store.Get(ctx, res[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Name != "家宽-01-洛杉矶" || p.DisplayName != "家宽-01-洛杉矶" || p.SortOrder != 7000 || p.Params.Password != "p1" {
+		t.Fatalf("改名之后 = 名称 %q / 展示名 %q / 排序 %d", p.Name, p.DisplayName, p.SortOrder)
+	}
+	p2, _ := e.store.Get(ctx, res[1].ID)
+	if p2.Name != "家宽-02" || p2.SortOrder != 7001 {
+		t.Fatalf("名字被占用的那条 = %q / 排序 %d", p2.Name, p2.SortOrder)
+	}
+	// 再导一次同一份:名字与排序都已经对上,应当是 UNCHANGED。
+	rows, _ = e.store.PreviewJSON(ctx, []byte(strings.Replace(renamed, `"占用"`, `"家宽-02"`, 1)))
+	for i, r := range rows {
+		if r.Action != ImportUnchanged {
+			t.Fatalf("第 %d 行 = %s %v,应当已一致", i, r.Action, r.Changes)
+		}
+	}
+	// 没写 tag 的出站不按拼出来的名字去改管理员认得的名字。
+	noTag := `[{"type":"socks","server":"192.0.2.10","server_port":10801,"username":"u1","password":"p1"}]`
+	rows, _ = e.store.PreviewJSON(ctx, []byte(noTag))
+	if rows[0].Action != ImportUnchanged || rows[0].rename != "" {
+		t.Fatalf("没 tag 的出站 = %+v", rows[0])
 	}
 }
 

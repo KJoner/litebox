@@ -718,12 +718,29 @@ func (s *Store) unpinnedChainSources(ctx context.Context, inboundID int64) ([]st
 // 切回固定出口时先切模式再存列表(那时列表可以清空)。两步不在一个事务里 —— 第二步失败时第一步的结果
 // 留着,而两种中间状态都是合法的:多出口的列表存了但还是固定出口,或者已经是固定出口、列表还在。
 func (s *Store) ApplyEgresses(ctx context.Context, inboundID int64, mode singbox.EgressMode, inputs []EgressInput) (*EgressEffect, error) {
+	return s.ApplyEgressesWith(ctx, inboundID, mode, inputs, ApplyEgressOptions{})
+}
+
+// ApplyEgressOptions 是 ApplyEgresses 的选项。
+type ApplyEgressOptions struct {
+	// ReplaceFixedChain 为真时,一个配着固定出口(链式)的入口可以直接切到多出口:解除链式去向与切模式在同一个事务里。
+	// 不给这个口子的话,管理员只能先「改回直连」—— 那会立刻下发一次,把入口按直连推上节点,再切多出口又是一次。
+	// 原来的认证终点上的链路凭据照常暂时保留,等这台机器下发成功才撤(noteAuthChange)。
+	ReplaceFixedChain bool
+}
+
+// ApplyEgressesWith 同 ApplyEgresses,多一个选项。
+func (s *Store) ApplyEgressesWith(ctx context.Context, inboundID int64, mode singbox.EgressMode, inputs []EgressInput,
+	opts ApplyEgressOptions) (*EgressEffect, error) {
 	cur, err := s.GetInbound(ctx, inboundID)
 	if err != nil {
 		return nil, err
 	}
 	if mode == "" {
 		mode = cur.EgressMode
+	}
+	if opts.ReplaceFixedChain && mode == singbox.EgressMulti && cur.EgressMode != singbox.EgressMulti && cur.ChainTargetKind.Enabled() {
+		return s.replaceChainWithEgresses(ctx, cur, inputs)
 	}
 	setMode := func() (bool, error) {
 		if mode == cur.EgressMode {
@@ -752,6 +769,39 @@ func (s *Store) ApplyEgresses(ctx context.Context, inboundID int64, mode singbox
 		effect.NeedsDeploy = true
 		effect.Changes = append(effect.Changes, "出口模式 "+egressModeLabel(cur.EgressMode)+" → "+egressModeLabel(mode))
 	}
+	return effect, nil
+}
+
+// replaceChainWithEgresses 把一个固定出口(链式)的入口换成多出口:先存列表(那时仍是固定出口,合法的中间状态),
+// 再在一个事务里解除链式去向并切模式 —— 不存在「已经解除链式、却还是固定出口」的那一刻,
+// 那一刻要是碰上一次顺带的下发,入口会按直连推上节点(CHAIN05 禁止的静默回退)。不自动部署。
+func (s *Store) replaceChainWithEgresses(ctx context.Context, cur *Inbound, inputs []EgressInput) (*EgressEffect, error) {
+	effect, err := s.SaveEgresses(ctx, cur.ID, inputs)
+	if err != nil {
+		return nil, err
+	}
+	probe := *cur
+	probe.ChainTargetKind = ChainTargetNone
+	if err := s.checkEgressMode(ctx, &probe, cur.Protocol, singbox.EgressMulti); err != nil {
+		return effect, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return effect, err
+	}
+	defer tx.Rollback()
+	if err := s.clearChainTx(ctx, tx, cur.ID); err != nil {
+		return effect, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE node_inbounds SET egress_mode = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+		string(singbox.EgressMulti), time.Now().UTC().Format(time.RFC3339), cur.ID); err != nil {
+		return effect, err
+	}
+	if err := tx.Commit(); err != nil {
+		return effect, err
+	}
+	effect.NeedsDeploy = true
+	effect.Changes = append(effect.Changes, "解除固定出口(链式),出口模式 固定出口 → 多出口")
 	return effect, nil
 }
 

@@ -1,5 +1,5 @@
 import { test, expect } from './support/mock'
-import { CANDS, mockCanvas, PREVIEW, SNAP } from './support/topologyData'
+import { CANDS, mockCanvas, mockEntryForm, PREVIEW, SNAP } from './support/topologyData'
 
 /**
  * v23.3 链路画布与统一的下一跳选择器。
@@ -117,20 +117,21 @@ test('出口选择器:多条地址必须选一条,预览写出实际连接与认
   api.on('GET', /^\/api\/topology\/targets/, { json: CANDS })
   api.on('POST', '/api/topology/preview', { json: PREVIEW })
   api.on('POST', '/api/inbounds/1/chain', { json: { result: { target_deploy: null, host_deploy: null, stage: '完成', steps: [] } } })
+  mockEntryForm(api)
   await page.goto('/nodes/1/entries')
-  await page.getByRole('button', { name: '出口' }).first().click()
-  const dialog = page.getByRole('dialog').filter({ hasText: '的下一跳' })
+  await page.getByRole('button', { name: '出口', exact: true }).first().click()
+  const dialog = page.getByRole('dialog').filter({ hasText: '编辑入口「上海-alpha」' })
+  await dialog.getByText('链到下一跳').click()
   await expect(dialog.getByTestId('cand-MIERU:7')).toHaveAttribute('aria-disabled', 'true')
   await expect(dialog.getByTestId('cand-MIERU:7')).toContainText('Mieru 入口不能当任何下一跳')
   await dialog.getByTestId('cand-SINGBOX:2').click()
   await expect(dialog.getByText('这个入口有多条地址,请选一条')).toBeVisible()
-  await expect(dialog.getByRole('button', { name: '下一步' })).toBeDisabled()
   await dialog.getByTestId('ep-22').click()
   await expect(dialog.getByTestId('nexthop-preview')).toContainText('198.51.100.20:2443')
   await expect(dialog.getByTestId('nexthop-preview')).toContainText('新加坡落地 / 新加坡落地B')
   const previews = api.requests('POST', '/api/topology/preview')
   expect(previews.at(-1)?.body).toMatchObject({ from: 'SINGBOX:1', target_kind: 'INBOUND', target_id: 2, target_endpoint_id: 22 })
-  await dialog.getByRole('button', { name: '下一步' }).click()
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByRole('button', { name: '保存并下发' }).click()
   await expect.poll(() => api.requests('POST', '/api/inbounds/1/chain').length).toBe(1)
   expect(api.requests('POST', '/api/inbounds/1/chain')[0].body).toMatchObject({
@@ -148,15 +149,19 @@ test('预览之后数据变了:提交被 409 拒绝,提示重新确认', async (
     status: 409,
     json: { error: '预览之后链路数据变过了', code: 'STALE_PREVIEW', revision: 'rev-0003' },
   })
+  mockEntryForm(api)
   await page.goto('/nodes/1/entries')
-  await page.getByRole('button', { name: '出口' }).first().click()
-  const dialog = page.getByRole('dialog').filter({ hasText: '的下一跳' })
+  await page.getByRole('button', { name: '出口', exact: true }).first().click()
+  const dialog = page.getByRole('dialog').filter({ hasText: '编辑入口「上海-alpha」' })
+  await dialog.getByText('链到下一跳').click()
   await dialog.getByTestId('cand-SINGBOX:2').click()
   await dialog.getByTestId('ep-21').click()
   await expect(dialog.getByTestId('nexthop-preview')).toBeVisible()
-  await dialog.getByRole('button', { name: '下一步' }).click()
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
   await page.getByRole('button', { name: '保存并下发' }).click()
-  await expect(page.getByText('预览之后链路数据变过了,请重新确认')).toBeVisible()
+  // 入口已经存了;出口那一步被 409 拒绝,弹窗留在出口设置上要求重新确认。
+  await expect(page.getByText(/预览之后链路数据变过了,请在「出口设置」里重新确认/)).toBeVisible()
+  await expect(dialog.getByRole('tab', { name: '出口设置' })).toHaveAttribute('aria-selected', 'true')
 })
 
 test('刷新只换状态样式:视口与选中项都留着,不重排、不自动适应全部;刷新失败保留上一次的图', async ({ page, api }) => {

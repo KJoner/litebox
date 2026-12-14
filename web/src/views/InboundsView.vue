@@ -26,8 +26,6 @@ import { LbEmptyState, LbRowCard, LbStatusTag, configStatusMeta, lbDangerConfirm
 } from '@/components/lb'
 import type { LbStatusMeta } from '@/components/lb/statusMeta'
 import { configState, needsDeploy } from '@/components/lb/derive'
-import InboundChainModal from '@/components/node/InboundChainModal.vue'
-import InboundEgressesModal from '@/components/node/InboundEgressesModal.vue'
 import InboundDestModal from '@/components/node/InboundDestModal.vue'
 import InboundFormModal from '@/components/node/InboundFormModal.vue'
 import EntrySortModal, { type SortTarget } from '@/components/node/EntrySortModal.vue'
@@ -36,7 +34,6 @@ import QuickChainModal from '@/components/node/QuickChainModal.vue'
 import SortModeModal from '@/components/lb/SortModeModal.vue'
 import type { SortRow } from '@/components/lb/sortMode'
 import { globalValue, sortByEntryOrder, type EntryOrderKey } from '@/components/node/entryOrder'
-import MieruChainModal from '@/components/node/MieruChainModal.vue'
 import MieruInboundFormModal from '@/components/node/MieruInboundFormModal.vue'
 import ExternalProxyModal from '@/components/external/ExternalProxyModal.vue'
 import ExpiryModal from '@/components/expiry/ExpiryModal.vue'
@@ -598,23 +595,14 @@ function nodeEntriesPath(r: Row): string {
 // ---------------------------------------------------------------- 弹窗
 
 const formOpen = ref(false)
-const chainOpen = ref(false)
-// 多出口(v23.5):只有 sing-box 的 VLESS + REALITY 与 Shadowsocks 入口能做
-const egressOpen = ref(false)
-const egressTarget = ref<NodeInbound | null>(null)
-function openEgresses(r: SingBoxRow) {
-  egressTarget.value = r.inbound
-  egressOpen.value = true
-}
-function egressCapable(r: Row): r is SingBoxRow {
-  return (
-    r.kind === 'singbox' &&
-    (r.inbound.protocol === 'VLESS_REALITY' || r.inbound.protocol === 'SHADOWSOCKS' || r.inbound.egress_mode === 'MULTI')
-  )
-}
+/**
+ * 入口表单落在哪个 Tab。出口(单出口 / 多出口 / 多跳链式)是同一个表单的第二个 Tab,
+ * 行上的「出口」直接打开它 —— 与节点详情里那一行是同一个弹窗。
+ */
+const formTab = ref<'entry' | 'exit'>('entry')
 const destOpen = ref(false)
 // **弹窗的 target 只装 sing-box 行。** Mieru 有自己的一套弹窗
-// (MieruInboundFormModal / MieruChainModal),它们收的是 MieruInbound。
+// (MieruInboundFormModal,出口在它的第二个 Tab),它们收的是 MieruInbound。
 // 合成一个 target 会让每个弹窗都要先判一次"这是哪一类",
 // 而判漏的表现是把一个 Mieru 入口的 id 传给了 sing-box 的接口。
 const target = ref<SingBoxRow | null>(null)
@@ -640,12 +628,14 @@ function openCreate(n: Node) {
     node: n,
   }
   creating.value = true
+  formTab.value = 'entry'
   formOpen.value = true
 }
 
-function openEdit(r: Row) {
+function openEdit(r: Row, tab: 'entry' | 'exit' = 'entry') {
   if (r.kind === 'mieru') {
     mieruTarget.value = r
+    mieruTab.value = tab
     mieruFormOpen.value = true
     return
   }
@@ -662,17 +652,8 @@ function openEdit(r: Row) {
   }
   creating.value = false
   target.value = r
+  formTab.value = tab
   formOpen.value = true
-}
-function openChain(r: SingBoxRow | MieruRow) {
-  if (r.kind === 'mieru') {
-    mieruTarget.value = r
-    mieruChainOpen.value = true
-    return
-  }
-  creating.value = false
-  target.value = r
-  chainOpen.value = true
 }
 function openDest(r: SingBoxRow) {
   creating.value = false
@@ -704,7 +685,7 @@ function remove(r: SingBoxRow | MieruRow) {
 }
 
 const mieruFormOpen = ref(false)
-const mieruChainOpen = ref(false)
+const mieruTab = ref<'entry' | 'exit'>('entry')
 
 // ---------- 外部代理:只给适用的几样,不显示「安装 sing-box」「重启节点」 ----------
 
@@ -1101,8 +1082,7 @@ const columns = [
           </template>
           <template v-else>
             <a-button size="small" :disabled="!!running" @click="openEdit(r)">编辑</a-button>
-            <a-button size="small" :disabled="!!running" @click="openChain(r)">出口</a-button>
-            <a-button v-if="egressCapable(r)" size="small" :disabled="!!running" @click="openEgresses(r)">多出口</a-button>
+            <a-button size="small" :disabled="!!running" @click="openEdit(r, 'exit')">出口</a-button>
             <a-button v-if="r.kind === 'mieru'" size="small" :disabled="!!running" @click="deployMieru(r)">下发</a-button>
             <a-button v-else size="small" :disabled="!!running" @click="doDeploy(r.node)">下发整台</a-button>
             <a-button size="small" danger :disabled="!!running" @click="remove(r)">删除</a-button>
@@ -1261,8 +1241,7 @@ const columns = [
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item @click="openChain(record as SingBoxRow | MieruRow)">出口去向</a-menu-item>
-                  <a-menu-item v-if="egressCapable(record as Row)" @click="openEgresses(record as SingBoxRow)">多出口</a-menu-item>
+                  <a-menu-item @click="openEdit(record as Row, 'exit')">出口设置</a-menu-item>
                   <a-menu-item @click="openAccess(record as SingBoxRow | MieruRow)">入口授权(仅指定用户)</a-menu-item>
                   <a-menu-item @click="openQuickAsEntry((record as SingBoxRow | MieruRow).node.id)">作为入口组链(在这台机器上新建)</a-menu-item>
                   <a-menu-item
@@ -1319,18 +1298,12 @@ const columns = [
         :node="targetNode"
         :tiers="tiers"
         :existing-count="(targetNode.inbounds ?? []).length"
+        :initial-tab="formTab"
         @saved="load"
-      />
-      <InboundChainModal
-        v-model:open="chainOpen"
-        :inbound="target.inbound"
-        :node="targetNode"
-        @applied="load"
+        @chain-applied="load"
       />
       <InboundDestModal v-model:open="destOpen" :inbound="target.inbound" @applied="load" />
     </template>
-
-    <InboundEgressesModal v-model:open="egressOpen" :inbound="egressTarget" @saved="load" />
 
     <!-- Mieru 有自己的一套弹窗:它们收的是 MieruInbound,而且确认文案不一样
          —— 那边下发会踢掉这台机器上全部 sing-box 入口,这边只断一个入口。 -->
@@ -1341,13 +1314,8 @@ const columns = [
         :node="mieruTarget.node"
         :tiers="tiers"
         :existing-count="(mieruTarget.node.mieru_inbounds ?? []).length"
+        :initial-tab="mieruTab"
         @saved="load"
-      />
-      <MieruChainModal
-        v-model:open="mieruChainOpen"
-        :inbound="mieruTarget.mieru"
-        :node="mieruTarget.node"
-        @applied="load"
       />
     </template>
 

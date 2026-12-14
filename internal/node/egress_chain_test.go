@@ -130,6 +130,47 @@ func TestSwitchToMultiBlockedByUnpinnedSources(t *testing.T) {
 	}
 }
 
+// 配着固定出口(链式)的入口可以直接切到多出口(合并后的出口设置):不带选项时照旧拒绝;
+// 带上 ReplaceFixedChain 时解除链式去向与切模式一起落库,原来的落地上那份链路凭据暂时保留到这台机器下发成功。
+func TestReplaceFixedChainWithEgresses(t *testing.T) {
+	svc, host, landing := chainPair(t)
+	ctx := t.Context()
+	lin, hin := only(t, landing), only(t, host)
+	if err := svc.store.SetChain(ctx, hin.ID, ChainTargetInbound, lin.ID); err != nil {
+		t.Fatal(err)
+	}
+	inputs := []EgressInput{{Kind: EgressDirect}}
+	if _, err := svc.store.ApplyEgresses(ctx, hin.ID, singbox.EgressMulti, inputs); !errors.Is(err, ErrMultiEgress) {
+		t.Fatalf("不带选项时配着链式出口的入口切多出口应被拒:%v", err)
+	}
+	effect, err := svc.store.ApplyEgressesWith(ctx, hin.ID, singbox.EgressMulti, inputs, ApplyEgressOptions{ReplaceFixedChain: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !effect.NeedsDeploy {
+		t.Fatal("切到多出口要重新下发")
+	}
+	after, err := svc.store.GetInbound(ctx, hin.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ChainTargetKind.Enabled() || after.EgressMode != singbox.EgressMulti {
+		t.Fatalf("链式去向应已解除、模式应是多出口:kind=%q mode=%q", after.ChainTargetKind, after.EgressMode)
+	}
+	var holds int
+	if err := svc.store.db.QueryRow(`SELECT COUNT(*) FROM chain_credential_holds WHERE source_id = ? AND landing_inbound_id = ?`,
+		hin.ID, lin.ID).Scan(&holds); err != nil {
+		t.Fatal(err)
+	}
+	if holds != 1 {
+		t.Fatalf("原来的落地上的链路凭据要暂时保留到发起方下发成功,保留行 = %d", holds)
+	}
+	code := chainCodeOf(t, svc, hin.ID)
+	if rows := chainUserRows(t, svc, landing.ID, code); len(rows) != 1 {
+		t.Fatalf("保留期间落地上仍要有那份凭据:%v", rows)
+	}
+}
+
 // 多出口入口的出口可以链到另一台机器的入口:出站凭据是这个入口自己的链路凭据,落地上有它;
 // 落地反过来链回这个入口、并选了那个出口时是环,要拒绝;选直连出口不成环。
 func TestMultiEgressChainsToInbound(t *testing.T) {

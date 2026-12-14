@@ -116,6 +116,17 @@ export function mockCanvas(api: ApiMock) {
 
 // —— 统一的下一跳选择器(节点详情里「出口」打开的那个)——
 
+/**
+ * 入口表单(出口设置是它的第二个 Tab)打开时读的地址池与地址条目,保存时写的入口与地址条目。
+ * 保存出口之前一定先存入口,所以凡是在这个弹窗里保存出口的用例都要它。
+ */
+export function mockEntryForm(api: ApiMock) {
+  api.on('GET', '/api/nodes/1/addresses', { json: { items: [] } })
+  api.on('GET', '/api/inbound-endpoints/SINGBOX/1', { json: { items: [] } })
+  api.on('PUT', '/api/inbounds/1', (req) => ({ json: { inbound: { ...(req.body as object), id: 1 }, needs_deploy: false, changes: [] } }))
+  api.on('PUT', '/api/inbound-endpoints/SINGBOX/1', { json: { items: [] } })
+}
+
 export const CANDS = {
   from: { ...SNAP.entries[0], key: 'SINGBOX:1', id: 1 },
   revision: 'rev-0001',

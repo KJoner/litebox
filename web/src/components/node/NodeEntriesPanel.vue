@@ -23,13 +23,9 @@ import {
   lbDangerConfirm,
   type LbStatusMeta,
 } from '@/components/lb'
-import InboundChainModal from './InboundChainModal.vue'
-import InboundEgressesModal from './InboundEgressesModal.vue'
 import InboundDestModal from './InboundDestModal.vue'
 import InboundFormModal from './InboundFormModal.vue'
-import MieruChainModal from './MieruChainModal.vue'
 import RelayBatchModal from './RelayBatchModal.vue'
-import LinearChainModal from './LinearChainModal.vue'
 import NodeOpProgressModal from './NodeOpProgressModal.vue'
 import ServiceCard, { type ServiceCardAction, type ServiceCardModel } from './ServiceCard.vue'
 import { servicePhase, servicePhaseMeta, type ServicePhase } from './serviceState'
@@ -109,15 +105,6 @@ const landingInbounds = computed(() =>
 
 /** 一个中转配多个落地(复核批次三)。 */
 const batchOpen = ref(false)
-
-/** 线性多跳编辑(复核批次三):从这个入口出发,按顺序编排中间跳与落地。 */
-const linearOpen = ref(false)
-const linearEntry = ref<{ id: number; name: string; nodeId: number; nodeName: string } | null>(null)
-function openLinear(i: NodeInbound) {
-  linearEntry.value = { id: i.id, name: i.display_name, nodeId: props.node.id, nodeName: nodeLabel.value }
-  void loadTargets()
-  linearOpen.value = true
-}
 
 const relays = ref<NodeRelay[]>([])
 const loading = ref(false)
@@ -453,22 +440,28 @@ function mieruChainName(m: MieruInbound) {
 
 // ---------------------------------------------------------------- sing-box 入口
 //
-// 表单、握手目标、出口去向三个弹窗都抽到了独立组件里 —— 节点详情的这个
+// 表单(含出口设置)与握手目标两个弹窗都抽到了独立组件里 —— 节点详情的这个
 // 面板与跨节点的「入口管理」页都要开它们,而它们的确认文案里写的是
 // **两台机器**上会发生什么。各写一份的话,少列一条的后果是管理员按一个
-// 不完整的清单去判断这一下要不要挑时机。见 InboundFormModal / InboundChainModal /
+// 不完整的清单去判断这一下要不要挑时机。见 InboundFormModal / InboundExitPanel /
 // InboundDestModal 与共用的 inboundOps.ts。
+//
+// 出口只有一个按钮:单出口、多出口、多跳链式回答的是同一个问题(这个入口的流量从哪里出去),
+// 而一个入口同一时刻只处在其中一种。它打开的是同一个表单,直接落在「出口设置」Tab 上。
 
 const inboundOpen = ref(false)
 const editingInbound = ref<NodeInbound | null>(null)
+const inboundTab = ref<'entry' | 'exit'>('entry')
 
 function openCreateInbound() {
   editingInbound.value = null
+  inboundTab.value = 'entry'
   inboundOpen.value = true
 }
 
-function openEditInbound(i: NodeInbound) {
+function openEditInbound(i: NodeInbound, tab: 'entry' | 'exit' = 'entry') {
   editingInbound.value = i
+  inboundTab.value = tab
   inboundOpen.value = true
 }
 
@@ -516,13 +509,17 @@ function rotatePSK(i: NodeInbound) {
 const mieruOpen = ref(false)
 const editingMieru = ref<MieruInbound | null>(null)
 
+const mieruTab = ref<'entry' | 'exit'>('entry')
+
 function openCreateMieru() {
   editingMieru.value = null
+  mieruTab.value = 'entry'
   mieruOpen.value = true
 }
 
-function openEditMieru(m: MieruInbound) {
+function openEditMieru(m: MieruInbound, tab: 'entry' | 'exit' = 'entry') {
   editingMieru.value = m
+  mieruTab.value = tab
   mieruOpen.value = true
 }
 
@@ -1345,13 +1342,6 @@ const serviceCards = computed<ServiceCardModel[]>(() =>
     : [singBoxCard.value, mieruCard.value, nginxCard.value, realmCard.value],
 )
 
-const mieruChainOpen = ref(false)
-const mieruChainTarget = ref<MieruInbound | null>(null)
-
-function openMieruChain(m: MieruInbound) {
-  mieruChainTarget.value = m
-  mieruChainOpen.value = true
-}
 
 /**
  * 下发一个 Mieru 入口。
@@ -1430,30 +1420,9 @@ function openDest(i: NodeInbound) {
   destOpen.value = true
 }
 
-// ---------------------------------------------------------------- 出口(链式)
-
-const chainOpen = ref(false)
-const chainTarget = ref<NodeInbound | null>(null)
-
-function openChain(i: NodeInbound) {
-  chainTarget.value = i
-  chainOpen.value = true
-}
-
 // ---------------------------------------------------------------- 多出口(v23.5)
 
-const egressOpen = ref(false)
-const egressTarget = ref<NodeInbound | null>(null)
-
-function openEgresses(i: NodeInbound) {
-  egressTarget.value = i
-  egressOpen.value = true
-}
-
-/** 只有 VLESS + REALITY 与 Shadowsocks 能做多出口;已经是多出口的入口任何时候都要能打开(切回固定)。 */
-function egressCapable(i: NodeInbound) {
-  return i.protocol === 'VLESS_REALITY' || i.protocol === 'SHADOWSOCKS' || i.egress_mode === 'MULTI'
-}
+const EXIT_TITLE = '出口设置:单出口(直连或链到下一跳)、多出口、多跳链式'
 
 function multiChip(i: NodeInbound) {
   if (i.egress_mode !== 'MULTI' && i.deployed_egress_mode !== 'MULTI') return ''
@@ -1619,11 +1588,7 @@ onMounted(async () => {
             >
               握手目标
             </a-button>
-            <a-button size="small" type="link" @click="openChain(row.inbound)">出口</a-button>
-            <a-button v-if="egressCapable(row.inbound)" size="small" type="link" @click="openEgresses(row.inbound)">多出口</a-button>
-            <a-button size="small" type="link" title="按顺序编排入口 → 中间跳 → 落地(最多四台机器)" @click="openLinear(row.inbound)">
-              多跳
-            </a-button>
+            <a-button size="small" type="link" :title="EXIT_TITLE" @click="openEditInbound(row.inbound, 'exit')">出口</a-button>
             <a-button
               v-if="row.inbound.protocol === 'SNELL'"
               size="small"
@@ -1639,8 +1604,7 @@ onMounted(async () => {
           </template>
           <template v-else-if="row.kind === 'mieru'">
             <a-button size="small" type="link" @click="openEditMieru(row.mieru)">编辑</a-button>
-            <a-button size="small" type="link" @click="openMieruChain(row.mieru)">出口</a-button>
-            <a-button size="small" type="link" disabled title="Mieru 入口暂不能作为多跳的起点:它的出口要经本机 sing-box 的回环 socks,改出口要按顺序下发三样(落地 → 本机 sing-box → 这个入口)。要链式出口用「出口」">多跳</a-button>
+            <a-button size="small" type="link" @click="openEditMieru(row.mieru, 'exit')">出口</a-button>
             <a-button size="small" type="link" @click="deployMieru(row.mieru)">下发</a-button>
             <a-button size="small" type="link" danger @click="removeMieru(row.mieru)">删除</a-button>
           </template>
@@ -1749,11 +1713,7 @@ onMounted(async () => {
             >
               握手目标
             </a-button>
-            <a-button size="small" type="link" @click="openChain(record.inbound)">出口</a-button>
-            <a-button v-if="egressCapable(record.inbound)" size="small" type="link" @click="openEgresses(record.inbound)">多出口</a-button>
-            <a-button size="small" type="link" title="按顺序编排入口 → 中间跳 → 落地(最多四台机器)" @click="openLinear(record.inbound)">
-              多跳
-            </a-button>
+            <a-button size="small" type="link" :title="EXIT_TITLE" @click="openEditInbound(record.inbound, 'exit')">出口</a-button>
             <a-button
               v-if="record.inbound.protocol === 'SNELL'"
               size="small"
@@ -1773,10 +1733,9 @@ onMounted(async () => {
             </a-button>
             <!-- 没有「握手目标」:Mieru 不用 REALITY。
                  「出口」有,但那一跳要经本机 sing-box —— mita 只拨得出 SOCKS5。 -->
-            <a-button size="small" type="link" @click="openMieruChain(record.mieru)">
+            <a-button size="small" type="link" @click="openEditMieru(record.mieru, 'exit')">
               出口
             </a-button>
-            <a-button size="small" type="link" disabled title="Mieru 入口暂不能作为多跳的起点:它的出口要经本机 sing-box 的回环 socks,改出口要按顺序下发三样(落地 → 本机 sing-box → 这个入口)。要链式出口用「出口」">多跳</a-button>
             <!-- 「下发」逐入口一个,不是整台机器一起:一个入口一个 mita 实例。 -->
             <a-button size="small" type="link" @click="deployMieru(record.mieru)">
               下发
@@ -1854,8 +1813,15 @@ onMounted(async () => {
       :node="node"
       :tiers="tiers"
       :existing-count="inbounds.length"
+      :initial-tab="inboundTab"
       @saved="emit('changed')"
       @busy="(l: string) => emit('busy', l)"
+      @chain-applied="
+        (r: ChainApplyResult | null) => {
+          lastChain = r
+          emit('changed')
+        }
+      "
     />
 
     <!-- ---------------- Mieru 入口表单 ---------------- -->
@@ -1865,6 +1831,7 @@ onMounted(async () => {
       :node="node"
       :tiers="tiers"
       :existing-count="mierus.length"
+      :initial-tab="mieruTab"
       @saved="emit('changed')"
       @busy="(l: string) => emit('busy', l)"
     />
@@ -1896,14 +1863,6 @@ onMounted(async () => {
       @confirm="doUninstall"
     />
 
-    <MieruChainModal
-      v-model:open="mieruChainOpen"
-      :inbound="mieruChainTarget"
-      :node="node"
-      @applied="emit('changed')"
-      @busy="(l: string) => emit('busy', l)"
-    />
-
     <InboundDestModal
       v-model:open="destOpen"
       :inbound="destTarget"
@@ -1911,36 +1870,12 @@ onMounted(async () => {
       @busy="(l: string) => emit('busy', l)"
     />
 
-    <LinearChainModal
-      v-model:open="linearOpen"
-      :entry="linearEntry"
-      :nodes="landingNodes"
-      :externals="externalProxies"
-      @changed="emit('changed')"
-    />
     <RelayBatchModal
       v-model:open="batchOpen"
       :node-id="node.id"
       :node-label="nodeLabel"
       :landings="landingInbounds"
       @changed="emit('changed')"
-    />
-    <InboundEgressesModal
-      v-model:open="egressOpen"
-      :inbound="egressTarget"
-      @saved="emit('changed')"
-    />
-    <InboundChainModal
-      v-model:open="chainOpen"
-      :inbound="chainTarget"
-      :node="node"
-      @applied="
-        (r: ChainApplyResult | null) => {
-          lastChain = r
-          emit('changed')
-        }
-      "
-      @busy="(l: string) => emit('busy', l)"
     />
 
     <!-- ---------------- nginx / realm 转发表单(与链路画布共用) ---------------- -->

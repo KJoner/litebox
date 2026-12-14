@@ -120,3 +120,12 @@ func (s *Store) ApplySortBatch(ctx context.Context, items []SortItem) ([]SortCon
 	}
 	return conflicts, tx.Commit()
 }
+
+// MaxNodeSortOrder 是未删除的机器里最大的排序号(一台都没有时为 0)。
+// GLOBAL 方案下要把外部代理排到全部自建入口之后,得越过最后一台机器的整个号段。
+func (s *Store) MaxNodeSortOrder(ctx context.Context) (int, error) {
+	var v int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(sort_order), 0) FROM nodes WHERE deleted_at IS NULL`).Scan(&v)
+	return v, err
+}

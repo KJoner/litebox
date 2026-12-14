@@ -1,5 +1,5 @@
 import { test, expect, adminOnly, portalOnly } from './support/mock'
-import { CANDS, mockCanvas, PREVIEW } from './support/topologyData'
+import { CANDS, mockCanvas, mockEntryForm, PREVIEW } from './support/topologyData'
 import type { Page } from '@playwright/test'
 
 // VNext 起没选过主题时默认深色;截图要按 colorScheme 分浅 / 深两套,所以先把偏好设成「跟随系统」,
@@ -218,16 +218,18 @@ test.describe('@visual nexthop picker', () => {
     adminOnly(api)
     api.on('GET', /^\/api\/topology\/targets/, { json: CANDS })
     api.on('POST', '/api/topology/preview', { json: PREVIEW })
+    mockEntryForm(api)
     await page.goto('/nodes/1/entries')
-    await page.getByRole('button', { name: '出口' }).first().click()
-    const dialog = page.getByRole('dialog').filter({ hasText: '的下一跳' })
+    await page.getByRole('button', { name: '出口', exact: true }).first().click()
+    const dialog = page.getByRole('dialog').filter({ hasText: '编辑入口「上海-alpha」' })
+    await dialog.getByText('链到下一跳').click()
     await dialog.getByTestId('cand-SINGBOX:2').click()
     await dialog.getByTestId('ep-22').click()
     await expect(dialog.getByTestId('nexthop-preview')).toBeVisible()
     await page.waitForTimeout(1600)
     await settle(page)
     // 只截弹窗:点「出口」时背景页会不会被滚动取决于那一行是否已在视口里,截整页会随之漂移。
-    await expect(page.locator('.ant-modal-content').filter({ hasText: '的下一跳' })).toHaveScreenshot(
+    await expect(page.locator('.ant-modal-content').filter({ hasText: '编辑入口「上海-alpha」' })).toHaveScreenshot(
       'nexthop-picker-light-1440.png',
       { animations: 'disabled' },
     )

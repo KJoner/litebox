@@ -32,8 +32,6 @@ import {
   PENDING_TEXT,
   protocolLabel,
 } from '@/components/topology/topoText'
-import InboundChainModal from '@/components/node/InboundChainModal.vue'
-import MieruChainModal from '@/components/node/MieruChainModal.vue'
 import RelayFormModal from '@/components/node/RelayFormModal.vue'
 import InboundFormModal from '@/components/node/InboundFormModal.vue'
 import MieruInboundFormModal from '@/components/node/MieruInboundFormModal.vue'
@@ -528,9 +526,9 @@ async function ensureForms() {
 }
 const formNode = ref<Node | null>(null)
 const chainInbound = ref<NodeInbound | null>(null)
-const chainOpen = ref(false)
 const mieruTarget = ref<MieruInbound | null>(null)
-const mieruChainOpen = ref(false)
+/** 「出口设置」打开的是入口表单的第二个 Tab(单出口 / 多出口 / 多跳链式),与节点详情、入口管理同一个弹窗。 */
+const formTab = ref<'entry' | 'exit'>('entry')
 const relayTarget = ref<NodeRelay | null>(null)
 const relayOpen = ref(false)
 const inboundFormOpen = ref(false)
@@ -569,12 +567,12 @@ async function act(action: string, e: TopoEntry) {
     }
     if (e.kind === 'SINGBOX') {
       chainInbound.value = formNode.value.inbounds.find((i) => i.id === e.id) ?? null
-      if (action === 'next') chainOpen.value = true
-      else inboundFormOpen.value = true
+      formTab.value = action === 'next' ? 'exit' : 'entry'
+      inboundFormOpen.value = true
     } else if (e.kind === 'MIERU') {
       mieruTarget.value = formNode.value.mieru_inbounds.find((m) => m.id === e.id) ?? null
-      if (action === 'next') mieruChainOpen.value = true
-      else mieruFormOpen.value = true
+      formTab.value = action === 'next' ? 'exit' : 'entry'
+      mieruFormOpen.value = true
     } else {
       relayTarget.value = relaysCache.value.find((r) => r.id === e.id) ?? null
       relayOpen.value = true
@@ -599,7 +597,7 @@ const menuItems = computed(() => {
     items.push({ key: 'next', label: '设置下一跳', disabled: '外部代理是别人的机器,面板不给它设下一跳' })
   } else if (e.kind === 'SINGBOX' || e.kind === 'MIERU') {
     items.push({ key: 'edit', label: '编辑入口' })
-    items.push({ key: 'next', label: e.kind === 'MIERU' ? '设置出口' : '设置下一跳' })
+    items.push({ key: 'next', label: '出口设置' })
   } else {
     items.push({ key: 'edit', label: '编辑 / 设置转发目标' })
   }
@@ -646,7 +644,7 @@ function onVisibility() {
 onMounted(async () => {
   document.addEventListener('visibilitychange', onVisibility)
   timer = setInterval(() => {
-    if (!hidden.value && !chainOpen.value && !relayOpen.value && !mieruChainOpen.value) void load(true)
+    if (!hidden.value && !inboundFormOpen.value && !relayOpen.value && !mieruFormOpen.value) void load(true)
   }, 60_000)
   await load()
   if (snap.value) await relayout()
@@ -1009,13 +1007,6 @@ function pos(key: string) {
       </ul>
     </a-drawer>
 
-    <InboundChainModal
-      v-if="formNode && chainInbound"
-      v-model:open="chainOpen"
-      :inbound="chainInbound"
-      :node="formNode"
-      @applied="afterSave"
-    />
     <InboundFormModal
       v-if="formNode && chainInbound"
       v-model:open="inboundFormOpen"
@@ -1023,9 +1014,10 @@ function pos(key: string) {
       :node="formNode"
       :tiers="tiersCache"
       :existing-count="formNode.inbounds.length"
+      :initial-tab="formTab"
       @saved="afterSave"
+      @chain-applied="afterSave"
     />
-    <MieruChainModal v-if="formNode && mieruTarget" v-model:open="mieruChainOpen" :inbound="mieruTarget" :node="formNode" @applied="afterSave" />
     <MieruInboundFormModal
       v-if="formNode && mieruTarget"
       v-model:open="mieruFormOpen"
@@ -1033,6 +1025,7 @@ function pos(key: string) {
       :node="formNode"
       :tiers="tiersCache"
       :existing-count="formNode.mieru_inbounds.length"
+      :initial-tab="formTab"
       @saved="afterSave"
     />
     <RelayFormModal

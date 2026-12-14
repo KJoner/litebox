@@ -12,6 +12,7 @@ import (
 	"github.com/litebox/litebox/internal/externalproxy"
 	"github.com/litebox/litebox/internal/node"
 	"github.com/litebox/litebox/internal/singbox"
+	"github.com/litebox/litebox/internal/subscription"
 )
 
 // 共享入站多出口(v23.5)的接口:入口的出口列表、外部代理的 sing-box 出站 JSON 导入与可用范围。
@@ -72,6 +73,8 @@ type egressesRequest struct {
 	// Mode 留空表示保持原模式。
 	Mode     string             `json:"mode"`
 	Egresses []node.EgressInput `json:"egresses"`
+	// ReplaceChain 为真时,配着固定出口(链式)的入口可以直接切到多出口(同一个事务里解除链式去向)。
+	ReplaceChain bool `json:"replace_chain"`
 }
 
 // handleSaveEgresses 整体保存一个入口的出口模式与出口列表。不自动部署 —— 部署会重启 sing-box,
@@ -98,7 +101,8 @@ func (s *Server) handleSaveEgresses(w http.ResponseWriter, r *http.Request) {
 	if req.Egresses == nil {
 		req.Egresses = []node.EgressInput{}
 	}
-	effect, err := s.nodes.Store().ApplyEgresses(r.Context(), id, mode, req.Egresses)
+	effect, err := s.nodes.Store().ApplyEgressesWith(r.Context(), id, mode, req.Egresses,
+		node.ApplyEgressOptions{ReplaceFixedChain: req.ReplaceChain})
 	if err != nil {
 		s.writeEgressError(w, err, "保存出口失败")
 		return
@@ -181,6 +185,12 @@ func (s *Server) handleImportProxiesJSON(w http.ResponseWriter, r *http.Request)
 			opts.NodeScope = []int64{}
 		}
 	}
+	end, err := s.importEndSort(r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "读取排序失败:"+err.Error())
+		return
+	}
+	opts.EndSort = &end
 	results, err := store.CommitJSON(r.Context(), []byte(req.Content), opts)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -196,7 +206,10 @@ func (s *Server) handleImportProxiesJSON(w http.ResponseWriter, r *http.Request)
 		case res.Action == externalproxy.ImportUpdate:
 			updated++
 			// 地址或认证换了:把它当出口、当落地的机器要重新下发(客户端凭据不变)。
-			s.nodes.PropagateExternalChange(r.Context(), res.ID)
+			// 只改了名字或排序时一台机器都不用动:出口的 tag 与派生凭据都按 id 走。
+			if res.DefinitionChanged {
+				s.nodes.PropagateExternalChange(r.Context(), res.ID)
+			}
 		}
 	}
 	admin := adminFromContext(r.Context())
@@ -219,6 +232,29 @@ func (s *Server) handleImportProxiesJSON(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// importEndSort 是导入的条目排到最后时用的第一个排序值:入口管理与订阅里排在现有全部线路之后。
+//
+// GLOBAL 方案下外部代理的排序值直接参与全局比较,自建入口是「节点排序号 × 1000 + 入口序号」,
+// 所以要越过最后一台机器的整个号段;旧方案下外部代理整块放在一侧,只需排在已有外部代理之后。
+// 原来导入的条目一律是 0,在 GLOBAL 方案下排到了所有线路的最前面。
+func (s *Server) importEndSort(r *http.Request) (int, error) {
+	maxExt, err := s.external.Store().MaxSortOrder(r.Context())
+	if err != nil {
+		return 0, err
+	}
+	end := maxExt + 1
+	if s.orderScheme(r) == subscription.SchemeGlobal {
+		maxNode, err := s.nodes.Store().MaxNodeSortOrder(r.Context())
+		if err != nil {
+			return 0, err
+		}
+		if v := (maxNode + 1) * subscription.GlobalStride; v > end {
+			end = v
+		}
+	}
+	return end, nil
 }
 
 // attachImported 把导入结果加进一个入口的出口列表:已有的去向不重复加,原有出口原样保留。

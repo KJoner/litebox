@@ -59,6 +59,12 @@ type JSONImportRow struct {
 	MatchBy   string `json:"match_by,omitempty"`
 	// Changes 只写哪几项变了,不写变成了什么 —— 认证信息不能出现在预览里。
 	Changes []string `json:"changes"`
+
+	// 以下是提交时要做的事,由比对得出,不进响应。三件事互相独立:定义(协议 / 地址 / 认证)换了要让用它的机器
+	// 重新下发;改名与挪排序只影响名字与先后,一台机器都不用动。
+	defChanged bool
+	rename     string
+	placeEnd   bool
 }
 
 // MaxImportOutbounds 是一次导入的上限。再多多半是贴错了东西(整份机场订阅转出来的几百条)。
@@ -355,10 +361,27 @@ func (s *Store) PreviewJSON(ctx context.Context, raw []byte) ([]JSONImportRow, e
 			}
 			row.MatchID, row.MatchName, row.MatchBy = match.ID, match.Name, by
 			row.Changes = diffDefinition(match, c)
-			if len(row.Changes) == 0 {
-				row.Action = ImportUnchanged
-			} else {
+			row.defChanged = len(row.Changes) > 0
+			// 名字只跟着【写了 tag 的】出站走:没有 tag 时那个名字是我们拼出来的,拿它去覆盖管理员认得的名字没有道理。
+			// 按地址对上、名字却变了,正是「只改了名字重新导入」:原来这里判成未修改,名字就永远改不过来。
+			if newName := strings.TrimSpace(c.Tag); newName != "" && name != match.Name {
+				if other := byName[name]; other != nil && other.ID != match.ID {
+					row.Changes = append(row.Changes, fmt.Sprintf("名称保持「%s」:新名字「%s」已被另一条外部代理占用", match.Name, name))
+				} else {
+					row.rename = name
+					row.Changes = append(row.Changes, fmt.Sprintf("名称 %s → %s", match.Name, name))
+				}
+			}
+			// 早先导入的条目排序都是 0,在全局排序里排到最前面;重新导入时一并挪到最后(预览里写明,不勾这一行就不动)。
+			if match.SortOrder == 0 {
+				row.placeEnd = true
+				row.Changes = append(row.Changes, "排序 0 → 排到入口管理最后")
+			}
+			// 「名称保持」那一条只是说明,不算要做的事。
+			if row.defChanged || row.rename != "" || row.placeEnd {
 				row.Action = ImportUpdate
+			} else {
+				row.Action = ImportUnchanged
 			}
 		}
 		rows = append(rows, row)
@@ -394,6 +417,9 @@ type ImportOptions struct {
 	NodeScope []int64
 	// AccessTierID 留 0 表示普通组(只影响订阅,而导入的条目默认不进订阅)。
 	AccessTierID int64
+	// EndSort 非 nil 时,新建的条目(以及排序还是 0 的已有条目)从这个值起依次往后排:入口管理与订阅里排在最后。
+	// 由调用方按当前的排序方案算(这里不知道方案);nil 时新建的条目排序为 0,与原来一样。
+	EndSort *int
 }
 
 // ImportResult 是一行的结果。
@@ -404,6 +430,8 @@ type ImportResult struct {
 	ID    int64  `json:"id"`
 	Name  string `json:"name"`
 	Error string `json:"error,omitempty"`
+	// DefinitionChanged 表示协议、地址或认证换了:把它当出口、当落地的机器要重新下发。只改名字或排序时为假。
+	DefinitionChanged bool `json:"definition_changed,omitempty"`
 }
 
 // CommitJSON 按预览的结论处理选中的行。服务端重新解析、重新比对,不信任前端回传的任何结论。
@@ -429,16 +457,19 @@ func (s *Store) CommitJSON(ctx context.Context, raw []byte, opts ImportOptions) 
 		params := cands[row.Index].Params
 		switch row.Action {
 		case ImportCreate:
-			p, err := s.createImported(ctx, row.JSONCandidate, params, opts.AccessTierID)
+			sort := 0
+			if opts.EndSort != nil {
+				sort = *opts.EndSort
+				*opts.EndSort++
+			}
+			p, err := s.createImported(ctx, row.JSONCandidate, params, opts.AccessTierID, sort)
 			if err != nil {
 				res.Error = err.Error()
 				break
 			}
 			res.ID, res.Name = p.ID, p.Name
 		case ImportUpdate:
-			if _, err := s.ReplaceDefinition(ctx, row.MatchID, row.Protocol, row.Server, row.Port, params, ""); err != nil {
-				res.Error = err.Error()
-			}
+			res.Error = s.applyImportUpdate(ctx, row, params, opts.EndSort, &res)
 		case ImportUnchanged, ImportDirect:
 		default:
 			res.Error = "这一行不能导入:" + orDefault(row.Reason, string(row.Action))
@@ -454,13 +485,59 @@ func (s *Store) CommitJSON(ctx context.Context, raw []byte, opts ImportOptions) 
 	return results, nil
 }
 
-func (s *Store) createImported(ctx context.Context, c JSONCandidate, params Params, tier int64) (*Proxy, error) {
+// applyImportUpdate 做一行 UPDATE 要做的三件事(换定义、改名、挪到最后),返回错误文字(空 = 成功)。
+// 三件各自独立:定义换成功而名字被占用时,定义照样留着,错误里写明哪一件没做成。
+func (s *Store) applyImportUpdate(ctx context.Context, row JSONImportRow, params Params, endSort *int, res *ImportResult) string {
+	if row.defChanged {
+		if _, err := s.ReplaceDefinition(ctx, row.MatchID, row.Protocol, row.Server, row.Port, params, ""); err != nil {
+			return err.Error()
+		}
+		res.DefinitionChanged = true
+	}
+	var problems []string
+	if row.rename != "" {
+		if err := s.renameImported(ctx, row.MatchID, row.rename); err != nil {
+			problems = append(problems, "名称没改成:"+err.Error())
+		} else {
+			res.Name = row.rename
+		}
+	}
+	if row.placeEnd && endSort != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE external_proxies SET sort_order = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,
+			*endSort, time.Now().UTC().Format(time.RFC3339), row.MatchID); err != nil {
+			problems = append(problems, "排序没挪成:"+err.Error())
+		} else {
+			*endSort++
+		}
+	}
+	return strings.Join(problems, ";")
+}
+
+// renameImported 把一条手工条目的内部名称换成导入里的新名字;基础展示名原来跟着内部名称(导入建的条目都是)
+// 就一起换,原来就不一样(在表单里单独起过名字)就不动。管理员单独设过的展示名(display_name_override)
+// 也不动 —— 那是他自己写下的名字,优先于导入。SET 右边读的是更新前的值,两种引擎一样。
+// 出口的 tag、派生凭据都按 id 走,改名不改节点配置,一台机器都不用重新下发;订阅里的节点名随之变化。
+func (s *Store) renameImported(ctx context.Context, id int64, name string) error {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE external_proxies
+		   SET name = ?, display_name = CASE WHEN display_name = name THEN ? ELSE display_name END, updated_at = ?
+		 WHERE id = ? AND deleted_at IS NULL AND source_id IS NULL`,
+		name, CleanName(name), time.Now().UTC().Format(time.RFC3339), id); err != nil {
+		if database.IsUniqueViolation(err) {
+			return ErrNameConflict
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Store) createImported(ctx context.Context, c JSONCandidate, params Params, tier int64, sort int) (*Proxy, error) {
 	base := c.importName()
 	name := base
 	for i := 2; i < 100; i++ {
 		p, err := s.Create(ctx, CreateParams{
 			Name: name, DisplayName: name, Protocol: c.Protocol, Server: c.Server, Port: c.Port,
-			Params: params, AccessTierID: tier, SubscriptionEnabled: false, Origin: OriginManual,
+			Params: params, AccessTierID: tier, SubscriptionEnabled: false, Origin: OriginManual, SortOrder: sort,
 		})
 		if !errors.Is(err, ErrNameConflict) {
 			return p, err
