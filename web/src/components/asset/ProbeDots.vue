@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { ProbeBucket, ProbeMetric } from '@/api/client'
 import { formatTime } from '@/utils/format'
-import { httpCodesText } from './probeView'
+import { httpCodesText, latencyName } from './probeView'
 
 /**
  * 探测点阵:一个点一个时间窗口。
@@ -52,9 +52,10 @@ function title(d: ProbeBucket): string {
     else if (props.metric === 'BOCE') parts.push(`TCPing ${d.attempts} 轮,发 ${d.sent} 次、成功 ${d.received} 次`)
     else if (props.metric === 'BOCE_PING') parts.push(`Ping ${d.attempts} 轮,发 ${d.sent} 个包、收到 ${d.received} 个`)
     else if (props.metric === 'HTTP') parts.push(`HTTP 请求 ${d.attempts} 次,取得响应 ${d.received} 次(${httpCodesText(d)})`)
+    else if (props.metric === 'HTTP_UNIFIED') parts.push(`统一延迟 ${d.attempts} 轮,测出 ${d.received} 轮(${httpCodesText(d)})`)
     else parts.push(`TCP 连接 ${d.attempts} 次,失败 ${d.failures} 次`)
   }
-  if (d.rtt_avg_ms != null) parts.push(`平均${props.metric === 'HTTP' ? '响应耗时' : ''} ${d.rtt_avg_ms.toFixed(1)} ms`)
+  if (d.rtt_avg_ms != null) parts.push(`平均${latencyName(props.metric)} ${d.rtt_avg_ms.toFixed(1)} ms`)
   if (d.dns_errors) parts.push(`DNS 失败 ${d.dns_errors} 次`)
   if (d.ssh_errors) parts.push(`采集失败 ${d.ssh_errors} 次`)
   if (d.tool_errors) parts.push(`工具不可用 ${d.tool_errors} 次`)

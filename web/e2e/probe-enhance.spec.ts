@@ -131,6 +131,32 @@ test('目标库 · 新增 HTTP(S) 目标:主机与端口由 URL 推出来,默认
   })
 })
 
+test('目标库 · 新增 HTTP(S) 统一延迟目标:默认填 generate_204、可改成自己的地址、请求里带 http_mode', async ({ page, api }) => {
+  const nine = (api.fixture('GET /api/probe/public-targets') as { targets: { id: number }[] }).targets.find((t) => t.id === 9)
+  api
+    .on('POST', '/api/probe/public-targets', (req) => ({
+      json: { ...nine, id: 11, ...(req.body as object), metric: 'HTTP_UNIFIED' },
+    }))
+    .on('GET', /^\/api\/probe\/public-targets\/11\/nodes$/, { json: api.fixture('GET /api/probe/public-targets/2/nodes') })
+  await page.goto('/probe-library')
+  await page.getByTestId('public-target-add').click()
+  const form = page.getByTestId('public-target-form')
+  await form.getByTestId('ptm-proto-http').click()
+  await form.getByTestId('ptm-http-unified').click()
+  // 没填地址时填上默认目标;连接说明里写出预热与复用。
+  await expect(form.getByTestId('ptm-url')).toHaveValue('https://www.gstatic.com/generate_204')
+  await expect(form).toContainText('预热一次 HEAD 后在同一条连接上再发三次')
+  await form.getByTestId('ptm-url').fill('https://203.0.113.10:8443/ping')
+  await expect(form).toContainText('将由各节点连接 203.0.113.10:8443')
+  await form.getByPlaceholder('例如 自建测速点').fill('统一延迟 · 自建')
+  await page.getByRole('dialog', { name: '新增探测目标' }).getByRole('button', { name: '登记' }).click()
+  await expect.poll(() => api.requests('POST', '/api/probe/public-targets').length).toBe(1)
+  expect(api.requests('POST', '/api/probe/public-targets')[0]!.body).toMatchObject({
+    name: '统一延迟 · 自建', protocol: 'HTTP', http_mode: 'UNIFIED', url: 'https://203.0.113.10:8443/ping',
+    host: '203.0.113.10', port: 0, timeout_ms: 5000, family: 'V4',
+  })
+})
+
 test('卡片展示设置 · 显示名称:逐项改名、清空恢复、超长拦下、预览与卡片一致', async ({ page, api }) => {
   api.on('PUT', '/api/nodes/1/probe-card', (req) => ({ json: { node_id: 1, updated_at: '', ...(req.body as object) } }))
   await page.goto('/nodes/1/network')

@@ -67,6 +67,10 @@ func emitProbe(ctx context.Context, n Notifier, logger *slog.Logger,
 			case ProtoICMP:
 				b.WriteString(fmt.Sprintf("\n最近一轮平均往返 %.0f ms", float64(r.RTT.Microseconds())/1000))
 			case ProtoHTTP:
+				if t.HTTPMode == HTTPUnified {
+					b.WriteString(fmt.Sprintf("\n最近一轮统一延迟 %.0f ms(HTTP %d)", float64(r.RTT.Microseconds())/1000, r.HTTPStatus))
+					break
+				}
 				b.WriteString(fmt.Sprintf("\n最近一次 HTTP 响应耗时 %.0f ms(HTTP %d)", float64(r.RTT.Microseconds())/1000, r.HTTPStatus))
 			default:
 				b.WriteString(fmt.Sprintf("\n最近一次 TCP 建连 %.0f ms", float64(r.RTT.Microseconds())/1000))

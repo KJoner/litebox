@@ -25,11 +25,12 @@ import (
 // Version 是辅助程序的协议版本。主控与辅助程序的 JSON 形状变了就加一。
 //
 // v2 加了 TCP 握手近似(tcp_mode = SYN)、rtt_n / refused / retrans 三个结果字段;
-// v3 加了 HTTP(S) 请求响应检测(proto = HTTP、url、http_status)。
+// v3 加了 HTTP(S) 请求响应检测(proto = HTTP、url、http_status);
+// v4 加了 HTTP(S) 统一延迟(http_mode = UNIFIED、warm_us,见 unified.go)。
 // 辅助程序同时认 MinVersion..Version 的请求,并按请求的版本号回话:面板回滚到旧版本、
-// 而节点上已经是新辅助程序时,旧面板发来的 v1 / v2 请求照样能跑(v1 没有 SYN,全部按建连测;
-// v1 / v2 没有 HTTP)。
-const Version = 3
+// 而节点上已经是新辅助程序时,旧面板发来的 v1 / v2 / v3 请求照样能跑(v1 没有 SYN,全部按建连测;
+// v1 / v2 没有 HTTP;v1~v3 没有统一延迟)。
+const Version = 4
 
 // MinVersion 是辅助程序还认的最老的请求版本。
 const MinVersion = 1
@@ -47,6 +48,11 @@ const (
 	// ModeSyn 短超时握手近似:每次只等一个 SYN 的应答。基于系统的 TCP 建连,不用原始套接字,
 	// 也就不需要 root 或 CAP_NET_RAW。
 	ModeSyn = "SYN"
+	// HTTPModeRequest 一次 GET,计时到收到完整响应头(v3 的口径,HTTP 目标的默认)。
+	HTTPModeRequest = "REQUEST"
+	// HTTPModeUnified 统一延迟(v4):预热一次 HEAD,在同一条连接上再发 UnifiedSamples 次,
+	// 取首字节耗时的中位数。见 unified.go。
+	HTTPModeUnified = "UNIFIED"
 )
 
 // 一次尝试的结果。与 internal/probe 的 Status 取值一字不差 —— 辅助程序的输出原样落库。
@@ -90,11 +96,14 @@ type Target struct {
 	TCPMode string `json:"tcp_mode,omitempty"`
 	// URL 只对 HTTP(v3):完整的 http:// / https:// 地址。Host / Port 由它推出来,不另外信。
 	URL string `json:"url,omitempty"`
+	// HTTPMode 只对 HTTP:REQUEST(默认,v3)或 UNIFIED(统一延迟,v4)。
+	HTTPMode string `json:"http_mode,omitempty"`
 	// Count / IntervalMs 对 ICMP 是每轮发几个包、包间隔;对 TCP 握手近似是每轮握手几次、间隔。
 	Count      int `json:"count"`
 	IntervalMs int `json:"interval_ms"`
 	// TimeoutMs:TCP 建连是建连超时;TCP 握手近似是每次的等待(不超过 SynCutoffMs);
-	// ICMP 是最后一个包发出后等回包的时间;HTTP 是整个请求(DNS + 建连 + TLS + 等响应头)的总时长。
+	// ICMP 是最后一个包发出后等回包的时间;HTTP 是整个请求(DNS + 建连 + TLS + 等响应头)的总时长;
+	// HTTP 统一延迟分两段各用一次:预热(DNS + 建连 + TLS + 第一次响应)与三次正式采样合计。
 	// DNS 解析同样用它。
 	TimeoutMs int `json:"timeout_ms"`
 	// AllowRestricted 为真时不拦内网 / 保留地址与受限端口(管理员显式勾选)。
@@ -132,8 +141,11 @@ type Result struct {
 	// Retrans 是 TCP 握手近似里观察到的内核 SYN 重发次数(从 TCP_INFO 读)。正常应为 0。
 	Retrans int `json:"retrans,omitempty"`
 	// HTTPStatus 是 HTTP 取得响应时的状态码(v3);没取得响应时为 0。取得了响应就是 OK,
-	// 不论状态码是多少 —— 5xx 由面板另外标出来。
+	// 不论状态码是多少 —— 5xx 由面板另外标出来。统一延迟记最后一次正式采样的状态码。
 	HTTPStatus int `json:"http_status,omitempty"`
+	// WarmUs 只对统一延迟(v4):预热那一次从开始解析到收到响应首字节的耗时(含 DNS、建连、TLS)。
+	// 不进统计,只给试测时对照「首次请求」与「统一延迟」差多少。
+	WarmUs int64 `json:"warm_us,omitempty"`
 }
 
 // Response 是辅助程序的输出。
@@ -207,6 +219,13 @@ func Normalize(t *Target) error {
 		}
 		t.URL, t.Host, t.Port = pu.URL, pu.Host, pu.Port
 		t.TCPMode, t.Count, t.IntervalMs = "", 0, 0
+		switch t.HTTPMode {
+		case "", HTTPModeRequest:
+			t.HTTPMode = HTTPModeRequest
+		case HTTPModeUnified:
+		default:
+			return fmt.Errorf("不认识的 HTTP 方式 %q", t.HTTPMode)
+		}
 	case ProtoTCP:
 		if t.Port < 1 || t.Port > 65535 {
 			return errors.New("TCP 端口必须是 1~65535")
@@ -228,6 +247,9 @@ func Normalize(t *Target) error {
 		}
 	default:
 		return fmt.Errorf("不认识的协议 %q", t.Protocol)
+	}
+	if t.Protocol != ProtoHTTP {
+		t.HTTPMode = ""
 	}
 	if t.Family != FamilyV4 && t.Family != FamilyV6 {
 		return fmt.Errorf("不认识的地址族 %q", t.Family)
@@ -272,6 +294,9 @@ func Budget(ts []Target) time.Duration {
 				slot = t.IntervalMs
 			}
 			d += time.Duration(t.Count*slot) * time.Millisecond
+		case t.Protocol == ProtoHTTP && t.HTTPMode == HTTPModeUnified:
+			// 预热一段、三次正式采样合计一段,各不超过 TimeoutMs。
+			d += 2 * time.Duration(t.TimeoutMs) * time.Millisecond
 		default:
 			d += time.Duration(t.TimeoutMs) * time.Millisecond
 		}
@@ -301,6 +326,11 @@ func (r *Runner) RunBatch(ctx context.Context, req Request) Response {
 		if ver < 3 && req.Targets[i].Protocol == ProtoHTTP {
 			// 旧面板发不出 HTTP;真收到了就当成不认识的协议,不按新语义去跑。
 			req.Targets[i].Protocol = "HTTP(v" + strconv.Itoa(ver) + ")"
+		}
+		if ver < 4 && req.Targets[i].HTTPMode != "" && req.Targets[i].HTTPMode != HTTPModeRequest {
+			// v3 只有「请求响应」一种;旧面板发不出统一延迟,真收到了按不认识的方式拒绝,
+			// 不悄悄退回成一次普通的 GET。
+			req.Targets[i].HTTPMode = req.Targets[i].HTTPMode + "(v" + strconv.Itoa(ver) + ")"
 		}
 	}
 	resp := Response{Version: ver, Helper: "litebox-probe/" + strconv.Itoa(Version), Results: make([]Result, len(req.Targets))}
@@ -364,6 +394,9 @@ func (r *Runner) one(ctx context.Context, t Target) (Result, string) {
 		pu := ParsedURL{URL: t.URL, Scheme: "http", Host: t.Host, Port: t.Port}
 		if strings.HasPrefix(t.URL, "https://") {
 			pu.Scheme = "https"
+		}
+		if t.HTTPMode == HTTPModeUnified {
+			return r.unifiedRound(ctx, t, pu, ip, res, start), ""
 		}
 		return r.httpRound(ctx, t, pu, ip, res, start), ""
 	}

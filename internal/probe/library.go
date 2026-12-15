@@ -571,7 +571,7 @@ func (l *Library) applyUpstream(ctx context.Context, tx execer, p PublicTarget, 
 		return next
 	}
 	name := pick("name", p.Name, it.Name)
-	in := PublicInput{Name: name, Host: host, Protocol: p.Protocol, TCPMode: p.TCPMode, Port: port, Family: p.Family,
+	in := PublicInput{Name: name, Host: host, Protocol: p.Protocol, TCPMode: p.TCPMode, HTTPMode: p.HTTPMode, Port: port, Family: p.Family,
 		IntervalSec: p.IntervalSec, Count: p.Count, TimeoutMs: p.TimeoutMs, AllowRestricted: p.AllowRestricted,
 		Note: p.Note, Region: pick("region", p.Region, it.Region), Province: pick("province", p.Province, it.Province),
 		City: pick("city", p.City, it.City), ISP: pick("isp", p.ISP, it.ISP)}
@@ -618,6 +618,7 @@ type ImportResult struct {
 var importColumns = map[string]string{
 	"name": "name", "名称": "name", "host": "host", "主机": "host", "地址": "host",
 	"protocol": "protocol", "协议": "protocol", "tcp_mode": "tcp_mode", "mode": "tcp_mode", "方式": "tcp_mode",
+	"http_mode": "http_mode", "http方式": "http_mode",
 	"port": "port", "端口": "port", "family": "family", "地址族": "family",
 	"interval_sec": "interval_sec", "interval": "interval_sec", "间隔": "interval_sec",
 	"timeout_ms": "timeout_ms", "timeout": "timeout_ms", "超时": "timeout_ms",
@@ -670,7 +671,7 @@ func parseImport(text string) ([]ImportRow, error) {
 	for i, h := range records[0] {
 		key := importColumns[strings.ToLower(strings.TrimSpace(h))]
 		if key == "" {
-			return nil, fmt.Errorf("表头第 %d 列 %q 认不出(可用:name, host, url, protocol, tcp_mode, port, family, interval_sec, timeout_ms, count, region, province, city, isp, note)", i+1, cleanName(h, 24))
+			return nil, fmt.Errorf("表头第 %d 列 %q 认不出(可用:name, host, url, protocol, tcp_mode, http_mode, port, family, interval_sec, timeout_ms, count, region, province, city, isp, note)", i+1, cleanName(h, 24))
 		}
 		cols[i] = key
 		hasHost = hasHost || key == "host" || key == "url"
@@ -703,6 +704,8 @@ func parseImport(text string) ([]ImportRow, error) {
 				row.Input.Protocol = Protocol(strings.ToUpper(v))
 			case "tcp_mode":
 				row.Input.TCPMode = TCPMode(strings.ToUpper(v))
+			case "http_mode":
+				row.Input.HTTPMode = HTTPMode(strings.ToUpper(v))
 			case "port":
 				row.Input.Port, err = parseInt(v)
 			case "family":
@@ -740,10 +743,13 @@ func parseImport(text string) ([]ImportRow, error) {
 		if empty {
 			continue
 		}
-		// 省掉的几列按最常见的意思补:填了 url 就是 HTTP;名字跟主机一样;有端口就是 TCP、没有就是 ICMP;
+		// 省掉的几列按最常见的意思补:填了 url(或 http_mode 是 UNIFIED)就是 HTTP,统一延迟没填 url 用默认地址;名字跟主机一样;有端口就是 TCP、没有就是 ICMP;
 		// 地址族按 IP 字面量判断,域名默认 IPv4。
-		if row.Input.Protocol == "" && row.Input.URL != "" {
+		if row.Input.Protocol == "" && (row.Input.URL != "" || row.Input.HTTPMode == HTTPUnified) {
 			row.Input.Protocol = ProtoHTTP
+		}
+		if row.Input.Protocol == ProtoHTTP && row.Input.HTTPMode == HTTPUnified && row.Input.URL == "" {
+			row.Input.URL = netprobe.DefaultUnifiedURL
 		}
 		if row.Input.Protocol == ProtoHTTP && row.Input.Host == "" {
 			if pu, err := netprobe.ParseHTTPURL(row.Input.URL); err == nil {
@@ -793,7 +799,8 @@ func (l *Library) Import(ctx context.Context, text string, commit bool) (*Import
 	}
 	taken := map[string]bool{}
 	for _, p := range pubs {
-		taken[string(p.Protocol)+"|"+p.Host+"|"+string(p.TCPMode)+"|"+strconv.Itoa(p.Port)+"|"+string(p.Family)+"|"+p.URL] = true
+		taken[importKey(PublicInput{Protocol: p.Protocol, Host: p.Host, TCPMode: p.TCPMode, HTTPMode: p.HTTPMode,
+			Port: p.Port, Family: p.Family, URL: p.URL})] = true
 	}
 	floors := map[Origin]int{}
 	res := &ImportResult{}
@@ -818,7 +825,7 @@ func (l *Library) Import(ctx context.Context, text string, commit bool) (*Import
 			continue
 		}
 		row.Input = in
-		key := string(in.Protocol) + "|" + in.Host + "|" + string(in.TCPMode) + "|" + strconv.Itoa(in.Port) + "|" + string(in.Family) + "|" + in.URL
+		key := importKey(in)
 		if taken[key] {
 			row.Status, row.Reason = "DUPLICATE", "目标库里(或前面几行)已经有同样的目标"
 			res.Dups++
@@ -951,4 +958,10 @@ func (l *Library) verifyOne(ctx context.Context, p PublicTarget) (string, string
 		return "WARN", fmt.Sprintf("主控解析到 %d 个公网地址、%d 个受限地址", public, restricted)
 	}
 	return "OK", fmt.Sprintf("主控解析到 %d 个公网 %s 地址(节点上以它自己的解析为准)", public, rec)
+}
+
+// importKey 与目标库的唯一索引同一组列(迁移 0062:主机、协议、TCP 方式、端口、地址族、URL、HTTP 方式)。
+func importKey(in PublicInput) string {
+	return string(in.Protocol) + "|" + in.Host + "|" + string(in.TCPMode) + "|" + strconv.Itoa(in.Port) + "|" +
+		string(in.Family) + "|" + in.URL + "|" + string(in.HTTPMode)
 }

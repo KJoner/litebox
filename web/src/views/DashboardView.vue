@@ -604,7 +604,15 @@ const attention = computed<AttentionItem[]>(() => {
       title: nodeName(t.node_id),
       cat: '节点 · 出站探测',
       text: `到「${t.label}」(${metricLabel(t.metric)},${familyText(t.family)})连续 ${t.consecutive_failures} 次${
-        t.metric === 'LOSS' ? '全部丢包' : t.metric === 'SYN' ? '握手全部无应答或被拒' : 'TCP 连接失败'
+        t.metric === 'LOSS'
+          ? '全部丢包'
+          : t.metric === 'SYN'
+            ? '握手全部无应答或被拒'
+            : t.metric === 'HTTP'
+              ? '没取得 HTTP 响应'
+              : t.metric === 'HTTP_UNIFIED'
+                ? '没测出统一延迟'
+                : 'TCP 连接失败'
       } —— 在这台机器本机测的,不代表用户连不上它`,
       to: `/nodes/${t.node_id}/network`,
       action: '查看探测',

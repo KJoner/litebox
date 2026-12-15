@@ -38,9 +38,9 @@ var (
 	// ErrPublicNotFound 表示公共目标不存在。
 	ErrPublicNotFound = errors.New("公共目标不存在")
 	// ErrPublicDuplicate 表示同样的 主机 + 协议 + 方式 + 端口 + 地址族(+ URL)已经登记过。
-	ErrPublicDuplicate = errors.New("同样的目标(主机、协议、TCP 方式、端口、地址族、URL)已经登记过了")
-	// ErrPublicImmutable 表示要改协议、TCP 方式或地址族。
-	ErrPublicImmutable = errors.New("协议、TCP 方式与地址族创建后不能改:换了就是另一条测量,旧的历史与它不可比;请新建一个目标")
+	ErrPublicDuplicate = errors.New("同样的目标(主机、协议、TCP / HTTP 方式、端口、地址族、URL)已经登记过了")
+	// ErrPublicImmutable 表示要改协议、TCP / HTTP 方式或地址族。
+	ErrPublicImmutable = errors.New("协议、TCP / HTTP 方式与地址族创建后不能改:换了就是另一条测量,旧的历史与它不可比;请新建一个目标")
 	// ErrHTTPScheme 表示要把一个 HTTP 目标在 http:// 与 https:// 之间切换:TLS 握手进不进耗时,
 	// 两者量的不是同一个东西。
 	ErrHTTPScheme = errors.New("HTTP 目标的 http:// 与 https:// 创建后不能互换:TLS 握手进不进耗时,两者不可比;请新建一个目标")
@@ -55,10 +55,12 @@ type PublicTarget struct {
 	Host     string   `json:"host"`
 	Protocol Protocol `json:"protocol"`
 	TCPMode  TCPMode  `json:"tcp_mode"`
+	// HTTPMode 只对 HTTP:REQUEST(请求响应)或 UNIFIED(统一延迟);其余协议恒为 REQUEST。
+	HTTPMode HTTPMode `json:"http_mode"`
 	// URL 只对 HTTP:完整地址(含查询串,只给管理员看)。Host / Port 由它推出来。
 	// 进日志、推送与审计时一律经 netprobe.RedactURL。
 	URL string `json:"url"`
-	// Metric 由协议与 TCP 方式算出来:LOSS / CONNECT / SYN / HTTP,界面按它起名。
+	// Metric 由协议与两种方式算出来:LOSS / CONNECT / SYN / HTTP / HTTP_UNIFIED,界面按它起名。
 	Metric          Metric `json:"metric"`
 	Port            int    `json:"port"`
 	Family          Family `json:"family"`
@@ -107,6 +109,7 @@ type PublicInput struct {
 	Host            string   `json:"host"`
 	Protocol        Protocol `json:"protocol"`
 	TCPMode         TCPMode  `json:"tcp_mode"`
+	HTTPMode        HTTPMode `json:"http_mode"`
 	URL             string   `json:"url"`
 	Port            int      `json:"port"`
 	Family          Family   `json:"family"`
@@ -126,7 +129,7 @@ type PublicInput struct {
 const publicColumns = `id, name, host, protocol, tcp_mode, port, family, interval_sec, count, timeout_ms,
 	apply_all, enabled, allow_restricted, sort_order, note, created_at, updated_at,
 	source, source_key, region, province, city, isp, role, verify_state, verified_at, verify_detail,
-	upstream, manual_fields, upstream_missing_since, url`
+	upstream, manual_fields, upstream_missing_since, url, http_mode`
 
 func scanPublic(r scanner) (*PublicTarget, error) {
 	var p PublicTarget
@@ -135,11 +138,11 @@ func scanPublic(r scanner) (*PublicTarget, error) {
 	if err := r.Scan(&p.ID, &p.Name, &p.Host, &p.Protocol, &p.TCPMode, &p.Port, &p.Family, &p.IntervalSec, &p.Count,
 		&p.TimeoutMs, &applyAll, &enabled, &allow, &p.SortOrder, &p.Note, &p.CreatedAt, &p.UpdatedAt,
 		&p.Source, &p.SourceKey, &p.Region, &p.Province, &p.City, &p.ISP, &p.Role, &p.VerifyState, &p.VerifiedAt,
-		&p.VerifyDetail, &p.Upstream, &manual, &p.UpstreamMissingSince, &p.URL); err != nil {
+		&p.VerifyDetail, &p.Upstream, &manual, &p.UpstreamMissingSince, &p.URL, &p.HTTPMode); err != nil {
 		return nil, err
 	}
 	p.ApplyAll, p.Enabled, p.AllowRestricted = applyAll == 1, enabled == 1, allow == 1
-	p.Metric = MetricOf(p.Protocol, p.TCPMode)
+	p.Metric = MetricOf(p.Protocol, p.TCPMode, p.HTTPMode)
 	p.ManualFields = splitFields(manual)
 	return &p, nil
 }
@@ -201,17 +204,27 @@ func normalizePublic(in PublicInput, floor int) (PublicInput, error) {
 	}
 	in.ISP = isp
 	if in.Protocol != ProtoHTTP {
-		in.URL = ""
+		in.URL, in.HTTPMode = "", HTTPRequest
 	}
 	switch in.Protocol {
 	case ProtoHTTP:
+		switch in.HTTPMode {
+		case "", HTTPRequest:
+			in.HTTPMode = HTTPRequest
+		case HTTPUnified:
+			if strings.TrimSpace(in.URL) == "" {
+				in.URL = netprobe.DefaultUnifiedURL
+			}
+		default:
+			return in, errors.New("HTTP 方式只能是请求响应(REQUEST)或统一延迟(UNIFIED)")
+		}
 		// 主机与端口由 URL 推出来,表单上填的不算 —— 两处各说各的话,受限检查查的就可能不是真正要连的那个。
 		pu, err := netprobe.ParseHTTPURL(in.URL)
 		if err != nil {
 			return in, err
 		}
 		in.URL, in.Host, in.Port = pu.URL, pu.Host, pu.Port
-		// 每轮一次 GET;包数这一列不用,存默认值让 CHECK 过得去。
+		// 每轮一次 GET(统一延迟是一次预热加三次采样,次数固定);包数这一列不用,存默认值让 CHECK 过得去。
 		in.TCPMode, in.Count = TCPConnect, PublicDefaultCount
 		if in.TimeoutMs == 0 {
 			in.TimeoutMs = netprobe.DefaultHTTPTimeoutMs
@@ -476,11 +489,11 @@ func (s *Store) createPublic(ctx context.Context, db execer, in PublicInput, met
 	id, err := database.InsertID(ctx, db, `
 		INSERT INTO probe_public_targets (name, host, protocol, tcp_mode, port, family, interval_sec, count, timeout_ms,
 			apply_all, enabled, allow_restricted, sort_order, note, created_at, updated_at,
-			source, source_key, region, province, city, isp, role, upstream, url)
-		VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			source, source_key, region, province, city, isp, role, upstream, url, http_mode)
+		VALUES (?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		in.Name, in.Host, in.Protocol, in.TCPMode, in.Port, in.Family, in.IntervalSec, in.Count, in.TimeoutMs,
 		b2i(enabled), b2i(in.AllowRestricted), in.SortOrder, in.Note, now, now,
-		meta.Source, meta.SourceKey, in.Region, in.Province, in.City, in.ISP, meta.Role, meta.Upstream, in.URL)
+		meta.Source, meta.SourceKey, in.Region, in.Province, in.City, in.ISP, meta.Role, meta.Upstream, in.URL, in.HTTPMode)
 	if isUnique(err) {
 		return 0, ErrPublicDuplicate
 	}
@@ -503,7 +516,11 @@ func (s *Store) UpdatePublic(ctx context.Context, id int64, in PublicInput) (*Pu
 	if in.TCPMode == "" {
 		in.TCPMode = cur.TCPMode
 	}
-	if in.Protocol != cur.Protocol || in.Family != cur.Family || (cur.Protocol == ProtoTCP && in.TCPMode != cur.TCPMode) {
+	if in.HTTPMode == "" {
+		in.HTTPMode = cur.HTTPMode
+	}
+	if in.Protocol != cur.Protocol || in.Family != cur.Family || (cur.Protocol == ProtoTCP && in.TCPMode != cur.TCPMode) ||
+		(cur.Protocol == ProtoHTTP && in.HTTPMode != cur.HTTPMode) {
 		return nil, ErrPublicImmutable
 	}
 	if cur.Protocol == ProtoHTTP {
@@ -1024,9 +1041,11 @@ func (s *Store) SyncOutbound(ctx context.Context) error {
 				}
 				if _, err := tx.ExecContext(ctx, `
 					INSERT INTO probe_targets (node_id, direction, protocol, tcp_mode, kind, ref, public_id, family, label, source,
-						enabled, resolved_host, resolved_port, generation, generation_since, created_at, updated_at, resolved_url)
-					VALUES (?, 'OUTBOUND', ?, ?, 'PUBLIC', ?, ?, ?, ?, 'NODE', 1, ?, ?, 1, ?, ?, ?, ?)`,
-					n, p.Protocol, p.TCPMode, publicRef(p.ID), p.ID, p.Family, p.Name, p.Host, p.Port, now, now, now, p.URL); err != nil {
+						enabled, resolved_host, resolved_port, generation, generation_since, created_at, updated_at, resolved_url,
+						http_mode)
+					VALUES (?, 'OUTBOUND', ?, ?, 'PUBLIC', ?, ?, ?, ?, 'NODE', 1, ?, ?, 1, ?, ?, ?, ?, ?)`,
+					n, p.Protocol, p.TCPMode, publicRef(p.ID), p.ID, p.Family, p.Name, p.Host, p.Port, now, now, now, p.URL,
+					p.HTTPMode); err != nil {
 					return err
 				}
 				continue

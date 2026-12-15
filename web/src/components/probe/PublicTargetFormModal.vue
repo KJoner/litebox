@@ -5,6 +5,7 @@ import {
   api,
   ApiError,
   type ProbeFamily,
+  type ProbeHTTPMode,
   type ProbeISP,
   type ProbeProtocol,
   type ProbeProvince,
@@ -19,6 +20,8 @@ import { originText } from '@/components/asset/probeView'
 /**
  * 新增 / 编辑一个公共目标。协议、TCP 方式与地址族创建后不能改(换了就是另一条测量)。
  * HTTP(S)(V22.6)填完整 URL,主机与端口由它推出来;URL 可以改(统计重新起算),http 与 https 不能互换。
+ * HTTP(S) 有两种方式:请求响应(一次 GET,含建连)与统一延迟(预热一次 HEAD,同一条连接上再连发三次取中位数),
+ * 与协议一样创建后不能改;统一延迟没填 URL 时用 UNIFIED_DEFAULT_URL。
  * 主机属于已知第三方来源的(*.ip.zstaticcdn.com 等),服务端会把它归到那个来源 ——
  * 间隔不能低于那个来源的下限,对节点启用之前要先确认授权。
  */
@@ -38,6 +41,8 @@ const SYN_MAX = 900
 /** HTTP 一次请求(DNS + 建连 + TLS + 等响应头)的总超时上限与默认值,与辅助程序一致。 */
 const HTTP_MAX = 10000
 const HTTP_DEFAULT = 5000
+/** 统一延迟的默认目标,与辅助程序的 netprobe.DefaultUnifiedURL 一致。 */
+const UNIFIED_DEFAULT_URL = 'https://www.gstatic.com/generate_204'
 const saving = ref(false)
 const formError = ref('')
 const form = reactive({
@@ -46,6 +51,7 @@ const form = reactive({
   url: '',
   protocol: 'ICMP' as ProbeProtocol,
   tcp_mode: 'CONNECT' as ProbeTCPMode,
+  http_mode: 'REQUEST' as ProbeHTTPMode,
   port: null as number | null,
   family: 'V4' as ProbeFamily,
   interval_sec: 60 as number | null,
@@ -70,6 +76,7 @@ watch(
     if (p) {
       Object.assign(form, {
         name: p.name, host: p.host, url: p.url ?? '', protocol: p.protocol, tcp_mode: p.tcp_mode,
+        http_mode: p.http_mode ?? 'REQUEST',
         port: p.protocol === 'TCP' ? p.port : null,
         family: p.family, interval_sec: p.interval_sec, count: p.count, timeout_ms: p.timeout_ms, sort_order: p.sort_order,
         note: p.note, region: p.region, province: p.province, city: p.city, isp: p.isp,
@@ -77,7 +84,8 @@ watch(
       })
     } else {
       Object.assign(form, {
-        name: '', host: '', url: '', protocol: 'ICMP', tcp_mode: 'CONNECT', port: null, family: 'V4', interval_sec: 60, count: 4,
+        name: '', host: '', url: '', protocol: 'ICMP', tcp_mode: 'CONNECT', http_mode: 'REQUEST', port: null, family: 'V4',
+        interval_sec: 60, count: 4,
         timeout_ms: 1000, sort_order: props.nextSort, note: '', region: '', province: '', city: '', isp: '',
         allow_restricted: false, enabled: true,
       })
@@ -97,7 +105,17 @@ watch(
   },
 )
 
+// 选统一延迟时 URL 还空着就填上默认目标(用户可以改成自己的)。
+watch(
+  () => [form.protocol, form.http_mode] as const,
+  ([proto, mode]) => {
+    if (props.target) return
+    if (proto === 'HTTP' && mode === 'UNIFIED' && !form.url.trim()) form.url = UNIFIED_DEFAULT_URL
+  },
+)
+
 const isHTTP = computed(() => form.protocol === 'HTTP')
+const isUnified = computed(() => isHTTP.value && form.http_mode === 'UNIFIED')
 /** URL 推出来的主机与端口(只做预览;以服务端校验为准)。 */
 const parsedURL = computed<{ host: string; port: number; https: boolean } | null>(() => {
   if (!isHTTP.value) return null
@@ -138,6 +156,7 @@ async function submit() {
     url: isHTTP.value ? form.url.trim() : '',
     protocol: form.protocol,
     tcp_mode: form.protocol === 'TCP' ? form.tcp_mode : 'CONNECT',
+    http_mode: isHTTP.value ? form.http_mode : 'REQUEST',
     port: form.protocol === 'TCP' ? form.port ?? 0 : 0,
     family: form.family,
     interval_sec: form.interval_sec ?? 0,
@@ -208,7 +227,7 @@ async function submit() {
             <span class="ptm__req">*</span> 协议
             <LbInfoTip
               :width="340"
-              text="ICMP:往返时间与真实丢包率(每轮连发几个包)。TCP 建连:一次完整建连,看连接失败率(内核在超时内会照常重发 SYN,丢了第一个 SYN 只表现为延迟变大)。TCP 握手近似:每次只等一个 SYN 的应答、每轮做几次,看握手超时无应答率 —— 它基于系统的 TCP 建连,不是原始套接字的 SYN 探测,也不是真实的 TCP 丢包率。HTTP(S):每轮一次 GET,计时从发起请求(含 DNS、建连、TLS)到收到响应头,看 HTTP 请求失败率;不跟随跳转、不下载正文、校验证书,200 / 404 / 5xx 都算取得了响应。创建后不能改。"
+              text="ICMP:往返时间与真实丢包率(每轮连发几个包)。TCP 建连:一次完整建连,看连接失败率(内核在超时内会照常重发 SYN,丢了第一个 SYN 只表现为延迟变大)。TCP 握手近似:每次只等一个 SYN 的应答、每轮做几次,看握手超时无应答率 —— 它基于系统的 TCP 建连,不是原始套接字的 SYN 探测,也不是真实的 TCP 丢包率。HTTP(S) 请求响应:每轮一次 GET,计时从发起请求(含 DNS、建连、TLS)到收到响应头,看 HTTP 请求失败率;不跟随跳转、不下载正文、校验证书,200 / 404 / 5xx 都算取得了响应。HTTP(S) 统一延迟(参考 Clash / mihomo 的 Unified Delay):每轮先发一次 HEAD 预热(建连、TLS 与透明代理的上游连接都在这一次建好,不计入),再在同一条连接上连发三次,取「发出请求 → 收到响应首字节」的中位数 —— 商家宿主机上有 TUN 透明代理时,Ping、TCP 量到的是本地握手的假延迟,统一延迟量到的是真实往返;目标不支持连接复用(Connection: close 等)时如实记失败,不会退回成请求响应耗时。协议与方式创建后都不能改。"
             />
           </span>
           <div class="ptm__inline">
@@ -220,6 +239,10 @@ async function submit() {
             <a-radio-group v-if="form.protocol === 'TCP'" v-model:value="form.tcp_mode" :disabled="!!target" button-style="solid" size="small">
               <a-radio-button value="CONNECT">建连</a-radio-button>
               <a-radio-button value="SYN">握手近似</a-radio-button>
+            </a-radio-group>
+            <a-radio-group v-if="form.protocol === 'HTTP'" v-model:value="form.http_mode" :disabled="!!target" button-style="solid" size="small">
+              <a-radio-button value="REQUEST">请求响应</a-radio-button>
+              <a-radio-button value="UNIFIED" data-testid="ptm-http-unified">统一延迟</a-radio-button>
             </a-radio-group>
           </div>
         </div>
@@ -247,7 +270,9 @@ async function submit() {
               data-testid="ptm-url"
             />
             <span class="ptm__muted">
-              <template v-if="parsedURL">将由各节点连接 {{ parsedURL.host }}:{{ parsedURL.port }}({{ parsedURL.https ? 'HTTPS,校验证书' : 'HTTP' }})</template>
+              <template v-if="parsedURL">
+                将由各节点连接 {{ parsedURL.host }}:{{ parsedURL.port }}({{ parsedURL.https ? 'HTTPS,校验证书' : 'HTTP' }}<template v-if="isUnified">;预热一次 HEAD 后在同一条连接上再发三次</template>)
+              </template>
               <template v-else-if="form.url.trim()">只支持 http:// 与 https:// 开头的完整地址</template>
               <template v-else>示例:https://www.example.com/generate_204 · http://example.com:8080/health</template>
             </span>
@@ -285,7 +310,7 @@ async function submit() {
             超时
             <LbInfoTip
               :width="300"
-              :text="isSyn ? '每次握手最多等多久,200~900 毫秒:要早于内核 1 秒的首次 SYN 重发,每次才只有一个 SYN 在路上。应答晚于它记为无应答。' : isHTTP ? '整个请求(DNS + 建连 + TLS + 等响应头)的总超时,200~10000 毫秒;超时不会记一个假的 0 毫秒耗时。' : '单个包 / 单次建连的超时,200~3000 毫秒。'"
+              :text="isSyn ? '每次握手最多等多久,200~900 毫秒:要早于内核 1 秒的首次 SYN 重发,每次才只有一个 SYN 在路上。应答晚于它记为无应答。' : isUnified ? '分两段各用一次,200~10000 毫秒:预热(DNS + 建连 + TLS + 第一次响应)不超过它,三次正式采样合计也不超过它;超时不会记一个假的 0 毫秒耗时。' : isHTTP ? '整个请求(DNS + 建连 + TLS + 等响应头)的总超时,200~10000 毫秒;超时不会记一个假的 0 毫秒耗时。' : '单个包 / 单次建连的超时,200~3000 毫秒。'"
             />
           </span>
           <a-input-number

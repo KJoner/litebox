@@ -32,6 +32,8 @@ type TrialResult struct {
 	Received int      `json:"received"`
 	// HTTPStatus 只对 HTTP 目标:取得响应时的状态码。
 	HTTPStatus int `json:"http_status,omitempty"`
+	// WarmMs 只对统一延迟:预热那一次(含 DNS、建连、TLS)到收到响应首字节的耗时,给人对照首次请求与统一延迟差多少。
+	WarmMs *float64 `json:"warm_ms,omitempty"`
 	// VerifyState 是据此写回目标库的验证结论(采集失败、工具不可用时不写,为空)。
 	VerifyState string `json:"verify_state"`
 }
@@ -133,17 +135,16 @@ func (e *OutboundEngine) Trial(ctx context.Context, nodeID int64, ids []int64) (
 			res = r
 		}
 		if id, ok := spends[p.ID]; ok {
-			actual := 0
-			if res.Status.Attempted() {
-				actual = res.Sent
-			}
-			e.ledger.settle(id, actual)
+			e.ledger.settle(id, spentOf(p, res))
 		}
 		tr := TrialResult{PublicID: p.ID, Name: p.Name, Metric: p.Metric, Status: res.Status,
 			Label: res.Status.LabelFor(p.Metric), Error: res.Error, Peer: res.Peer, Sent: res.Sent, Received: res.Received,
 			HTTPStatus: res.HTTPStatus}
 		if res.Status.Reachable() && res.RTT > 0 {
 			tr.RTTMs = ms(res.RTT.Microseconds())
+		}
+		if res.Status.Reachable() && res.Warm > 0 {
+			tr.WarmMs = ms(res.Warm.Microseconds())
 		}
 		state, detail := verifyOfTrial(res, p.Metric, nodeName)
 		if state != "" {
@@ -181,6 +182,10 @@ func verifyOfTrial(res Result, m Metric, nodeName string) (string, string) {
 		}
 		if res.RTT > 0 {
 			detail += fmt.Sprintf(",%.1f ms", float64(res.RTT.Microseconds())/1000)
+		}
+		if m == MetricHTTPUnified && res.Warm > 0 {
+			// 统一延迟与首次请求差多少,正是这个测法要回答的事(TUN 透明代理下首次请求偏高、建连偏低)。
+			detail += fmt.Sprintf("(首次请求含建连 %.1f ms)", float64(res.Warm.Microseconds())/1000)
 		}
 		return "OK", detail
 	case res.Status == StatusLoss:

@@ -96,6 +96,7 @@ function trialTone(r: ProbeTrialResult): string {
           <span>{{ r.rtt_ms != null ? rttText(r.rtt_ms) : '' }}</span>
           <span class="ntp__muted">
             <template v-if="r.sent">{{ r.received }}/{{ r.sent }} {{ r.metric === 'LOSS' ? '收到' : r.metric === 'SYN' ? '有应答' : '' }}</template>
+            <template v-if="r.warm_ms != null">首次请求(含建连){{ rttText(r.warm_ms) }}</template>
             <template v-if="r.peer"> · {{ r.peer }}</template>
             <template v-if="r.error"> · {{ r.error }}</template>
           </span>

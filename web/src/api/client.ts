@@ -1590,14 +1590,20 @@ export type ProbeProtocol = 'TCP' | 'ICMP' | 'HTTP'
 /** TCP 的两种方式:CONNECT = 一次完整建连;SYN = 短超时握手近似(基于系统 TCP 建连,不是原始套接字 SYN 探测) */
 export type ProbeTCPMode = 'CONNECT' | 'SYN'
 /**
+ * HTTP 的两种方式(创建后不可改):REQUEST = 请求响应(一次 GET,计时到收到响应头,含 DNS / 建连 / TLS);
+ * UNIFIED = 统一延迟(预热一次 HEAD,同一条连接上再连发三次,取首字节耗时的中位数)。非 HTTP 恒为 REQUEST。
+ */
+export type ProbeHTTPMode = 'REQUEST' | 'UNIFIED'
+/**
  * 一条序列看哪个比例,界面一律按它起名,不按协议自己推:
  * LOSS = ICMP 真实丢包率;CONNECT = TCP 连接失败率;SYN = TCP 握手超时无应答率(不是丢包率)。
  */
 /**
  * BOCE = Boce 拨测点的 TCPing 丢包率;BOCE_PING = Boce 拨测点的 Ping(ICMP)丢包率;
- * HTTP = HTTP 请求失败率(未取得有效 HTTP 响应的比例;404、5xx 都算取得了响应)。
+ * HTTP = HTTP 请求失败率(未取得有效 HTTP 响应的比例;404、5xx 都算取得了响应);
+ * HTTP_UNIFIED = 统一延迟失败率(没测出统一延迟的轮数比例:预热失败、采样超时或中断、目标不支持连接复用都算)。
  */
-export type ProbeMetric = 'LOSS' | 'CONNECT' | 'SYN' | 'BOCE' | 'BOCE_PING' | 'HTTP'
+export type ProbeMetric = 'LOSS' | 'CONNECT' | 'SYN' | 'BOCE' | 'BOCE_PING' | 'HTTP' | 'HTTP_UNIFIED'
 /**
  * 一次结果。LOSS = ICMP 部分丢包(可达);SSH_ERROR = 采集失败(面板连不上这台机器,不是丢包);
  * TOOL_ERROR = 辅助程序不可用;BLOCKED = 目标受限;这三种与 DNS_ERROR、SKIPPED 都没有发起,不进分母。
@@ -1626,6 +1632,7 @@ export interface ProbeTarget {
   direction: ProbeDirection
   protocol: ProbeProtocol
   tcp_mode: ProbeTCPMode
+  http_mode: ProbeHTTPMode
   metric: ProbeMetric
   kind: ProbeKind
   ref: string
@@ -1827,6 +1834,8 @@ export interface PublicProbeTarget {
   host: string
   protocol: ProbeProtocol
   tcp_mode: ProbeTCPMode
+  /** 只对 HTTP:请求响应 / 统一延迟;其余协议恒为 REQUEST */
+  http_mode: ProbeHTTPMode
   /** 只对 HTTP:完整地址(含查询串,只给管理员看);主机与端口由它推出来 */
   url: string
   metric: ProbeMetric
@@ -1872,7 +1881,9 @@ export interface PublicProbeInput {
   host: string
   protocol: ProbeProtocol
   tcp_mode?: ProbeTCPMode
-  /** 只对 HTTP:http:// 或 https:// 的完整地址 */
+  /** 只对 HTTP:不传 = 请求响应(编辑时不传 = 保持原样) */
+  http_mode?: ProbeHTTPMode
+  /** 只对 HTTP:http:// 或 https:// 的完整地址(统一延迟不填时用 https://www.gstatic.com/generate_204) */
   url?: string
   port: number
   family: ProbeFamily
@@ -2050,6 +2061,8 @@ export interface ProbeTrialResult {
   received: number
   /** HTTP:取得响应时的状态码 */
   http_status?: number
+  /** 统一延迟:预热那一次(含 DNS、建连、TLS)到收到响应首字节的耗时,只给人对照首次请求与统一延迟 */
+  warm_ms?: number
   verify_state: ProbeVerifyState | ''
 }
 

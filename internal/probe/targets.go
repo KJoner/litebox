@@ -42,11 +42,12 @@ type Target struct {
 	NodeID    int64     `json:"node_id"`
 	Direction Direction `json:"direction"`
 	Protocol  Protocol  `json:"protocol"`
-	// TCPMode 跟着公共目标走(入口序列恒为 CONNECT);Metric 由协议与它算出来,不存库。
-	TCPMode TCPMode `json:"tcp_mode"`
-	Metric  Metric  `json:"metric"`
-	Kind    Kind    `json:"kind"`
-	Ref     string  `json:"ref"`
+	// TCPMode / HTTPMode 跟着公共目标走(入口序列恒为 CONNECT / REQUEST);Metric 由协议与它们算出来,不存库。
+	TCPMode  TCPMode  `json:"tcp_mode"`
+	HTTPMode HTTPMode `json:"http_mode"`
+	Metric   Metric   `json:"metric"`
+	Kind     Kind     `json:"kind"`
+	Ref      string   `json:"ref"`
 	// PublicID 是出站序列指向的公共目标;入口目标为 0。
 	PublicID int64 `json:"public_id"`
 	// BoceTaskID / VantageID 是 Boce 序列所属的任务与拨测点;其余序列为 0。
@@ -84,7 +85,7 @@ const targetColumns = `id, node_id, direction, protocol, tcp_mode, kind, ref, CO
 	resolved_host, resolved_port, generation, generation_since, ref_state, ref_error,
 	consecutive_failures, alert_state, alert_since, alert_notified, recovery_pending,
 	last_status, last_at, last_success_at, created_at, updated_at, COALESCE(boce_task_id, 0), vantage_id,
-	COALESCE(peer_node_id, 0), resolved_url`
+	COALESCE(peer_node_id, 0), resolved_url, http_mode`
 
 type scanner interface{ Scan(dest ...any) error }
 
@@ -96,11 +97,11 @@ func scanTarget(r scanner) (*Target, error) {
 		&t.ResolvedHost, &t.ResolvedPort, &t.Generation, &t.GenerationSince, &t.RefState, &t.RefError,
 		&t.ConsecutiveFailures, &t.AlertState, &t.AlertSince, &notified, &pending,
 		&t.LastStatus, &t.LastAt, &t.LastSuccessAt, &t.CreatedAt, &t.UpdatedAt, &t.BoceTaskID, &t.VantageID,
-		&t.PeerNodeID, &t.ResolvedURL); err != nil {
+		&t.PeerNodeID, &t.ResolvedURL, &t.HTTPMode); err != nil {
 		return nil, err
 	}
 	t.Enabled = enabled == 1
-	t.Metric = MetricOf(t.Protocol, t.TCPMode)
+	t.Metric = MetricOf(t.Protocol, t.TCPMode, t.HTTPMode)
 	if t.Source == SourceBoce {
 		t.Metric = MetricBoce
 		if t.Protocol == ProtoICMP {

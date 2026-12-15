@@ -23,6 +23,7 @@ import {
   familyText,
   httpCodesText,
   isBoceMetric,
+  isHttpMetric,
   ispText,
   originText,
   probeMuted,
@@ -388,7 +389,7 @@ const missingHelpers = computed(() => {
             出站网络质量
             <LbInfoTip
               :width="380"
-              text="这台机器在本机测公共目标:ICMP 看往返时间与真实丢包率(按包);TCP 建连看建连时间与连接失败率;TCP 握手近似看握手超时无应答率(基于系统 TCP 建连,不是原始套接字的 SYN 探测,不是丢包率);HTTP(S) 看从发起请求到收到响应头的耗时与 HTTP 请求失败率(GET、不跟随跳转、不下载正文,200 / 404 / 5xx 都算取得了响应,5xx 另外标出来)。延迟在 VPS 上量,不含 SSH 的耗时。面板经已有的 SSH 连接临时启动一个辅助程序(/opt/litebox/litebox-probe,跑完就退出、不常驻、不监听端口);节点正在部署或同步时那一轮让路。采集失败(面板连不上这台机器)、工具不可用、DNS 失败都没有发起,不计入任何比例。"
+              text="这台机器在本机测公共目标:ICMP 看往返时间与真实丢包率(按包);TCP 建连看建连时间与连接失败率;TCP 握手近似看握手超时无应答率(基于系统 TCP 建连,不是原始套接字的 SYN 探测,不是丢包率);HTTP(S) 看从发起请求到收到响应头的耗时与 HTTP 请求失败率(GET、不跟随跳转、不下载正文,200 / 404 / 5xx 都算取得了响应,5xx 另外标出来);HTTP(S) 统一延迟先预热一次 HEAD,再在同一条连接上连发三次,取首字节耗时的中位数(排除建连、TLS 与透明代理初始化的那一次,宿主机有 TUN 透明代理时 Ping / TCP 量到的是假的低延迟,它量到的是真实往返),目标不支持连接复用时如实记失败。延迟在 VPS 上量,不含 SSH 的耗时。面板经已有的 SSH 连接临时启动一个辅助程序(/opt/litebox/litebox-probe,跑完就退出、不常驻、不监听端口);节点正在部署或同步时那一轮让路。采集失败(面板连不上这台机器)、工具不可用、DNS 失败都没有发起,不计入任何比例。"
             />
           </h3>
           <span class="nn__muted">节点本机 · 目标在<RouterLink to="/probe-library">探测目标库</RouterLink>里配置</span>
@@ -651,9 +652,10 @@ const missingHelpers = computed(() => {
               <div><span>Ping 发 / 收</span><b>{{ history.stats.sent }} / {{ history.stats.received }}</b></div>
               <div><span>整轮 ping 不通</span><b>{{ history.stats.failures }} / {{ history.stats.attempts }} 轮</b></div>
             </template>
-            <template v-else-if="selMetric === 'HTTP'">
-              <div><span>{{ rateFullName('HTTP') }}</span><b>{{ rateText(history.stats.loss_rate) }}</b></div>
-              <div><span>请求 / 取得响应</span><b>{{ history.stats.attempts }} / {{ history.stats.received }}</b></div>
+            <template v-else-if="isHttpMetric(selMetric)">
+              <div><span>{{ rateFullName(selMetric) }}</span><b>{{ rateText(history.stats.loss_rate) }}</b></div>
+              <div v-if="selMetric === 'HTTP'"><span>请求 / 取得响应</span><b>{{ history.stats.attempts }} / {{ history.stats.received }}</b></div>
+              <div v-else><span>轮数 / 测出统一延迟</span><b>{{ history.stats.attempts }} / {{ history.stats.received }}</b></div>
               <div><span>状态码(都算取得了响应)</span><b>{{ httpCodesText(history.stats) }}</b></div>
               <div>
                 <span>最近一次</span>
@@ -665,7 +667,7 @@ const missingHelpers = computed(() => {
               <div><span>TCP 连接次数</span><b>{{ history.stats.attempts }}</b></div>
               <div><span>失败</span><b>{{ history.stats.failures }}</b></div>
             </template>
-            <div><span>{{ selMetric === 'HTTP' ? '平均响应耗时' : '平均 RTT' }}</span><b>{{ rttText(history.stats.rtt_avg_ms) }}</b></div>
+            <div><span>{{ selMetric === 'HTTP' ? '平均响应耗时' : selMetric === 'HTTP_UNIFIED' ? '平均统一延迟' : '平均 RTT' }}</span><b>{{ rttText(history.stats.rtt_avg_ms) }}</b></div>
             <div><span>最小 / 最大</span><b>{{ rttText(history.stats.rtt_min_ms) }} / {{ rttText(history.stats.rtt_max_ms) }}</b></div>
             <div v-if="!isBoceMetric(selMetric)"><span>DNS 失败(不计入)</span><b>{{ history.stats.dns_errors }}</b></div>
             <div v-if="isBoceMetric(selMetric)">
@@ -703,7 +705,7 @@ const missingHelpers = computed(() => {
                 {{ f.label }}
               </span>
               <span class="nn__muted">
-                <template v-if="f.status === 'LOSS' || (selMetric !== 'CONNECT' && selMetric !== 'HTTP' && f.sent)">
+                <template v-if="f.status === 'LOSS' || (selMetric !== 'CONNECT' && !isHttpMetric(selMetric) && f.sent)">
                   {{ f.received }}/{{ f.sent }} {{ selMetric === 'SYN' ? '有应答' : selMetric === 'BOCE' ? '成功' : '收到' }} ·
                 </template>{{ f.error }}
               </span>

@@ -1,4 +1,4 @@
-import type { ProbeISP, ProbeMetric, ProbeOrigin, ProbeState, ProbeStats, ProbeSummary, ProbeTCPMode } from '@/api/client'
+import type { ProbeHTTPMode, ProbeISP, ProbeMetric, ProbeOrigin, ProbeState, ProbeStats, ProbeSummary, ProbeTCPMode } from '@/api/client'
 
 /**
  * 探测一行的显示规则,卡片、节点详情与目标库共用 —— 几处各写一份的话,同一个目标在卡片上叫「丢包」、
@@ -17,13 +17,28 @@ import type { ProbeISP, ProbeMetric, ProbeOrigin, ProbeState, ProbeStats, ProbeS
  *     拨测点异常、接口异常、未取得结果都不进分母,也不按失败画;
  *   - HTTP(出站 HTTP(S)):HTTP 请求失败率 = 没取得有效 HTTP 响应的次数 ÷ 实际发出的请求数。
  *     200、404、5xx 都是取得了响应,不算失败;5xx 另外标出来(服务返回异常状态,不冒充正常)。
- *     耗时叫「HTTP 响应耗时」,不叫 RTT。
+ *     耗时叫「HTTP 响应耗时」,不叫 RTT;
+ *   - HTTP_UNIFIED(出站 HTTP(S) 统一延迟):统一延迟失败率 = 没测出统一延迟的轮数 ÷ 实际发起的轮数。
+ *     每轮预热一次 HEAD,再在同一条连接上连发三次,耗时是三次「发出请求 → 收到响应首字节」的中位数,
+ *     叫「统一延迟」。预热失败、采样超时或中断、目标不支持连接复用都算没测出来;5xx 与 HTTP 一样另外标出来。
  * 采集失败、工具不可用、DNS 失败、目标受限都没有发起,不进分母 —— 分母为 0 时显示「—」,不是 0%。
  */
 
 /** 是不是 Boce 拨测点测的(TCPing 或 Ping)。几处只对第三方测点成立的说法(未执行、拨测点异常)看它。 */
 export function isBoceMetric(m: ProbeMetric | string): boolean {
   return m === 'BOCE' || m === 'BOCE_PING'
+}
+
+/** 是不是 HTTP 序列(请求响应或统一延迟):状态码、5xx 那几种说法看它。 */
+export function isHttpMetric(m: ProbeMetric | string): boolean {
+  return m === 'HTTP' || m === 'HTTP_UNIFIED'
+}
+
+/** 耗时的名字:HTTP 是响应耗时,统一延迟是统一延迟,其余是往返 / 建连时间(空串,由调用方自己写)。 */
+export function latencyName(m: ProbeMetric | string | undefined): string {
+  if (m === 'HTTP') return '响应耗时'
+  if (m === 'HTTP_UNIFIED') return '统一延迟'
+  return ''
 }
 
 /** 状态的色调。采集失败不按坏画:那是面板连不上机器,目标那头怎样并不知道。 */
@@ -63,7 +78,7 @@ export function probeValue(p: ProbeSummary): string {
 /** HTTP 最近一次的状态码(没取得响应、或不是 HTTP 序列时为空串)。 */
 export function httpCodeText(p: { metric: ProbeMetric; last?: { http_status?: number } | null }): string {
   const code = p.last?.http_status
-  return p.metric === 'HTTP' && code ? `HTTP ${code}` : ''
+  return isHttpMetric(p.metric) && code ? `HTTP ${code}` : ''
 }
 
 /** 自建节点拨测(PEER)的一行名字:来源机器 · 测法。 */
@@ -101,6 +116,8 @@ export function rateName(metric: ProbeMetric): string {
       return 'Ping 丢包'
     case 'HTTP':
       return '请求失败'
+    case 'HTTP_UNIFIED':
+      return '延迟失败'
   }
   return '失败率'
 }
@@ -118,6 +135,8 @@ export function rateFullName(metric: ProbeMetric): string {
       return 'Boce Ping 丢包率'
     case 'HTTP':
       return 'HTTP 请求失败率'
+    case 'HTTP_UNIFIED':
+      return '统一延迟失败率'
   }
   return 'TCP 连接失败率'
 }
@@ -139,6 +158,9 @@ export function rateTitle(s: ProbeStats, metric: ProbeMetric, span: string): str
       break
     case 'HTTP':
       head = `${span}:HTTP 请求 ${s.attempts} 次,取得响应 ${s.received} 次(${httpCodesText(s)})—— 404、5xx 都算取得了响应,不算请求失败`
+      break
+    case 'HTTP_UNIFIED':
+      head = `${span}:统一延迟 ${s.attempts} 轮,测出 ${s.received} 轮(${httpCodesText(s)})—— 每轮预热一次再在同一条连接上连发三次;预热失败、采样超时或中断、目标不支持连接复用都算没测出来`
       break
     default:
       head = `${span}:TCP 连接 ${s.attempts} 次,失败 ${s.failures} 次`
@@ -175,6 +197,8 @@ export function metricLabel(metric: ProbeMetric): string {
       return 'Boce Ping'
     case 'HTTP':
       return 'HTTP(S)'
+    case 'HTTP_UNIFIED':
+      return 'HTTP(S) 统一延迟'
   }
   return 'TCP 建连'
 }
@@ -186,6 +210,7 @@ export function protoChip(p: { metric: ProbeMetric; resolved_port?: number; port
   if (p.metric === 'BOCE') return 'TCPing'
   if (p.metric === 'BOCE_PING') return 'Ping'
   if (p.metric === 'HTTP') return 'HTTP'
+  if (p.metric === 'HTTP_UNIFIED') return '统一延迟'
   const head = p.metric === 'SYN' ? 'SYN' : 'TCP'
   return port ? `${head} ${port}` : head
 }
@@ -253,8 +278,8 @@ export function originText(o: ProbeOrigin | string): string {
   return ({ MANUAL: '自定义', ZSTATIC: 'Zstatic', TCPQUALITY: 'TcpQuality' } as Record<string, string>)[o] ?? o
 }
 
-export function tcpModeOf(protocol: string, mode: ProbeTCPMode | undefined): ProbeMetric {
+export function tcpModeOf(protocol: string, mode: ProbeTCPMode | undefined, httpMode?: ProbeHTTPMode): ProbeMetric {
   if (protocol === 'ICMP') return 'LOSS'
-  if (protocol === 'HTTP') return 'HTTP'
+  if (protocol === 'HTTP') return httpMode === 'UNIFIED' ? 'HTTP_UNIFIED' : 'HTTP'
   return mode === 'SYN' ? 'SYN' : 'CONNECT'
 }

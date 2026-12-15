@@ -4,6 +4,8 @@ import (
 	"hash/fnv"
 	"sync"
 	"time"
+
+	"github.com/litebox/litebox/internal/netprobe"
 )
 
 // spendLedger 记最近一分钟对第三方目标的实际探测尝试(ICMP 按包、TCP 握手近似按次、TCP 建连按次),
@@ -103,6 +105,7 @@ func (a *admission) allow(public int64, cost, perMin int) bool {
 }
 
 // attemptsOf 是一个目标一轮打算做几次实际尝试(预算按它预占)。
+// 统一延迟按发出的请求数算:预热一次加 UnifiedSamples 次采样,对方实际收到的就是这么多。
 func attemptsOf(p PublicTarget) int {
 	if p.Protocol == ProtoICMP || p.TCPMode == TCPSyn {
 		if p.Count > 0 {
@@ -110,7 +113,22 @@ func attemptsOf(p PublicTarget) int {
 		}
 		return PublicDefaultCount
 	}
+	if p.Protocol == ProtoHTTP && p.HTTPMode == HTTPUnified {
+		return 1 + netprobe.UnifiedSamples
+	}
 	return 1
+}
+
+// spentOf 是一轮实际做了几次尝试(预算按它结算)。没发起的(DNS 失败、目标受限、采集失败、工具不可用)一次都不算。
+// 统一延迟的 Sent 按轮记 1,对方收到的却是预热加几次采样;失败的一轮不知道停在第几次,按计划的上限算 —— 宁可多扣。
+func spentOf(p PublicTarget, res Result) int {
+	if !res.Status.Attempted() {
+		return 0
+	}
+	if p.Protocol == ProtoHTTP && p.HTTPMode == HTTPUnified {
+		return attemptsOf(p)
+	}
+	return res.Sent
 }
 
 // spread 把(机器, 目标)映射成一个稳定的伪随机数,用来错开各机器打同一个第三方目标的时刻。

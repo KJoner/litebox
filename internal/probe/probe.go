@@ -79,6 +79,19 @@ const (
 	TCPSyn TCPMode = "SYN"
 )
 
+// HTTPMode 是 HTTP 探测的方式。与协议、TCP 方式一样是一条测量的身份,创建后不可改。
+// 非 HTTP 的序列恒为 REQUEST(迁移 0062 的默认值)。
+type HTTPMode string
+
+const (
+	// HTTPRequest 请求响应(V22.6):一次 GET,计时到收到完整响应头,含 DNS、建连、TLS。
+	HTTPRequest HTTPMode = "REQUEST"
+	// HTTPUnified 统一延迟:预热一次 HEAD,在同一条连接上再连发三次,取「发出请求 → 收到响应首字节」的中位数。
+	// 宿主机上有 TUN 透明代理时,Ping、TCPing、建连量到的是本地握手的假延迟;统一延迟排除了建连、TLS 与
+	// 代理初始化的那一次,量到的是这条链路上应用层的往返。服务端不保持连接时如实报失败,绝不退回成请求响应耗时。
+	HTTPUnified HTTPMode = "UNIFIED"
+)
+
 // Metric 是一条序列看哪个比例。界面与推送一律按它起名,不按协议自己推 ——
 // 推漏一处,握手无应答率就会被写成「丢包率」。
 type Metric string
@@ -102,6 +115,10 @@ const (
 	// 200、404、500 都是取得了响应;5xx 另外标出来(服务返回异常状态),但不算请求失败 ——
 	// HTTP 有响应不等于 Web 应用健康,也不等于网络不通。耗时叫「HTTP 响应耗时」,不叫 RTT。
 	MetricHTTP Metric = "HTTP"
+	// MetricHTTPUnified 出站 HTTP(S) 统一延迟:统一延迟失败率 = 没测出统一延迟的轮数 ÷ 实际发起的轮数。
+	// 预热失败、采样中途超时或断开、目标不支持连接复用都算没测出来;取得了响应就算测出来了,
+	// 5xx 与 MetricHTTP 一样另外标出来。耗时叫「统一延迟」(三次首字节耗时的中位数)。
+	MetricHTTPUnified Metric = "HTTP_UNIFIED"
 )
 
 // BoceMetric 是 Boce 测法 → 口径的唯一判据。
@@ -120,11 +137,13 @@ func boceProtocol(m boce.Method) Protocol {
 	return ProtoTCP
 }
 
-// MetricOf 是 协议 + TCP 方式 → 看哪个比例 的唯一判据。
-func MetricOf(p Protocol, m TCPMode) Metric {
+// MetricOf 是 协议 + TCP 方式 + HTTP 方式 → 看哪个比例 的唯一判据。
+func MetricOf(p Protocol, m TCPMode, h HTTPMode) Metric {
 	switch {
 	case p == ProtoICMP:
 		return MetricLoss
+	case p == ProtoHTTP && h == HTTPUnified:
+		return MetricHTTPUnified
 	case p == ProtoHTTP:
 		return MetricHTTP
 	case m == TCPSyn:
@@ -146,6 +165,8 @@ func (m Metric) RateName() string {
 		return "Ping 丢包率(Boce)"
 	case MetricHTTP:
 		return "HTTP 请求失败率"
+	case MetricHTTPUnified:
+		return "统一延迟失败率"
 	}
 	return "连接失败率"
 }
@@ -163,6 +184,8 @@ func (m Metric) MethodLabel() string {
 		return "Boce Ping"
 	case MetricHTTP:
 		return "HTTP(S)"
+	case MetricHTTPUnified:
+		return "HTTP(S) 统一延迟"
 	}
 	return "TCP 建连"
 }
@@ -301,6 +324,15 @@ func (s Status) LabelFor(m Metric) string {
 		case StatusError:
 			return "未取得有效响应"
 		}
+	case MetricHTTPUnified:
+		switch s {
+		case StatusOK:
+			return "测出统一延迟"
+		case StatusTimeout:
+			return "超时(预热或采样没收到响应)"
+		case StatusError:
+			return "没测出统一延迟"
+		}
 	}
 	return s.Label()
 }
@@ -368,6 +400,8 @@ type Result struct {
 	Peer string
 	// HTTPStatus 是 HTTP 序列取得响应时的状态码;其余为 0。
 	HTTPStatus int
+	// Warm 只对统一延迟:预热那一次从开始解析到收到响应首字节的耗时。不落库,只给试测对照。
+	Warm time.Duration
 }
 
 // counts 把一次结果折算成发 / 收数。入口探测没有显式填 Sent / Received,

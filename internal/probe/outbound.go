@@ -343,11 +343,7 @@ func (e *OutboundEngine) RunOnce(parent context.Context) OutboundStatus {
 			res := j.result(t)
 			if id, ok := j.spends[t.ID]; ok {
 				// 按实际发出的次数结算:没发起的(DNS 失败、目标受限、采集失败、工具不可用)一次都不算。
-				actual := 0
-				if res.Status.Attempted() {
-					actual = res.Sent
-				}
-				e.ledger.settle(id, actual)
+				e.ledger.settle(id, spentOf(g.Publics[t.PublicID], res))
 			}
 			switch res.Status {
 			case StatusSSHError:
@@ -556,6 +552,9 @@ func helperTarget(id int64, p PublicTarget) netprobe.Target {
 	case p.Protocol == ProtoHTTP:
 		// 主机与端口由辅助程序从 URL 再推一遍;这里照样带上,日志里看得出是哪台主机。
 		ht.URL = p.URL
+		if p.HTTPMode == HTTPUnified {
+			ht.HTTPMode = netprobe.HTTPModeUnified
+		}
 	case p.Protocol == ProtoICMP:
 		ht.Count, ht.IntervalMs = p.Count, PublicPacketIntervalMs
 	case p.TCPMode == TCPSyn:
@@ -572,6 +571,7 @@ func fromHelper(r netprobe.Result) Result {
 		RTT: time.Duration(r.RTTUs) * time.Microsecond, DNS: time.Duration(r.DNSUs) * time.Microsecond,
 		RTTMin: time.Duration(r.MinUs) * time.Microsecond, RTTMax: time.Duration(r.MaxUs) * time.Microsecond,
 		Sent: r.Sent, Received: r.Received, RTTN: r.RTTN, HTTPStatus: r.HTTPStatus,
+		Warm: time.Duration(r.WarmUs) * time.Microsecond,
 	}
 	switch res.Status {
 	case StatusOK, StatusLoss, StatusTimeout, StatusRefused, StatusUnreachable, StatusError,

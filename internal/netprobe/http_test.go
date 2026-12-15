@@ -284,7 +284,7 @@ func TestHTTPNeedsV3Request(t *testing.T) {
 		}
 	}
 	resp := loopbackRunner().RunBatch(context.Background(), Request{Version: 3, Targets: []Target{tg}})
-	if resp.Version != 3 || resp.Results[0].Status != StatusOK || resp.Helper != "litebox-probe/3" {
+	if resp.Version != 3 || resp.Results[0].Status != StatusOK || resp.Helper != "litebox-probe/"+strconv.Itoa(Version) {
 		t.Fatalf("v3: %+v", resp)
 	}
 }
