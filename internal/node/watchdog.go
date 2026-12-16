@@ -145,10 +145,16 @@ type Watchdog struct {
 	// 与下面的 skip(退避计数)是两回事。
 	skipFunc func(ctx context.Context, nodeID int64) string
 
+	// recoverConfirm 每轮读一次恢复确认时间(推送设置里的);nil 时用默认值。
+	recoverConfirm func(ctx context.Context) time.Duration
+
 	mu      sync.Mutex
 	reports map[int64]*HealthReport
 	// skip 是退避计数:大于 0 时这一轮跳过恢复(但仍然巡检)。
 	skip map[int64]int
+	// alerts 是每台机器在推送这一侧的状态(推没推过「出问题」、恢复确认从何时起算)。
+	// 只在内存里:面板重启后第一轮会把坏着的机器重新推一遍 —— 那正是想要的。
+	alerts map[int64]nodeAlert
 }
 
 type WatchdogOptions struct {
@@ -162,6 +168,8 @@ type WatchdogOptions struct {
 	// 这台实例停着 —— 一台停着的机器每两分钟报一次 UNREACHABLE 只会把真正的
 	// 故障淹掉,而且巡检去救它也只是白连一次)。
 	Skip func(ctx context.Context, nodeID int64) string
+	// RecoverConfirm 每轮读一次恢复确认时间;不给时问 Notifier(推送设置里的那一项)。
+	RecoverConfirm func(ctx context.Context) time.Duration
 }
 
 func NewWatchdog(opts WatchdogOptions) *Watchdog {
@@ -173,15 +181,21 @@ func NewWatchdog(opts WatchdogOptions) *Watchdog {
 	if auto == nil {
 		auto = func(context.Context) bool { return true }
 	}
+	confirm := opts.RecoverConfirm
+	if confirm == nil && opts.Notifier != nil {
+		confirm = opts.Notifier.RecoverConfirm
+	}
 	return &Watchdog{
-		service:     opts.Service,
-		notifier:    opts.Notifier,
-		logger:      opts.Logger,
-		interval:    interval,
-		autoRecover: auto,
-		skipFunc:    opts.Skip,
-		reports:     map[int64]*HealthReport{},
-		skip:        map[int64]int{},
+		service:        opts.Service,
+		notifier:       opts.Notifier,
+		logger:         opts.Logger,
+		interval:       interval,
+		autoRecover:    auto,
+		skipFunc:       opts.Skip,
+		recoverConfirm: confirm,
+		reports:        map[int64]*HealthReport{},
+		skip:           map[int64]int{},
+		alerts:         map[int64]nodeAlert{},
 	}
 }
 
@@ -241,6 +255,10 @@ func (w *Watchdog) RunOnce(ctx context.Context) {
 		return
 	}
 	auto := w.autoRecover(ctx)
+	confirm := notify.DefaultRecoverConfirm
+	if w.recoverConfirm != nil {
+		confirm = w.recoverConfirm(ctx)
+	}
 	for _, n := range nodes {
 		if n.Status == StatusDisabled {
 			continue
@@ -262,12 +280,12 @@ func (w *Watchdog) RunOnce(ctx context.Context) {
 				continue
 			}
 		}
-		w.checkNode(ctx, n, auto)
+		w.checkNode(ctx, n, auto, confirm)
 	}
 }
 
 // checkNode 巡检一台机器,必要时恢复。
-func (w *Watchdog) checkNode(ctx context.Context, n *Node, auto bool) {
+func (w *Watchdog) checkNode(ctx context.Context, n *Node, auto bool, confirm time.Duration) {
 	prev, hadPrev := w.Report(n.ID)
 	report := HealthReport{
 		NodeID: n.ID, NodeName: n.Name, CheckedAt: time.Now(),
@@ -325,7 +343,7 @@ func (w *Watchdog) checkNode(ctx context.Context, n *Node, auto bool) {
 	}
 
 	w.save(&report)
-	w.announce(n, prev, hadPrev, report, probeErr != nil)
+	w.announce(n, prev, hadPrev, report, probeErr != nil, confirm)
 }
 
 // probe 一次连接里把两个服务都问掉。
@@ -710,11 +728,19 @@ func (w *Watchdog) startAndVerify(
 	return ok, err
 }
 
+// nodeAlert 是一台机器在推送这一侧的状态。
+type nodeAlert struct {
+	// notified 表示「出问题」已经推出去(或在免打扰里进了汇总),还没推过「已恢复」。
+	notified bool
+	// recoverSince 非零表示已经好了、还在等恢复确认,是好起来的那一刻。
+	recoverSince time.Time
+}
+
 // announceDecision 是「这一轮要不要推、推哪一种」的**全部**判断。
 //
-// 单独拆出来是因为它有三个都不显然的分支,而每一个错了都会让这套通知
+// 单独拆出来是因为它有几个都不显然的分支,而每一个错了都会让这套通知
 // 变得没人看:该推的不推、不该推的推、或者推错了级别。放在 announce 里
-// 只能靠真机去验,而真机上很难把三种情况都造出来。
+// 只能靠真机去验,而真机上很难把几种情况都造出来。
 type announceDecision struct {
 	Send  bool
 	Kind  notify.Kind
@@ -724,69 +750,116 @@ type announceDecision struct {
 	ResetDedup bool
 	// UseDedupKey 为假时不去重:恢复类通知本来就少,压掉反而看不到全貌。
 	UseDedupKey bool
+	// Stable 非零表示这条「已恢复」是确认过的:已经稳定了这么久。
+	Stable time.Duration
 }
 
-func decideAnnounce(prev HealthReport, hadPrev bool, cur HealthReport, unreachable bool) announceDecision {
+// decideAnnounce 按这台机器的推送状态与这一轮的结果,决定推什么、状态改成什么。
+//
+//   - 故障类每一轮都交给推送层,由它按「重复提醒间隔」去重 —— 一台几天连不上的机器,
+//     原来每 30 分钟推一条,现在按设置(默认 6 小时)提醒一次并写明已持续多久;
+//   - **只有推过「出问题」才推「已恢复」**。原来 SSH 只断了一轮(按规矩不推)之后好了,
+//     也会单独冒出一条「服务已恢复」,而管理员根本没收到过它坏了;
+//   - **恢复要确认**:好起来之后稳定 confirm 这么久才推「已恢复」,期间又坏了不再推「出问题」
+//     (推送层的去重键还在)。网络时好时坏的机器因此不会每抖一次推一对;
+//   - 这一轮面板真的动手救过(Recovered)立刻推,不等确认 —— 那是在报告一个动作:
+//     面板在你的机器上重启过服务、重新下发过配置,你需要马上知道。
+func decideAnnounce(st nodeAlert, prev HealthReport, hadPrev bool, cur HealthReport, unreachable bool,
+	now time.Time, confirm time.Duration) (nodeAlert, announceDecision) {
 	if cur.Healthy() {
-		// 从坏变好才推,一直好的不推 —— 每两分钟一条"一切正常"
-		// 会让人在半小时内把整个通道静音。
-		//
-		// **但只要这一轮真的动手救过,就一定要推**,哪怕上一轮没记录过它坏。
+		// **只要这一轮真的动手救过,就一定要推**,哪怕上一轮没记录过它坏。
 		// 面板重启后的第一轮、或者节点重启后恰好被一轮巡检"发现并修好",
 		// 都属于这种情况:少了这一条,面板在你的机器上重启过服务、
 		// 重新下发过配置,而你完全不知道发生过什么。
 		// 这一条是真机验出来的:节点重启后巡检一轮就修好了,而没有任何通知。
-		if cur.Recovered || (hadPrev && !prev.Healthy()) {
-			return announceDecision{
+		if cur.Recovered {
+			return nodeAlert{}, announceDecision{
 				Send: true, Kind: notify.KindServiceRecovered,
 				Level: notify.LevelInfo, ResetDedup: true,
 			}
 		}
-		return announceDecision{}
+		// 一直好的、或者坏的那一下根本没推出去的,都不推 —— 每两分钟一条"一切正常"
+		// 会让人在半小时内把整个通道静音。
+		if !st.notified {
+			return nodeAlert{}, announceDecision{}
+		}
+		if st.recoverSince.IsZero() {
+			st.recoverSince = now
+		}
+		stable := now.Sub(st.recoverSince)
+		if confirm > 0 && stable < confirm {
+			return st, announceDecision{}
+		}
+		d := announceDecision{
+			Send: true, Kind: notify.KindServiceRecovered,
+			Level: notify.LevelInfo, ResetDedup: true,
+		}
+		if confirm > 0 {
+			d.Stable = stable
+		}
+		return nodeAlert{}, d
 	}
+
+	// 又坏了:恢复确认作废。
+	st.recoverSince = time.Time{}
 
 	// SSH 不通时**连续两轮才报**。一次失败多半是机器在重启,
 	// 而重启是管理员自己干的事 —— 为它推一条告警只会训练他忽略这个通道。
 	if unreachable && !(hadPrev && (prev.SingBox == ServiceUnreachable ||
 		prev.Nginx == ServiceUnreachable || prev.Realm == ServiceUnreachable)) {
-		return announceDecision{}
+		return st, announceDecision{}
 	}
 
+	st.notified = true
 	if cur.RecoverError != "" {
 		// 试过了没救回来 —— 这一条才是真的需要人。
-		return announceDecision{
+		return st, announceDecision{
 			Send: true, Kind: notify.KindRecoverFailed,
 			Level: notify.LevelCritical, UseDedupKey: true,
 		}
 	}
-	return announceDecision{
+	return st, announceDecision{
 		Send: true, Kind: notify.KindServiceDown,
 		Level: notify.LevelWarning, UseDedupKey: true,
 	}
 }
 
 // announce 按 decideAnnounce 的结论发出去。
+//
+// 去重键按「节点 + 事件类型」分开:「连不上」之后变成「自动恢复失败」是升级,
+// 那一条是真的要人,不能被前一条的冷却压掉 —— 冷却从 30 分钟改成按设置(默认 6 小时)之后更是如此。
 func (w *Watchdog) announce(
-	n *Node, prev HealthReport, hadPrev bool, cur HealthReport, unreachable bool,
+	n *Node, prev HealthReport, hadPrev bool, cur HealthReport, unreachable bool, confirm time.Duration,
 ) {
 	if w.notifier == nil {
 		return
 	}
-	d := decideAnnounce(prev, hadPrev, cur, unreachable)
+	w.mu.Lock()
+	st := w.alerts[n.ID]
+	st, d := decideAnnounce(st, prev, hadPrev, cur, unreachable, time.Now(), confirm)
+	if st == (nodeAlert{}) {
+		delete(w.alerts, n.ID)
+	} else {
+		w.alerts[n.ID] = st
+	}
+	w.mu.Unlock()
 	if !d.Send {
 		return
 	}
-	key := "node-" + strconv.FormatInt(n.ID, 10)
+	prefix := "node-" + strconv.FormatInt(n.ID, 10) + ":"
 	if d.ResetDedup {
-		w.notifier.ResetDedup(key)
+		w.notifier.ResetDedupPrefix(prefix)
 	}
-	ev := notify.Event{Kind: d.Kind, Level: d.Level}
+	ev := notify.Event{Kind: d.Kind, Level: d.Level, Subject: n.Name}
 	if d.UseDedupKey {
-		ev.DedupKey = key
+		ev.DedupKey = prefix + string(d.Kind)
 	}
 	if d.Kind == notify.KindServiceRecovered {
 		ev.Title = "服务已恢复"
 		ev.Body = fmt.Sprintf("节点:%s\n%s", n.Name, recoverSummary(cur))
+		if d.Stable > 0 {
+			ev.Body += fmt.Sprintf("\n已稳定约 %d 分钟(恢复确认)", int(d.Stable/time.Minute))
+		}
 	} else {
 		ev.Title = downTitle(cur)
 		ev.Body = fmt.Sprintf("节点:%s(%s)\n%s", n.Name, n.Host, downSummary(cur))

@@ -507,12 +507,7 @@ func classifyBoceItem(m boce.Method, it boce.Item) (Status, string) {
 func msDur(v float64) time.Duration { return time.Duration(v * float64(time.Millisecond)) }
 
 // boceEmit 是落库之后要推的一条序列告警。
-type boceEmit struct {
-	t      Target
-	u      TargetUpdate
-	kind   string
-	result Result
-}
+type boceEmit = emitted
 
 // boceSave 是一次落库的参数。
 type boceSave struct {
@@ -680,7 +675,9 @@ func (s *Store) saveBoceResults(ctx context.Context, p boceSave) ([]boceEmit, in
 		if f.res.Status.Reachable() {
 			u.LastSuccessAt = atTS
 		}
-		a, kinds := decideAlert(alertOf(u), f.res.Status, p.alertAfter, p.quiet, nowTS)
+		// Boce 不叠加恢复确认:一轮的间隔本来就长(多半按小时),进失败也要连续几轮,
+		// 再等一段确认,「恢复」会晚到几个小时,而按时间表停下来的任务会一直推不出去。
+		a, kinds := decideAlert(alertOf(u), f.res.Status, p.alertAfter, p.quiet, 0, nowTS)
 		applyAlert(u, a)
 		for _, k := range kinds {
 			emits = append(emits, boceEmit{t: t, u: *u, kind: k, result: f.res})

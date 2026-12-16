@@ -833,7 +833,8 @@ func cmdServe(args []string) error {
 		AutoRecover: func(ctx context.Context) bool {
 			return settingsStore.AutoRecoverEnabled(ctx)
 		},
-		Skip: cloudSkip,
+		Skip:           cloudSkip,
+		RecoverConfirm: settingsStore.NotifyRecoverConfirm,
 	})
 	go watchdog.Run(ctx)
 

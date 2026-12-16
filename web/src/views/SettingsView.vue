@@ -50,10 +50,10 @@ const sections = [
   { id: 'appearance', label: '外观', keywords: '主题 深色 浅色 暗色 跟随系统 动效 动画' },
   { id: 'sub', label: '订阅地址', keywords: '站点根 域名 base url 订阅链接' },
   { id: 'probe', label: '拨测目标', keywords: '部署 健康检查 generate_204 http' },
-  { id: 'notify', label: '监控与推送', keywords: 'bark telegram 通知 推送 巡检 冷却 事件' },
+  { id: 'notify', label: '监控与推送', keywords: 'bark telegram 通知 推送 巡检 冷却 事件 免打扰 勿扰 重复提醒 恢复确认 抖动' },
   { id: 'expiry', label: '到期与续费提醒', keywords: '续费 到期 提前 天数 时区' },
   { id: 'probe-public', label: '公共探测目标', keywords: '出站 探测 目标库' },
-  { id: 'tcpprobe', label: '网络探测', keywords: '入口 tcp 告警 免打扰 间隔 超时' },
+  { id: 'tcpprobe', label: '网络探测', keywords: '入口 tcp 告警 间隔 超时' },
   { id: 'boce', label: 'Boce 外部拨测', keywords: 'boce 拨测 预算 波点 key' },
   { id: 'order', label: '订阅排序', keywords: '排序 全局 legacy global' },
   { id: 'cloud', label: '云账号', keywords: '阿里云 cdt accesskey 停机' },
@@ -223,8 +223,8 @@ function restoreExpiry() {
 // ---------- TCP 探测(资产卡片) ----------
 
 /** 数值留空 = 用默认;后端收 0 / 空串表示改回默认。 */
-const tcpForm = reactive({ enabled: true, interval: '', timeout: '', alert_after: '', quiet: '' })
-const savedTcp = reactive({ enabled: true, interval: '', timeout: '', alert_after: '', quiet: '' })
+const tcpForm = reactive({ enabled: true, interval: '', timeout: '', alert_after: '' })
+const savedTcp = reactive({ enabled: true, interval: '', timeout: '', alert_after: '' })
 const savingTcp = ref(false)
 const tcpDirty = computed(() => JSON.stringify(tcpForm) !== JSON.stringify(savedTcp))
 
@@ -233,7 +233,6 @@ function fillTcp(s: PanelSettings) {
   tcpForm.interval = s.probe_interval_sec ? String(s.probe_interval_sec) : ''
   tcpForm.timeout = s.probe_timeout_ms ? String(s.probe_timeout_ms) : ''
   tcpForm.alert_after = s.probe_alert_after ?? ''
-  tcpForm.quiet = s.probe_quiet_hours ?? ''
   Object.assign(savedTcp, { ...tcpForm })
 }
 
@@ -245,7 +244,6 @@ async function saveTcp() {
       probe_interval_sec: tcpForm.interval.trim() ? Number(tcpForm.interval) : 0,
       probe_timeout_ms: tcpForm.timeout.trim() ? Number(tcpForm.timeout) : 0,
       probe_alert_after: tcpForm.alert_after.trim(),
-      probe_quiet_hours: tcpForm.quiet.trim(),
     })
     settings.value = { ...(settings.value as PanelSettings), ...s }
     fillTcp(s)
@@ -376,6 +374,43 @@ function secretPayload(key: keyof typeof secrets): string | null {
   return v === '' ? null : v
 }
 
+/**
+ * 免打扰、重复提醒、恢复确认。免打扰是一个文本框(多段用逗号隔开),格式由后端校验并存标准写法 ——
+ * 前后端各写一份解析迟早分叉,而分叉的表现是「页面上说能存、保存时报错」。
+ */
+const quietText = ref('')
+const repeatMinutes = ref(360)
+const confirmMinutes = ref(30)
+
+const REPEAT_OPTIONS = [
+  { value: 0, label: '不重复(只在出问题与恢复时各推一次)' },
+  { value: 60, label: '每 1 小时' },
+  { value: 180, label: '每 3 小时' },
+  { value: 360, label: '每 6 小时(默认)' },
+  { value: 720, label: '每 12 小时' },
+  { value: 1440, label: '每 24 小时' },
+]
+const CONFIRM_OPTIONS = [
+  { value: 0, label: '恢复就推' },
+  { value: 5, label: '稳定 5 分钟' },
+  { value: 10, label: '稳定 10 分钟' },
+  { value: 30, label: '稳定 30 分钟(默认)' },
+  { value: 60, label: '稳定 60 分钟' },
+]
+
+/** 接口改出过下拉里没有的值时,把它补进去显示出来,而不是显示一个空框。 */
+function withCurrent(opts: { value: number; label: string }[], cur: number, label: (v: number) => string) {
+  return opts.some((o) => o.value === cur) ? opts : [...opts, { value: cur, label: label(cur) }]
+}
+const repeatOptions = computed(() => withCurrent(REPEAT_OPTIONS, repeatMinutes.value, (v) => `每 ${v} 分钟`))
+const confirmOptions = computed(() => withCurrent(CONFIRM_OPTIONS, confirmMinutes.value, (v) => `稳定 ${v} 分钟`))
+
+function fillQuiet(n: NotifySettings) {
+  quietText.value = (n.quiet_hours ?? '').split(',').filter(Boolean).join(', ')
+  repeatMinutes.value = n.repeat_minutes ?? 360
+  confirmMinutes.value = n.recover_confirm_minutes ?? 30
+}
+
 /** 勾选的事件。**空数组表示全开**,所以界面上默认全勾。 */
 const chosenKinds = ref<NotifyKind[]>([])
 
@@ -390,6 +425,7 @@ async function loadNotify() {
   try {
     const n = await api.notifySettings()
     notify.value = n
+    fillQuiet(n)
     chosenKinds.value = n.kinds.length ? [...n.kinds] : n.available_kinds.map((k) => k.kind)
     secrets.bark_url = ''
     secrets.telegram_api_base = ''
@@ -422,8 +458,12 @@ async function saveNotify() {
       // 全勾等于不限制:发空数组,这样以后新增的事件类型会自动被收到。
       kinds: chosenKinds.value.length === n.available_kinds.length ? [] : chosenKinds.value,
       auto_recover: n.auto_recover,
+      quiet_hours: quietText.value.trim(),
+      repeat_minutes: repeatMinutes.value,
+      recover_confirm_minutes: confirmMinutes.value,
     })
     notify.value = saved
+    fillQuiet(saved)
     chosenKinds.value = saved.kinds.length
       ? [...saved.kinds]
       : saved.available_kinds.map((k) => k.kind)
@@ -734,6 +774,46 @@ const probeTip = computed(
                 </button>
               </div>
             </div>
+            <div class="lb-group__row st__row st__row--top">
+              <span class="lb-group__label">
+                免打扰时段
+                <LbInfoTip
+                  :width="340"
+                  :text="`可以填多段,用逗号隔开,每段 HH:MM-HH:MM(两位小时,可以跨午夜),按到期提醒的时区(${notify.quiet_timezone || 'UTC'})解释。时段里一条都不推(「发送测试」除外),结束时把这段时间里的通知汇总成一条发出;探测告警只补此刻还没恢复的那几条,夜里出现又自己好了的不再单独推。巡检、探测、自动恢复照常运行,只是不推送。到期提醒等到时段结束后再发。`"
+                />
+              </span>
+              <div class="st__quiet">
+                <a-input
+                  v-model:value="quietText"
+                  data-testid="notify-quiet"
+                  placeholder="例如 22:00-08:00, 12:00-14:00;留空不设"
+                  style="max-width: 320px"
+                />
+                <span v-if="notify.quiet_active" class="lb-chip lb-chip--warn">
+                  免打扰中{{ notify.quiet_held ? `,已压下 ${notify.quiet_held} 条等结束后汇总` : '' }}
+                </span>
+              </div>
+            </div>
+            <div class="lb-group__row st__row">
+              <span class="lb-group__label">
+                持续故障重复提醒
+                <LbInfoTip
+                  :width="320"
+                  text="同一台机器的同一个问题(连不上、服务没在跑、自动恢复失败等)一直没恢复时,隔多久再提醒一次;提醒里写明首次提醒的时间与已经持续多久。原来固定每 30 分钟一次,一台几天连不上的机器每天要推 48 条。恢复之后再出问题照常立刻推。"
+                />
+              </span>
+              <a-select v-model:value="repeatMinutes" :options="repeatOptions" data-testid="notify-repeat" style="max-width: 320px" />
+            </div>
+            <div class="lb-group__row st__row">
+              <span class="lb-group__label">
+                恢复确认
+                <LbInfoTip
+                  :width="340"
+                  text="恢复之后要稳定这么久才推「已恢复」;这段时间里又出问题,不再推一次「失败」(你收到的最后一条仍是失败,它也确实还没好)。网络时好时坏的机器不会每抖一次推一对。用于服务巡检与网络探测;Boce 外部拨测一轮的间隔本来就长,不再叠加;面板在机器上动手救过(重启了服务、重新下发了配置)的那一条照常立刻推。同一台机器同一轮里的多条探测告警会合成一条。"
+                />
+              </span>
+              <a-select v-model:value="confirmMinutes" :options="confirmOptions" data-testid="notify-confirm" style="max-width: 320px" />
+            </div>
           </div>
 
           <template v-if="notify">
@@ -980,7 +1060,7 @@ const probeTip = computed(
                 连续失败几次推送
                 <LbInfoTip
                   :width="320"
-                  text="0~60,0 表示不推送,两类探测共用。连接失败、ICMP 整轮全丢与 DNS 解析失败算一次失败;部分丢包算可达,采集失败(面板连不上这台机器)、工具不可用、目标受限都不改变计数。进入失败只推一条、恢复推一条,面板重启不会重推。探测失败不会自动重启、重新部署或停机。"
+                  text="0~60,0 表示不推送,两类探测共用。连接失败、ICMP 整轮全丢与 DNS 解析失败算一次失败;部分丢包算可达,采集失败(面板连不上这台机器)、工具不可用、目标受限都不改变计数。进入失败只推一条、恢复推一条,面板重启不会重推;免打扰与恢复确认在「监控与推送」里设置,全部推送共用。探测失败不会自动重启、重新部署或停机。"
                 />
               </span>
               <a-input
@@ -989,16 +1069,6 @@ const probeTip = computed(
                 :placeholder="`留空用默认:${settings?.default_probe_alert_after ?? 3}`"
                 style="max-width: 200px"
               />
-            </div>
-            <div class="lb-group__row st__row">
-              <span class="lb-group__label">
-                免打扰时段
-                <LbInfoTip
-                  :width="320"
-                  text="HH:MM-HH:MM(可以跨午夜),按到期提醒的时区解释。时段里只记状态不推送;结束后还在失败的补推一条,已推过失败、在时段里恢复的补推一条恢复。"
-                />
-              </span>
-              <a-input v-model:value="tcpForm.quiet" placeholder="例如 23:00-07:00,留空不设" style="max-width: 240px" />
             </div>
           </div>
           <div class="st__actions">
@@ -1394,6 +1464,12 @@ const probeTip = computed(
 }
 
 /* 事件 chip 组:选中 --brand-bg / --brand,未选 --fill / --text3。 */
+.st__quiet {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
 .st__kinds {
   display: flex;
   gap: 6px;

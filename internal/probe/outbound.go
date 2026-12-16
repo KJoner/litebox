@@ -358,7 +358,7 @@ func (e *OutboundEngine) RunOnce(parent context.Context) OutboundStatus {
 				u = updateOf(t)
 				updates[t.ID] = u
 			}
-			toSend = append(toSend, applyResult(t, u, res, cfg.AlertAfter, quiet, nowTS)...)
+			toSend = append(toSend, applyResult(t, u, res, cfg, quiet, nowTS)...)
 			samples = append(samples, Sample{TargetID: t.ID, Generation: u.Generation, Source: t.Source, At: start, Result: res})
 			if t.Source == SourcePeer {
 				e.scheduleAt(t.ID, start.Add(peerInterval))
@@ -367,7 +367,7 @@ func (e *OutboundEngine) RunOnce(parent context.Context) OutboundStatus {
 			}
 		}
 	}
-	// 这一拍没轮到的序列,免打扰结束后也要补发攒着的推送(与入口探测同一条规矩)。
+	// 这一拍没轮到的序列,免打扰结束、恢复确认期满后也要补发攒着的推送(与入口探测同一条规矩)。
 	if !quiet {
 		for _, t := range append(series, peers...) {
 			if _, done := updates[t.ID]; done || disabled[t.NodeID] || (t.Source == SourcePeer && disabled[t.PeerNodeID]) {
@@ -377,7 +377,7 @@ func (e *OutboundEngine) RunOnce(parent context.Context) OutboundStatus {
 				continue
 			}
 			u := updateOf(t)
-			a, emits := decideAlert(alertOf(u), StatusSkipped, cfg.AlertAfter, quiet, nowTS)
+			a, emits := decideAlert(alertOf(u), StatusSkipped, cfg.AlertAfter, quiet, cfg.RecoverConfirm, nowTS)
 			applyAlert(u, a)
 			for _, k := range emits {
 				toSend = append(toSend, emitted{t: t, u: *u, kind: k})
@@ -393,19 +393,9 @@ func (e *OutboundEngine) RunOnce(parent context.Context) OutboundStatus {
 	if err := e.store.SaveRound(ctx, samples, list); err != nil {
 		return fail("保存出站探测结果失败", err)
 	}
-	for _, m := range toSend {
-		emitProbe(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, m.t, m.u, m.kind, m.result)
-	}
+	emitProbes(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, toSend)
 	e.maybePrune(ctx, start)
 	return st
-}
-
-// emitted 是一条要推的告警或恢复。
-type emitted struct {
-	t      Target
-	u      TargetUpdate
-	kind   string
-	result Result
 }
 
 // runJobs 并发跑完一批机器的执行(每台一次 SSH,有上限)。
@@ -447,12 +437,12 @@ func (j *outboundJob) result(t Target) Result {
 }
 
 // applyResult 把一次结果写进序列的状态并过一遍告警状态机,返回要推的几条。
-func applyResult(t Target, u *TargetUpdate, res Result, alertAfter int, quiet bool, nowTS string) []emitted {
+func applyResult(t Target, u *TargetUpdate, res Result, cfg Config, quiet bool, nowTS string) []emitted {
 	u.LastStatus, u.LastAt = string(res.Status), nowTS
 	if res.Status.Reachable() {
 		u.LastSuccessAt = nowTS
 	}
-	a, emits := decideAlert(alertOf(u), res.Status, alertAfter, quiet, nowTS)
+	a, emits := decideAlert(alertOf(u), res.Status, cfg.AlertAfter, quiet, cfg.RecoverConfirm, nowTS)
 	applyAlert(u, a)
 	var out []emitted
 	for _, k := range emits {

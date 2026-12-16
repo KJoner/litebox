@@ -246,6 +246,7 @@ type fakeSender struct {
 	channels []string
 	fail     map[string]error // 按渠道名注入失败
 	sent     []sentEvent
+	quiet    bool // 此刻是不是在免打扰里
 }
 
 type sentEvent struct {
@@ -266,6 +267,12 @@ func (f *fakeSender) SendVia(_ context.Context, ch string, ev notify.Event) erro
 	}
 	f.sent = append(f.sent, sentEvent{Channel: ch, Kind: ev.Kind, Title: ev.Title})
 	return nil
+}
+
+func (f *fakeSender) Quiet(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.quiet, nil
 }
 
 func (f *fakeSender) count() int {
@@ -331,6 +338,39 @@ func TestEngineSendsOncePerStageAcrossRestarts(t *testing.T) {
 }
 
 // 系统停了很久、恢复时只剩 2 天:只补发 D3,不补 D7。
+// 免打扰时段里一条都不发、也不算尝试;时段结束后的第一轮照常发出,每个渠道一条。
+func TestEngineWaitsOutQuietHours(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	id := e.addNode(t, "n1")
+	if _, err := e.store.Save(ctx, Key{KindNode, id}, Params{ExpiresAt: "2026-10-15T15:00:00Z", ReminderEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	sender := &fakeSender{channels: []string{"Bark", "Telegram"}, quiet: true}
+	eng := newEngine(e, sender, time.UTC)
+	eng.now = func() time.Time { return utc("2026-10-08T09:00:00Z") }
+	eng.RunOnce(ctx)
+	eng.RunOnce(ctx)
+	if sender.count() != 0 {
+		t.Fatalf("免打扰里不该发,得到 %d", sender.count())
+	}
+	due, err := e.store.DueNotices(ctx, utc("2026-10-08T09:00:00Z"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 2 || due[0].Attempts != 0 || due[1].Attempts != 0 {
+		t.Fatalf("免打扰里提醒留在待发、不算尝试: %+v", due)
+	}
+	sender.mu.Lock()
+	sender.quiet = false
+	sender.mu.Unlock()
+	eng.now = func() time.Time { return utc("2026-10-08T10:00:00Z") }
+	eng.RunOnce(ctx)
+	if sender.count() != 2 {
+		t.Fatalf("时段结束后应发 2 条,得到 %d", sender.count())
+	}
+}
+
 func TestEngineMissedStagesOnlySendMostRelevant(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

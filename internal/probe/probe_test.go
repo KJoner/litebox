@@ -225,35 +225,35 @@ func TestDecideAlert(t *testing.T) {
 	var emits []string
 	// 两次失败不推,第三次进 DOWN 推一条。
 	for i := 0; i < 2; i++ {
-		a, emits = decideAlert(a, StatusTimeout, 3, false, "t")
+		a, emits = decideAlert(a, StatusTimeout, 3, false, 0, "t")
 		if len(emits) != 0 || a.state != "OK" {
 			t.Fatalf("第 %d 次失败不应告警: %+v %v", i+1, a, emits)
 		}
 	}
-	a, emits = decideAlert(a, StatusRefused, 3, false, "t3")
+	a, emits = decideAlert(a, StatusRefused, 3, false, 0, "t3")
 	if a.state != "DOWN" || len(emits) != 1 || emits[0] != emitDown || !a.notified {
 		t.Fatalf("第三次失败应进 DOWN 并推一条: %+v %v", a, emits)
 	}
 	// 继续失败不重复推。
-	a, emits = decideAlert(a, StatusTimeout, 3, false, "t4")
+	a, emits = decideAlert(a, StatusTimeout, 3, false, 0, "t4")
 	if len(emits) != 0 {
 		t.Fatalf("持续失败不应重复推: %v", emits)
 	}
 	// 停机跳过不改变计数。
 	before := a.consecutive
-	a, _ = decideAlert(a, StatusSkipped, 3, false, "t5")
+	a, _ = decideAlert(a, StatusSkipped, 3, false, 0, "t5")
 	if a.consecutive != before || a.state != "DOWN" {
 		t.Fatalf("SKIPPED 不应改变状态: %+v", a)
 	}
 	// 恢复推一条。
-	a, emits = decideAlert(a, StatusOK, 3, false, "t6")
+	a, emits = decideAlert(a, StatusOK, 3, false, 0, "t6")
 	if a.state != "OK" || len(emits) != 1 || emits[0] != emitRecovered || a.consecutive != 0 {
 		t.Fatalf("恢复应推一条: %+v %v", a, emits)
 	}
 	// DNS 失败算连续失败。
 	a = alertState{state: "OK"}
 	for i := 0; i < 3; i++ {
-		a, emits = decideAlert(a, StatusDNSError, 3, false, "t")
+		a, emits = decideAlert(a, StatusDNSError, 3, false, 0, "t")
 	}
 	if a.state != "DOWN" || len(emits) != 1 {
 		t.Fatalf("DNS 失败也算连续失败: %+v %v", a, emits)
@@ -261,7 +261,7 @@ func TestDecideAlert(t *testing.T) {
 	// 阈值 0:不告警。
 	a = alertState{state: "OK"}
 	for i := 0; i < 10; i++ {
-		a, emits = decideAlert(a, StatusTimeout, 0, false, "t")
+		a, emits = decideAlert(a, StatusTimeout, 0, false, 0, "t")
 		if len(emits) != 0 || a.state != "OK" {
 			t.Fatalf("阈值 0 不应告警: %+v", a)
 		}
@@ -273,54 +273,151 @@ func TestDecideAlertQuietHours(t *testing.T) {
 	a := alertState{state: "OK"}
 	var emits []string
 	for i := 0; i < 3; i++ {
-		a, emits = decideAlert(a, StatusTimeout, 3, true, "q")
+		a, emits = decideAlert(a, StatusTimeout, 3, true, 0, "q")
 	}
 	if a.state != "DOWN" || a.notified || len(emits) != 0 {
 		t.Fatalf("免打扰里不推: %+v %v", a, emits)
 	}
-	a, emits = decideAlert(a, StatusSkipped, 3, false, "after")
+	a, emits = decideAlert(a, StatusSkipped, 3, false, 0, "after")
 	if len(emits) != 1 || emits[0] != emitDown {
 		t.Fatalf("时段结束补推失败: %v", emits)
 	}
 	// 「失败」推出去之后在免打扰里恢复:时段结束补一条恢复。
-	a, emits = decideAlert(a, StatusOK, 3, true, "q2")
+	a, emits = decideAlert(a, StatusOK, 3, true, 0, "q2")
 	if len(emits) != 0 || !a.recoveryPending {
 		t.Fatalf("免打扰里恢复先攒着: %+v %v", a, emits)
 	}
-	a, emits = decideAlert(a, StatusOK, 3, false, "after2")
+	a, emits = decideAlert(a, StatusOK, 3, false, 0, "after2")
 	if len(emits) != 1 || emits[0] != emitRecovered {
 		t.Fatalf("时段结束补推恢复: %v", emits)
 	}
 	// 失败与恢复都在免打扰里:一条都不推。
 	a = alertState{state: "OK"}
 	for i := 0; i < 3; i++ {
-		a, _ = decideAlert(a, StatusTimeout, 3, true, "q")
+		a, _ = decideAlert(a, StatusTimeout, 3, true, 0, "q")
 	}
-	a, _ = decideAlert(a, StatusOK, 3, true, "q")
-	a, emits = decideAlert(a, StatusOK, 3, false, "after")
+	a, _ = decideAlert(a, StatusOK, 3, true, 0, "q")
+	a, emits = decideAlert(a, StatusOK, 3, false, 0, "after")
 	if len(emits) != 0 {
 		t.Fatalf("全在免打扰里发生的不应补推: %v", emits)
 	}
 }
 
-func TestQuietHours(t *testing.T) {
-	q, err := ParseQuietHours("22:00-07:30")
-	if err != nil {
-		t.Fatal(err)
+// 恢复确认:恢复之后稳定够久才推「恢复」;确认期里又进 DOWN,「恢复」与新的「失败」都不推。
+// 生产上一个出站目标一天抖了 18 次,推了 36 条 —— 这一条要钉住的就是它。
+func TestDecideAlertRecoverConfirm(t *testing.T) {
+	const confirm = 30 * time.Minute
+	ts := func(min int) string {
+		return time.Date(2026, 12, 15, 11, 0, 0, 0, time.UTC).Add(time.Duration(min) * time.Minute).Format(time.RFC3339)
 	}
-	loc := time.FixedZone("UTC+8", 8*3600)
-	q.Location = loc
-	at := func(h, m int) time.Time { return time.Date(2026, 10, 1, h, m, 0, 0, loc) }
-	if !q.Active(at(23, 0)) || !q.Active(at(3, 0)) || q.Active(at(7, 30)) || q.Active(at(12, 0)) {
-		t.Error("跨午夜的免打扰判断不对")
+	a := alertState{state: "OK"}
+	var emits []string
+	for i := 0; i < 3; i++ {
+		a, emits = decideAlert(a, StatusTimeout, 3, false, confirm, ts(i))
 	}
-	if q.String() != "22:00-07:30" {
-		t.Errorf("String = %q", q.String())
+	if len(emits) != 1 || emits[0] != emitDown {
+		t.Fatalf("进 DOWN 推一条: %v", emits)
 	}
-	for _, bad := range []string{"22-7", "8:00-9:00", "10:00-10:00", "25:00-01:00"} {
-		if _, err := ParseQuietHours(bad); err == nil {
-			t.Errorf("%q 应被拒绝", bad)
+	// 第 5 分钟恢复:先不推,记下恢复的时刻。
+	a, emits = decideAlert(a, StatusOK, 3, false, confirm, ts(5))
+	if len(emits) != 0 || !a.recoveryPending || a.since != ts(5) {
+		t.Fatalf("恢复先等确认: %+v %v", a, emits)
+	}
+	// 第 15 分钟又挂(连续三次):不推新的「失败」,也不推「恢复」。
+	for i := 15; i < 18; i++ {
+		a, emits = decideAlert(a, StatusTimeout, 3, false, confirm, ts(i))
+		if len(emits) != 0 {
+			t.Fatalf("确认期里又挂不该推: %v", emits)
 		}
+	}
+	if a.state != "DOWN" || !a.notified || a.recoveryPending {
+		t.Fatalf("应当回到「已推过失败」的 DOWN: %+v", a)
+	}
+	// 再恢复,未满 30 分钟不推;满了推一条(哪怕那一轮是 SKIPPED)。
+	a, _ = decideAlert(a, StatusOK, 3, false, confirm, ts(20))
+	a, emits = decideAlert(a, StatusOK, 3, false, confirm, ts(49))
+	if len(emits) != 0 {
+		t.Fatalf("未满确认时间不推: %v", emits)
+	}
+	a, emits = decideAlert(a, StatusSkipped, 3, false, confirm, ts(50))
+	if len(emits) != 1 || emits[0] != emitRecovered || a.recoveryPending || a.since != "" {
+		t.Fatalf("满确认时间推一条恢复: %+v %v", a, emits)
+	}
+	// 确认期里的零星失败(没到阈值)不打断确认。
+	a = alertState{state: "DOWN", notified: true, consecutive: 3}
+	a, _ = decideAlert(a, StatusOK, 3, false, confirm, ts(0))
+	a, _ = decideAlert(a, StatusTimeout, 3, false, confirm, ts(10))
+	a, emits = decideAlert(a, StatusOK, 3, false, confirm, ts(31))
+	if len(emits) != 1 || emits[0] != emitRecovered {
+		t.Fatalf("零星失败不该打断确认: %v", emits)
+	}
+	// 免打扰里满了确认时间:仍要等时段结束。
+	a = alertState{state: "DOWN", notified: true, consecutive: 3}
+	a, _ = decideAlert(a, StatusOK, 3, false, confirm, ts(0))
+	a, emits = decideAlert(a, StatusOK, 3, true, confirm, ts(40))
+	if len(emits) != 0 {
+		t.Fatalf("免打扰里不推: %v", emits)
+	}
+	if _, emits = decideAlert(a, StatusOK, 3, false, confirm, ts(41)); len(emits) != 1 {
+		t.Fatalf("时段结束补推恢复: %v", emits)
+	}
+	// 旧数据:恢复待推送却没有起点 —— 按已确认处理,不能永远推不出去。
+	a = alertState{state: "OK", recoveryPending: true}
+	if _, emits = decideAlert(a, StatusOK, 3, false, confirm, ts(0)); len(emits) != 1 {
+		t.Fatalf("没有起点的恢复应直接推: %v", emits)
+	}
+}
+
+// 同一台机器、同一个方向、同一种结局的告警合成一条;方向不同、机器不同的不合并。
+// 只有一个目标时说法与原来逐字相同(带去重键)。
+func TestEmitProbesMergesPerNode(t *testing.T) {
+	n := &fakeNotifier{}
+	name := func(_ context.Context, id int64) string { return fmt.Sprintf("机器%d", id) }
+	base := func(context.Context) string { return "https://panel.example.com" }
+	out := func(id, node int64, label string) Target {
+		return Target{ID: id, NodeID: node, Label: label, Direction: DirOutbound, Source: SourceNode,
+			Protocol: ProtoTCP, Family: FamilyV4, Metric: MetricConnect}
+	}
+	down := func(t Target) emitted {
+		return emitted{t: t, u: TargetUpdate{ConsecutiveFailures: 3}, kind: emitDown, result: Result{Status: StatusTimeout}}
+	}
+	items := []emitted{
+		down(out(1, 47, "甲")), down(out(2, 47, "乙")), down(out(3, 47, "丙")),
+		down(out(4, 57, "丁")),
+		down(Target{ID: 5, NodeID: 47, Label: "入口", Direction: DirIngress, Source: SourceMaster, Protocol: ProtoTCP, Family: FamilyV4}),
+	}
+	emitProbes(context.Background(), n, slog.New(slog.DiscardHandler), name, base, items)
+	if len(n.events) != 3 {
+		t.Fatalf("应合成 3 条,实际 %d: %+v", len(n.events), n.events)
+	}
+	merged := n.events[0]
+	if merged.Title != "节点「机器47」出站探测连续失败(3 个目标)" || merged.DedupKey != "" ||
+		!strings.Contains(merged.Body, "· 目标:甲(IPv4,TCP):连续 3 次失败") || !strings.Contains(merged.Body, "· 目标:丙") ||
+		strings.Count(merged.Body, "说明:") != 1 || strings.Count(merged.Body, "详情:") != 1 {
+		t.Errorf("合并的那条不对:\n%s\n%s", merged.Title, merged.Body)
+	}
+	single := n.events[1]
+	if single.Title != "节点「机器57」出站探测连续失败" || single.DedupKey != "probe:down:4" ||
+		!strings.HasPrefix(single.Body, "目标:丁(IPv4,TCP)\n来源:") {
+		t.Errorf("单个目标的说法变了:\n%s\n%s", single.Title, single.Body)
+	}
+	if n.events[2].Title != "节点「机器47」TCP 探测连续失败" {
+		t.Errorf("入口与出站不该合并: %s", n.events[2].Title)
+	}
+
+	// 合并的「恢复」要把每个目标的冷却都清掉。
+	n = &fakeNotifier{}
+	rec := func(t Target) emitted {
+		return emitted{t: t, kind: emitRecovered, result: Result{Status: StatusOK, RTT: 12 * time.Millisecond}}
+	}
+	emitProbes(context.Background(), n, slog.New(slog.DiscardHandler), name, base,
+		[]emitted{rec(out(1, 47, "甲")), rec(out(2, 47, "乙"))})
+	if len(n.events) != 1 || n.events[0].Kind != notify.KindProbeRecovered ||
+		!strings.Contains(n.events[0].Body, "· 目标:乙(IPv4,TCP):最近一次 TCP 建连 12 ms") {
+		t.Fatalf("恢复合并不对: %+v", n.events)
+	}
+	if len(n.resets) != 2 || n.resets[0] != "probe:down:1" || n.resets[1] != "probe:down:2" {
+		t.Errorf("清冷却 = %v", n.resets)
 	}
 }
 
@@ -521,6 +618,12 @@ func TestEngineRoundWritesResultsAndStats(t *testing.T) {
 	e.dialer.set("192.0.2.10:24443", nil)
 	e.clock = e.clock.Add(time.Minute)
 	en2.RunOnce(ctx)
+	// 恢复要确认:默认稳定 30 分钟才推,确认的起点落在库里(换一个引擎也接得上)。
+	if k := e.notif.kinds(); len(k) != 1 {
+		t.Fatalf("未满确认时间不应推恢复: %v", k)
+	}
+	e.clock = e.clock.Add(notify.DefaultRecoverConfirm)
+	e.engine().RunOnce(ctx)
 	if k := e.notif.kinds(); len(k) != 2 || k[1] != notify.KindProbeRecovered {
 		t.Fatalf("恢复应推一条: %v", k)
 	}

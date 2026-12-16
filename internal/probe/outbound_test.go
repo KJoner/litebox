@@ -407,6 +407,8 @@ func TestOutboundICMPStatsAndAlerts(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.cfg.AlertAfter = 2
+	// 这里验的是按包与按轮的口径;恢复确认另有测试(TestDecideAlertRecoverConfirm)。
+	e.cfg.RecoverConfirm = 0
 	rounds := []netprobe.Result{
 		{Status: "OK", Sent: 4, Received: 4, RTTUs: 10000, MinUs: 9000, MaxUs: 11000},
 		{Status: "LOSS", Sent: 4, Received: 2, RTTUs: 40000, MinUs: 30000, MaxUs: 50000, Error: "丢包 2/4"},

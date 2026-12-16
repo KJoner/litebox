@@ -435,9 +435,7 @@ func (e *BoceEngine) save(ctx context.Context, p boceSave) {
 		e.logger.Error("保存 Boce 结果失败", "run_id", p.run.ID, "error", err)
 		return
 	}
-	for _, m := range emits {
-		e.emitSeries(ctx, m)
-	}
+	emitProbes(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, emits)
 }
 
 // ---------- 手动检测、校验、余额、同步 ----------
@@ -732,50 +730,6 @@ func (e *BoceEngine) notifyBoce(ctx context.Context, kind notify.Kind, level not
 		}
 	}
 	e.notifier.Notify(notify.Event{Kind: kind, Level: level, Title: title, Body: body, DedupKey: dedup})
-}
-
-// emitSeries 推一条序列告警(某个拨测点连续连不上这个入口)。说法写明是外部拨测点测的,
-// 拨测点自身异常不计入 —— 不能让管理员以为整台机器挂了。
-func (e *BoceEngine) emitSeries(ctx context.Context, m boceEmit) {
-	if e.notifier == nil {
-		return
-	}
-	name := e.nodeName(ctx, m.t.NodeID)
-	key := fmt.Sprintf("probe:down:%d", m.t.ID)
-	var b strings.Builder
-	b.WriteString("拨测点:" + m.t.Label + "(Boce)")
-	ev := notify.Event{DedupKey: key}
-	switch m.kind {
-	case emitDown:
-		ev.Kind, ev.Level = notify.KindProbeDown, notify.LevelWarning
-		ev.Title = fmt.Sprintf("节点「%s」外部拨测连续失败", name)
-		method := "TCPing"
-		if m.t.Metric == MetricBocePing {
-			method = "Ping"
-		}
-		b.WriteString(fmt.Sprintf("\n连续 %d 轮 %s 全部失败", m.u.ConsecutiveFailures, method))
-		b.WriteString("\n说明:这是 Boce 这个拨测点从外部测到的结果 —— 那个地区 / 运营商到这个入口不通(拨测点自身异常、接口异常不计入);" +
-			"不代表所有用户都连不上,面板不会因此自动重启、重新部署或停机。")
-		if method == "Ping" {
-			b.WriteString("\nPing 走 ICMP:很多机器或线路本来就不回 ICMP,ping 不通不等于入口不可用。")
-		}
-	case emitRecovered:
-		ev.Kind, ev.Level = notify.KindProbeRecovered, notify.LevelInfo
-		ev.Title = fmt.Sprintf("节点「%s」外部拨测已恢复", name)
-		if m.result.RTT > 0 {
-			b.WriteString(fmt.Sprintf("\n最近一轮平均 %.0f ms", float64(m.result.RTT.Microseconds())/1000))
-		}
-		e.notifier.ResetDedup(key)
-		ev.DedupKey = ""
-	default:
-		return
-	}
-	if base := strings.TrimRight(e.baseURL(ctx), "/"); base != "" {
-		b.WriteString(fmt.Sprintf("\n详情:%s/nodes/%d/network", base, m.t.NodeID))
-	}
-	ev.Body = b.String()
-	e.notifier.Notify(ev)
-	e.logger.Info("Boce 探测告警", "node_id", m.t.NodeID, "target_id", m.t.ID, "event", m.kind)
 }
 
 // ---------- 目标解析 ----------

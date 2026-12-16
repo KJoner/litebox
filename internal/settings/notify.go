@@ -2,10 +2,81 @@ package settings
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/litebox/litebox/internal/notify"
 )
+
+// 重复提醒与恢复确认的取值范围(分钟)。校验与页面提示共用这一份。
+const (
+	// RepeatMinutesMin / Max:重复提醒最短 30 分钟(原来的固定值)、最长 7 天;0 表示不重复。
+	RepeatMinutesMin = 30
+	RepeatMinutesMax = 7 * 24 * 60
+	// RecoverConfirmMax:恢复确认最长 4 小时 —— 再长,「已恢复」到达时已经没有意义了。
+	RecoverConfirmMax = 240
+)
+
+// ParseRepeatMinutes 校验重复提醒间隔;空串返回默认。
+func ParseRepeatMinutes(raw string) (time.Duration, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return notify.DefaultRepeatAfter, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || (n > 0 && n < RepeatMinutesMin) || n > RepeatMinutesMax {
+		return 0, fmt.Errorf("重复提醒间隔要么是 0(不重复),要么在 %d~%d 分钟之间", RepeatMinutesMin, RepeatMinutesMax)
+	}
+	return time.Duration(n) * time.Minute, nil
+}
+
+// ParseRecoverConfirmMinutes 校验恢复确认时间;空串返回默认。
+func ParseRecoverConfirmMinutes(raw string) (time.Duration, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return notify.DefaultRecoverConfirm, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > RecoverConfirmMax {
+		return 0, fmt.Errorf("恢复确认时间要在 0~%d 分钟之间(0 表示恢复就推)", RecoverConfirmMax)
+	}
+	return time.Duration(n) * time.Minute, nil
+}
+
+// NotifyQuietHours 读免打扰时段,时区取到期提醒的时区。
+//
+// 新键从没写过时回落到探测原来的 probe_quiet_hours:老安装升级之后夜里不会突然开始收探测告警。
+// 保存推送设置时会把旧键清空,于是之后清空免打扰就是真的清空,不会又回落过去。
+// 存进去的值坏了(手工改库)按没设处理,而不是让整个推送读不出来。
+func (s *Store) NotifyQuietHours(ctx context.Context) notify.QuietHours {
+	raw, err := s.Get(ctx, KeyNotifyQuietHours)
+	if err == nil && strings.TrimSpace(raw) == "" {
+		if old, err := s.Get(ctx, KeyProbeQuietHours); err == nil {
+			raw = old
+		}
+	}
+	q, perr := notify.ParseQuietHours(raw)
+	if err != nil || perr != nil {
+		q = notify.QuietHours{}
+	}
+	q.Location = s.ExpiryLocation(ctx)
+	return q
+}
+
+// NotifyRecoverConfirm 读恢复确认时间。巡检与探测各读一次,读不到用默认值。
+func (s *Store) NotifyRecoverConfirm(ctx context.Context) time.Duration {
+	raw, err := s.Get(ctx, KeyNotifyRecoverConfirmMinutes)
+	if err != nil {
+		return notify.DefaultRecoverConfirm
+	}
+	d, err := ParseRecoverConfirmMinutes(raw)
+	if err != nil {
+		return notify.DefaultRecoverConfirm
+	}
+	return d
+}
 
 // LoadNotifyConfig 读出推送设置。实现 notify.ConfigLoader。
 //
@@ -54,6 +125,17 @@ func (s *Store) LoadNotifyConfig(ctx context.Context) (notify.Config, error) {
 		return notify.Config{}, err
 	}
 	cfg.Kinds = notify.SplitKinds(kinds)
+
+	cfg.Quiet = s.NotifyQuietHours(ctx)
+	cfg.Location = cfg.Quiet.Location
+	repeat, err := s.Get(ctx, KeyNotifyRepeatMinutes)
+	if err != nil {
+		return notify.Config{}, err
+	}
+	if cfg.RepeatAfter, err = ParseRepeatMinutes(repeat); err != nil {
+		cfg.RepeatAfter = notify.DefaultRepeatAfter
+	}
+	cfg.RecoverConfirm = s.NotifyRecoverConfirm(ctx)
 	return cfg, nil
 }
 
@@ -79,6 +161,12 @@ type NotifyUpdate struct {
 	TelegramThreadID string
 
 	Kinds []notify.Kind
+
+	// 下面三项 nil 表示保持原值:旧页面与脚本不带它们时,不能把免打扰悄悄清掉。
+	// QuietHours 必须已经过 notify.ParseQuietHours 校验,这里存它的标准写法。
+	QuietHours            *notify.QuietHours
+	RepeatMinutes         *int
+	RecoverConfirmMinutes *int
 }
 
 // SaveNotifyConfig 写回推送设置。
@@ -98,6 +186,17 @@ func (s *Store) SaveNotifyConfig(ctx context.Context, u NotifyUpdate) error {
 		KeyNotifyTGChatID:    strings.TrimSpace(u.TelegramChatID),
 		KeyNotifyTGThreadID:  strings.TrimSpace(u.TelegramThreadID),
 		KeyNotifyKinds:       notify.JoinKinds(u.Kinds),
+	}
+	if u.QuietHours != nil {
+		plain[KeyNotifyQuietHours] = u.QuietHours.String()
+		// 旧的探测免打扰就此退役:不清掉的话,把这里清空之后又会回落到它。
+		plain[KeyProbeQuietHours] = ""
+	}
+	if u.RepeatMinutes != nil {
+		plain[KeyNotifyRepeatMinutes] = strconv.Itoa(*u.RepeatMinutes)
+	}
+	if u.RecoverConfirmMinutes != nil {
+		plain[KeyNotifyRecoverConfirmMinutes] = strconv.Itoa(*u.RecoverConfirmMinutes)
 	}
 	for key, value := range plain {
 		if err := s.Set(ctx, key, value); err != nil {

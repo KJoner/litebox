@@ -1421,7 +1421,6 @@ export interface PanelSettings {
   default_probe_timeout_ms: number
   probe_alert_after: string
   default_probe_alert_after: number
-  probe_quiet_hours: string
 }
 
 // ---------- 供应商到期与续费(V20) ----------
@@ -3705,6 +3704,16 @@ export interface NotifySettings {
   kinds: NotifyKind[]
   auto_recover: boolean
   available_kinds: { kind: NotifyKind; label: string }[]
+  /** 免打扰时段的标准写法("22:00-08:00,12:00-14:00"),空串 = 不设;按 quiet_timezone 解释 */
+  quiet_hours: string
+  quiet_timezone: string
+  /** 此刻在不在免打扰里、已经压下几条等汇总 */
+  quiet_active: boolean
+  quiet_held: number
+  /** 同一个持续问题的重复提醒间隔(分钟),0 = 不重复 */
+  repeat_minutes: number
+  /** 恢复确认时间(分钟),0 = 恢复就推 */
+  recover_confirm_minutes: number
 }
 
 /** 单个渠道的发送结果。 */

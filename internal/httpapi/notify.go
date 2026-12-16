@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/litebox/litebox/internal/audit"
 	"github.com/litebox/litebox/internal/notify"
@@ -20,6 +22,16 @@ type notifySettingsView struct {
 	TelegramConfigured bool           `json:"telegram_configured"`
 	AutoRecover        bool           `json:"auto_recover"`
 	AvailableKinds     []notifyKindDT `json:"available_kinds"`
+
+	// QuietHours 是免打扰时段的标准写法("22:00-08:00,12:00-14:00",没设是空串),
+	// 按 QuietTimezone 解释;QuietActive / QuietHeld 是此刻在不在时段里、已经压下了几条等汇总。
+	QuietHours    string `json:"quiet_hours"`
+	QuietTimezone string `json:"quiet_timezone"`
+	QuietActive   bool   `json:"quiet_active"`
+	QuietHeld     int    `json:"quiet_held"`
+	// RepeatMinutes 是同一个持续问题的重复提醒间隔(0 = 不重复),RecoverConfirmMinutes 是恢复确认时间(0 = 立即)。
+	RepeatMinutes         int `json:"repeat_minutes"`
+	RecoverConfirmMinutes int `json:"recover_confirm_minutes"`
 }
 
 type notifyKindDT struct {
@@ -40,13 +52,24 @@ func (s *Server) notifySettings(r *http.Request) (notifySettingsView, error) {
 	if cfg.Kinds == nil {
 		cfg.Kinds = []notify.Kind{}
 	}
-	return notifySettingsView{
-		Config:             cfg,
-		BarkConfigured:     cfg.BarkConfigured(),
-		TelegramConfigured: cfg.TelegramConfigured(),
-		AutoRecover:        s.settings.AutoRecoverEnabled(r.Context()),
-		AvailableKinds:     kinds,
-	}, nil
+	view := notifySettingsView{
+		Config:                cfg,
+		BarkConfigured:        cfg.BarkConfigured(),
+		TelegramConfigured:    cfg.TelegramConfigured(),
+		AutoRecover:           s.settings.AutoRecoverEnabled(r.Context()),
+		AvailableKinds:        kinds,
+		QuietHours:            cfg.Quiet.String(),
+		QuietActive:           cfg.Quiet.Active(time.Now()),
+		RepeatMinutes:         int(cfg.RepeatAfter / time.Minute),
+		RecoverConfirmMinutes: int(cfg.RecoverConfirm / time.Minute),
+	}
+	if cfg.Quiet.Location != nil {
+		view.QuietTimezone = cfg.Quiet.Location.String()
+	}
+	if s.notifier != nil {
+		view.QuietHeld = s.notifier.HeldCount()
+	}
+	return view, nil
 }
 
 func (s *Server) handleGetNotifySettings(w http.ResponseWriter, r *http.Request) {
@@ -78,6 +101,11 @@ type updateNotifyRequest struct {
 	TelegramThreadID string  `json:"telegram_thread_id"`
 
 	Kinds []string `json:"kinds"`
+	// 下面三项 nil = 保持原值(旧页面、脚本不带它们时,不能把免打扰悄悄清掉);
+	// quiet_hours 空串 = 取消免打扰,repeat_minutes 0 = 不重复,recover_confirm_minutes 0 = 恢复就推。
+	QuietHours            *string `json:"quiet_hours"`
+	RepeatMinutes         *int    `json:"repeat_minutes"`
+	RecoverConfirmMinutes *int    `json:"recover_confirm_minutes"`
 	// AutoRecover 与推送放在同一个接口里:它们是同一屏上的东西,
 	// 分两个接口会让"保存"这一下变成两次请求,而其中一次失败时
 	// 界面上只能显示一半保存成功了。
@@ -118,6 +146,28 @@ func (s *Server) handleUpdateNotifySettings(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.QuietHours != nil {
+		q, err := notify.ParseQuietHours(*req.QuietHours)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		update.QuietHours = &q
+	}
+	if req.RepeatMinutes != nil {
+		if _, err := settings.ParseRepeatMinutes(strconv.Itoa(*req.RepeatMinutes)); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		update.RepeatMinutes = req.RepeatMinutes
+	}
+	if req.RecoverConfirmMinutes != nil {
+		if _, err := settings.ParseRecoverConfirmMinutes(strconv.Itoa(*req.RecoverConfirmMinutes)); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		update.RecoverConfirmMinutes = req.RecoverConfirmMinutes
+	}
 	if err := s.settings.SaveNotifyConfig(r.Context(), update); err != nil {
 		s.logger.Error("保存推送设置失败", "error", err)
 		writeError(w, http.StatusInternalServerError, "服务器内部错误")
@@ -140,6 +190,23 @@ func (s *Server) handleUpdateNotifySettings(w http.ResponseWriter, r *http.Reque
 		";Bark " + onOff(req.BarkEnabled) +
 		";Telegram " + onOff(req.TelegramEnabled) +
 		";自动恢复 " + onOff(req.AutoRecover)
+	if update.QuietHours != nil {
+		if q := update.QuietHours.String(); q != "" {
+			detail += ";免打扰 " + q
+		} else {
+			detail += ";免打扰 关"
+		}
+	}
+	if req.RepeatMinutes != nil {
+		if *req.RepeatMinutes == 0 {
+			detail += ";持续故障不重复提醒"
+		} else {
+			detail += ";持续故障每 " + strconv.Itoa(*req.RepeatMinutes) + " 分钟提醒一次"
+		}
+	}
+	if req.RecoverConfirmMinutes != nil {
+		detail += ";恢复确认 " + strconv.Itoa(*req.RecoverConfirmMinutes) + " 分钟"
+	}
 	s.audit.Record(r.Context(), audit.Entry{
 		AdminUserID: &admin.ID, Action: actionSettingsUpdate,
 		TargetType: "settings", TargetID: "notify",

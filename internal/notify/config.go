@@ -1,6 +1,9 @@
 package notify
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Config 是推送的全部设置。
 //
@@ -26,6 +29,28 @@ type Config struct {
 	// 这样新加一种事件时,已有的安装会自动收到它。反过来(空=全关)
 	// 会让新事件默默不推,而管理员根本不知道有这么一种事件存在。
 	Kinds []Kind `json:"kinds"`
+
+	// Quiet 是免打扰时段,可以多段。时段里的推送(测试除外)一律不发,结束时汇总成一条。
+	// 下面三项都打 json:"-":接口另给存库的写法与时区,不让一个带 *time.Location 的结构体去序列化。
+	Quiet QuietHours `json:"-"`
+	// RepeatAfter 是同一个持续问题的重复提醒间隔,0 表示不重复。
+	RepeatAfter time.Duration `json:"-"`
+	// RecoverConfirm 是恢复确认时间:恢复之后稳定这么久才推「已恢复」,期间又出问题不再推。0 = 立即。
+	// 由巡检与探测执行(只有它们知道"又坏了"是不是同一件事),这里只是带过去。
+	RecoverConfirm time.Duration `json:"-"`
+	// Location 是消息里写时间用的时区,与免打扰同一个(到期提醒的时区)。
+	Location *time.Location `json:"-"`
+}
+
+// location 是写进消息的时间用的时区,没设时按 UTC。
+func (c Config) location() *time.Location {
+	if c.Location != nil {
+		return c.Location
+	}
+	if c.Quiet.Location != nil {
+		return c.Quiet.Location
+	}
+	return time.UTC
 }
 
 // BarkConfigured / TelegramConfigured 让前端能显示"已配置",
@@ -37,8 +62,8 @@ func (c Config) TelegramConfigured() bool {
 
 // WantsKind 判断这种事件要不要推。
 func (c Config) WantsKind(k Kind) bool {
-	// 测试推送不受事件开关影响 —— 见 Notifier.allow 的注释。
-	if k == KindTest {
+	// 测试推送不受事件开关影响 —— 见 Notifier.admit 的注释。汇总里的每一条在压下来时已经过过开关。
+	if k == KindTest || k == KindDigest {
 		return true
 	}
 	if len(c.Kinds) == 0 {

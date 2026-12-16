@@ -54,6 +54,14 @@ const (
 	KeyNotifyTGProxyKeySecret = "notify_telegram_proxy_key"
 	KeyNotifyTGChatID         = "notify_telegram_chat_id"
 	KeyNotifyTGThreadID       = "notify_telegram_thread_id"
+
+	// KeyNotifyQuietHours 是推送的免打扰时段 "22:00-08:00,12:00-14:00",按到期提醒的时区解释;空 = 不设。
+	// 它取代了探测自己的 probe_quiet_hours(那个键只在这个键从没写过时作为回落读一次)。
+	KeyNotifyQuietHours = "notify_quiet_hours"
+	// KeyNotifyRepeatMinutes 是同一个持续问题的重复提醒间隔(分钟),"0" = 不重复,空 = 默认 6 小时。
+	KeyNotifyRepeatMinutes = "notify_repeat_minutes"
+	// KeyNotifyRecoverConfirmMinutes 是恢复确认时间(分钟),"0" = 立即推,空 = 默认 30 分钟。
+	KeyNotifyRecoverConfirmMinutes = "notify_recover_confirm_minutes"
 )
 
 // Store 读写 system_settings。需要还原的敏感值用主密钥加密。

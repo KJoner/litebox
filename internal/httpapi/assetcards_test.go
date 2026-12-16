@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 )
@@ -314,21 +313,27 @@ func TestProbeTargetsWhitelistAndCleanup(t *testing.T) {
 func TestProbeSettingsValidation(t *testing.T) {
 	env := newTestEnv(t)
 	env.login(t)
-	r := env.do(t, http.MethodPut, "/api/settings", map[string]any{"probe_interval_sec": 5, "probe_quiet_hours": "23:00-07:00"})
+	r := env.do(t, http.MethodPut, "/api/settings", map[string]any{"probe_interval_sec": 5, "probe_alert_after": "7"})
 	if r.StatusCode != http.StatusBadRequest {
 		t.Fatalf("间隔 5 秒应 400: %d", r.StatusCode)
 	}
 	r.Body.Close()
 	var s map[string]any
 	decodeBody(t, env.do(t, http.MethodGet, "/api/settings", nil), &s)
-	if s["probe_quiet_hours"] != "" {
-		t.Errorf("校验失败时不应写入任何一项: %v", s["probe_quiet_hours"])
+	if s["probe_alert_after"] != "" {
+		t.Errorf("校验失败时不应写入任何一项: %v", s["probe_alert_after"])
 	}
 	decodeBody(t, env.do(t, http.MethodPut, "/api/settings", map[string]any{
-		"probe_interval_sec": 120, "probe_timeout_ms": 1500, "probe_alert_after": "5", "probe_quiet_hours": "23:00-07:00", "probe_enabled": false,
+		"probe_interval_sec": 120, "probe_timeout_ms": 1500, "probe_alert_after": "5", "probe_enabled": false,
 	}), &s)
 	if s["probe_interval_sec"] != float64(120) || s["probe_timeout_ms"] != float64(1500) || s["probe_alert_after"] != "5" ||
-		!strings.HasPrefix(fmt.Sprint(s["probe_quiet_hours"]), "23:00") || s["probe_enabled"] != false {
+		s["probe_enabled"] != false {
 		t.Errorf("settings = %+v", s)
 	}
+	// 免打扰挪进了推送设置:探测设置不再收这一项(旧字段会被当成不认识的字段拒掉)。
+	r = env.do(t, http.MethodPut, "/api/settings", map[string]any{"probe_quiet_hours": "23:00-07:00"})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Errorf("probe_quiet_hours 应已不再接受: %d", r.StatusCode)
+	}
+	r.Body.Close()
 }

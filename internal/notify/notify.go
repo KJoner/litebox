@@ -76,6 +76,9 @@ const (
 	// KindTest 设置页上的「发送测试」。它永远不受事件开关与冷却影响 ——
 	// 测试的意义就是"现在立刻发一条",被冷却拦下会让人以为配置错了。
 	KindTest Kind = "TEST"
+	// KindDigest 是免打扰结束时的那一条汇总。它不是一种事件,只是装着别的事件的容器,
+	// 所以不在 AllKinds 里、不能单独关 —— 里面的每一条在压下来的那一刻已经过过事件开关。
+	KindDigest Kind = "QUIET_DIGEST"
 )
 
 // AllKinds 按固定顺序返回全部事件类型,供设置页渲染。
@@ -125,6 +128,8 @@ func (k Kind) Label() string {
 		return "Boce 预算与余额提醒"
 	case KindTest:
 		return "测试推送"
+	case KindDigest:
+		return "免打扰汇总"
 	}
 	return string(k)
 }
@@ -161,6 +166,9 @@ type Event struct {
 	// 会让人在半小时内把整个通道静音),而部署失败这种由人触发的不必填 ——
 	// 那是他自己刚点的,压掉反而奇怪。
 	DedupKey string
+	// Subject 是「这件事说的是谁」的短名字(通常是节点名),只给免打扰汇总用 ——
+	// 汇总里一条只占一行,而有些标题(「节点连不上」)本身不带是哪台机器。标题里已经有名字的不必填。
+	Subject string
 }
 
 // Channel 是一个推送渠道。
@@ -170,23 +178,54 @@ type Channel interface {
 	Send(ctx context.Context, ev Event) error
 }
 
-// DefaultCooldown 是同一个 DedupKey 的冷却时间。
+// DefaultRepeatAfter 是同一个持续问题(同一个 DedupKey)默认隔多久再提醒一次。
 //
-// 30 分钟:巡检间隔是分钟级,一台挂掉的机器在被救回来之前会被反复发现。
-// 冷却只放在内存里,面板重启后重新发一条 —— 那正是想要的:
-// 面板刚重启,你需要知道现在有哪些机器是坏的。
-const DefaultCooldown = 30 * time.Minute
+// 原来固定 30 分钟:一台连不上的机器几天不恢复,每天就是 48 条一模一样的推送,
+// 几天之后整个通道就没人看了 —— 生产上一台 SSH 超时好几天的机器正是这样。
+// 现在可以设置(0 = 不重复),默认 6 小时。去重只放在内存里,面板重启后重新发一条 ——
+// 那正是想要的:面板刚重启,你需要知道现在有哪些机器是坏的。
+const DefaultRepeatAfter = 6 * time.Hour
+
+// DefaultRecoverConfirm 是默认的恢复确认时间:恢复之后稳定这么久才推「已恢复」。
+//
+// 由产生事件的一方(巡检、探测)执行,这里只存设置 —— 只有它们知道"又坏了"是不是同一件事。
+const DefaultRecoverConfirm = 30 * time.Minute
+
+// heldCap 是免打扰期间最多记下几条。再多的只计数:汇总本来就只列前几十类。
+const heldCap = 200
+
+// dedupForget 是一个去重键多久没再出现就忘掉它。出现过又长时间不再来,
+// 说明那件事已经过去了(产生方没调 ResetDedup 也一样),下次再来是一件新事,要立刻推。
+const dedupForget = 3 * time.Hour
 
 // Notifier 是对外的唯一入口。
 type Notifier struct {
-	loader   ConfigLoader
-	logger   *slog.Logger
-	cooldown time.Duration
+	loader ConfigLoader
+	logger *slog.Logger
+	// now 是时钟,测试里拨;channelsOf 测试里换成收集器。
+	now        func() time.Time
+	channelsOf func(Config) []Channel
 
 	queue chan Event
 
 	mu   sync.Mutex
-	sent map[string]time.Time
+	sent map[string]*dedupEntry
+	// held 是免打扰期间压下来的推送,时段结束时汇总成一条;heldDropped 是超出上限没记下的条数。
+	held        []heldEvent
+	heldDropped int
+}
+
+// dedupEntry 是一个去重键的记录。
+type dedupEntry struct {
+	first    time.Time // 第一次推出去的时间
+	lastSent time.Time // 最近一次推出去(含重复提醒)
+	lastSeen time.Time // 最近一次出现(推没推都算)
+	repeats  int       // 已经重复提醒了几次
+}
+
+type heldEvent struct {
+	ev Event
+	at time.Time
 }
 
 // ConfigLoader 每次发送前读一遍配置。
@@ -200,19 +239,25 @@ type ConfigLoader interface {
 
 func New(loader ConfigLoader, logger *slog.Logger) *Notifier {
 	return &Notifier{
-		loader:   loader,
-		logger:   logger,
-		cooldown: DefaultCooldown,
+		loader: loader,
+		logger: logger,
+		now:    time.Now,
+		channelsOf: func(c Config) []Channel {
+			return c.Channels()
+		},
 		// 队列容量给得小:积压 64 条还没发出去,说明推送服务已经不通了,
 		// 再攒下去只是让面板替一个坏掉的服务保存历史。
 		queue: make(chan Event, 64),
-		sent:  map[string]time.Time{},
+		sent:  map[string]*dedupEntry{},
 	}
 }
 
 // Run 启动发送协程,阻塞到 ctx 结束。
 func (n *Notifier) Run(ctx context.Context) {
 	n.logger.Info("消息推送已启动")
+	// 免打扰结束要有人去看一眼:那一刻未必有新事件进来把汇总带出去。
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -220,6 +265,8 @@ func (n *Notifier) Run(ctx context.Context) {
 			return
 		case ev := <-n.queue:
 			n.deliver(ctx, ev)
+		case <-ticker.C:
+			n.flushIfDue(ctx)
 		}
 	}
 }
@@ -238,7 +285,7 @@ func (n *Notifier) Notify(ev Event) {
 	}
 }
 
-// deliver 真正发送一条。
+// deliver 真正发送一条:过事件开关、去重与重复提醒、免打扰,然后发出去。
 func (n *Notifier) deliver(ctx context.Context, ev Event) {
 	cfg, err := n.loader.LoadNotifyConfig(ctx)
 	if err != nil {
@@ -248,15 +295,32 @@ func (n *Notifier) deliver(ctx context.Context, ev Event) {
 	if !cfg.Enabled || !cfg.WantsKind(ev.Kind) {
 		return
 	}
-	if !n.allow(ev) {
+	now := n.now()
+	note, ok := n.admit(ev, cfg.RepeatAfter, cfg.location(), now)
+	if !ok {
 		return
 	}
+	if note != "" {
+		ev.Body = joinLines(ev.Body, note)
+	}
+	// 测试推送不受免打扰影响 —— 理由与不受冷却影响一样。
+	if ev.Kind != KindTest && cfg.Quiet.Active(now) {
+		n.hold(ev, now)
+		return
+	}
+	// 时段刚结束、汇总还没发:先发汇总,再发这一条,顺序才对得上。
+	n.flushHeld(ctx, cfg, now)
+	n.send(ctx, cfg, ev)
+}
+
+// send 把一条发到全部已启用的渠道。
+func (n *Notifier) send(ctx context.Context, cfg Config, ev Event) {
 	// 每条消息给足超时,但不能久到把队列堵住:两个渠道各 10 秒,
 	// 串行发完最坏 20 秒,而队列里等着的下一条通常是同一批巡检结果。
 	sendCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	channels := cfg.Channels()
+	channels := n.channelsOf(cfg)
 	if len(channels) == 0 {
 		n.logger.Warn("推送已开启但没有配置任何渠道", "kind", ev.Kind)
 		return
@@ -271,27 +335,124 @@ func (n *Notifier) deliver(ctx context.Context, ev Event) {
 	}
 }
 
-// allow 判断这条事件是否还在冷却期内。
-func (n *Notifier) allow(ev Event) bool {
+// admit 判断这条事件此刻要不要推。返回的 note 非空时这是一次「仍未恢复」的重复提醒,要拼进正文。
+//
+// 同一个 DedupKey 第一次来立刻推;之后再来,隔够 repeat 才再推一次,repeat 为 0 就不再推 ——
+// 直到产生方调 ResetDedup(恢复了),或者它很久没再来(dedupForget)。
+func (n *Notifier) admit(ev Event, repeat time.Duration, loc *time.Location, now time.Time) (string, bool) {
 	// 测试推送永远放行:被冷却拦下会让人以为配置没生效,
 	// 然后去改一个本来就是对的配置。
 	if ev.Kind == KindTest || ev.DedupKey == "" {
-		return true
+		return "", true
 	}
-	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if last, ok := n.sent[ev.DedupKey]; ok && now.Sub(last) < n.cooldown {
-		return false
-	}
-	n.sent[ev.DedupKey] = now
-	// 顺手清掉过期的键,免得长期运行下这个 map 只增不减。
-	for k, t := range n.sent {
-		if now.Sub(t) > n.cooldown*4 {
+	// 顺手清掉很久没再出现的键,免得长期运行下这个 map 只增不减。
+	for k, e := range n.sent {
+		if now.Sub(e.lastSeen) > dedupForget {
 			delete(n.sent, k)
 		}
 	}
-	return true
+	e, ok := n.sent[ev.DedupKey]
+	if !ok {
+		n.sent[ev.DedupKey] = &dedupEntry{first: now, lastSent: now, lastSeen: now}
+		return "", true
+	}
+	e.lastSeen = now
+	if repeat <= 0 || now.Sub(e.lastSent) < repeat {
+		return "", false
+	}
+	e.lastSent = now
+	e.repeats++
+	return fmt.Sprintf("仍未恢复:首次提醒于 %s,已持续%s(第 %d 次重复提醒)",
+		e.first.In(loc).Format("01-02 15:04"), humanDuration(now.Sub(e.first)), e.repeats), true
+}
+
+// allow 是 admit 的旧名字,保留给只关心"推不推"的测试。
+func (n *Notifier) allow(ev Event) bool {
+	_, ok := n.admit(ev, DefaultRepeatAfter, time.UTC, n.now())
+	return ok
+}
+
+// hold 把一条压进免打扰的暂存。
+func (n *Notifier) hold(ev Event, now time.Time) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.held) >= heldCap {
+		n.heldDropped++
+		return
+	}
+	n.held = append(n.held, heldEvent{ev: ev, at: now})
+}
+
+// flushIfDue 由 Run 定时调用:免打扰结束了而暂存里还有东西,就发汇总。
+func (n *Notifier) flushIfDue(ctx context.Context) {
+	if n.HeldCount() == 0 {
+		return
+	}
+	cfg, err := n.loader.LoadNotifyConfig(ctx)
+	if err != nil {
+		n.logger.Error("读取推送设置失败", "error", err)
+		return
+	}
+	n.flushHeld(ctx, cfg, n.now())
+}
+
+// flushHeld 在免打扰之外把暂存汇总成一条发出去。
+//
+// 汇总在内存里,面板在免打扰期间重启会丢掉它 —— 还没恢复的问题会被巡检与探测重新发现、
+// 重新推送,丢掉的只是"夜里出过、已经好了"的那部分。
+func (n *Notifier) flushHeld(ctx context.Context, cfg Config, now time.Time) {
+	if cfg.Quiet.Active(now) {
+		return
+	}
+	n.mu.Lock()
+	held, dropped := n.held, n.heldDropped
+	n.held, n.heldDropped = nil, 0
+	n.mu.Unlock()
+	if len(held) == 0 && dropped == 0 {
+		return
+	}
+	if !cfg.Enabled {
+		// 时段里把推送关掉了:暂存一并作废,不再发。
+		return
+	}
+	// 时段里关掉了的事件类型不再出现在汇总里。
+	kept := held[:0]
+	for _, h := range held {
+		if cfg.WantsKind(h.ev.Kind) {
+			kept = append(kept, h)
+		}
+	}
+	if len(kept) == 0 && dropped == 0 {
+		return
+	}
+	n.send(ctx, cfg, digestOf(kept, dropped, cfg))
+}
+
+// HeldCount 是免打扰期间已经压下、还没汇总发出的条数,设置页显示用。
+func (n *Notifier) HeldCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.held) + n.heldDropped
+}
+
+// Quiet 回答此刻是不是在免打扰时段里。自己管发送时机的一方(到期提醒)用它推迟发送。
+func (n *Notifier) Quiet(ctx context.Context) (bool, error) {
+	cfg, err := n.loader.LoadNotifyConfig(ctx)
+	if err != nil {
+		return false, err
+	}
+	return cfg.Quiet.Active(n.now()), nil
+}
+
+// RecoverConfirm 是此刻设置的恢复确认时间;读不到设置时用默认值。
+func (n *Notifier) RecoverConfirm(ctx context.Context) time.Duration {
+	cfg, err := n.loader.LoadNotifyConfig(ctx)
+	if err != nil {
+		return DefaultRecoverConfirm
+	}
+	return cfg.RecoverConfirm
 }
 
 // ResetDedup 清掉某个 key 的冷却记录。
@@ -304,6 +465,20 @@ func (n *Notifier) ResetDedup(key string) {
 	}
 	n.mu.Lock()
 	delete(n.sent, key)
+	n.mu.Unlock()
+}
+
+// ResetDedupPrefix 清掉以 prefix 开头的全部冷却记录 —— 巡检按「节点 + 事件类型」分键,恢复时一起清。
+func (n *Notifier) ResetDedupPrefix(prefix string) {
+	if prefix == "" {
+		return
+	}
+	n.mu.Lock()
+	for k := range n.sent {
+		if strings.HasPrefix(k, prefix) {
+			delete(n.sent, k)
+		}
+	}
 	n.mu.Unlock()
 }
 

@@ -22,7 +22,8 @@ const (
 	KeyProbeTimeoutMs = "probe_timeout_ms"
 	// KeyProbeAlertAfter 是连续失败多少次推送,默认 3,0 表示不推。
 	KeyProbeAlertAfter = "probe_alert_after"
-	// KeyProbeQuietHours 是免打扰时段 "HH:MM-HH:MM",按到期提醒的时区解释。
+	// KeyProbeQuietHours 是探测原来自己的免打扰时段 "HH:MM-HH:MM"。v23.8 起由推送设置里的
+	// notify_quiet_hours 取代(全部推送共用,可以多段),这个键只在新键没写过时作为回落读一次。
 	KeyProbeQuietHours = "probe_quiet_hours"
 
 	// 出站探测的调度限额(公共目标库)。都是「空串 = 用默认」。
@@ -150,12 +151,8 @@ func (s *Store) ProbeConfig(ctx context.Context) probe.Config {
 			cfg.AlertAfter = n
 		}
 	}
-	if v, err := s.Get(ctx, KeyProbeQuietHours); err == nil {
-		if q, err := probe.ParseQuietHours(v); err == nil {
-			cfg.Quiet = q
-		}
-	}
-	cfg.Quiet.Location = s.ExpiryLocation(ctx)
+	cfg.Quiet = s.NotifyQuietHours(ctx)
+	cfg.RecoverConfirm = s.NotifyRecoverConfirm(ctx)
 	cfg.Outbound = s.OutboundLimits(ctx)
 	return cfg
 }

@@ -2719,7 +2719,13 @@
           "kind": "EXPIRY_OVERDUE",
           "label": "商家到期提醒(已到期未确认)"
         }
-      ]
+      ],
+      "quiet_hours": "",
+      "quiet_timezone": "Asia/Shanghai",
+      "quiet_active": false,
+      "quiet_held": 0,
+      "repeat_minutes": 360,
+      "recover_confirm_minutes": 30
     },
     "GET /api/nodes/1": {
       "id": 1,

@@ -555,7 +555,7 @@ func (e *OutboundEngine) RunPeerNow(ctx context.Context, ids []int64) ([]PeerRun
 				continue
 			}
 			res := j.result(t)
-			toSend = append(toSend, applyResult(t, u, res, cfg.AlertAfter, quiet, nowTS)...)
+			toSend = append(toSend, applyResult(t, u, res, cfg, quiet, nowTS)...)
 			samples = append(samples, Sample{TargetID: t.ID, Generation: u.Generation, Source: t.Source, At: start, Result: res})
 			list = append(list, *u)
 			// 刚测过:周期检测从现在起算,不在下一拍又测一遍。
@@ -570,8 +570,6 @@ func (e *OutboundEngine) RunPeerNow(ctx context.Context, ids []int64) ([]PeerRun
 	if err := e.store.SaveRound(ctx, samples, list); err != nil {
 		return nil, err
 	}
-	for _, m := range toSend {
-		emitProbe(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, m.t, m.u, m.kind, m.result)
-	}
+	emitProbes(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, toSend)
 	return out, nil
 }

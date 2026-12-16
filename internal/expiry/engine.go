@@ -15,6 +15,8 @@ import (
 type Sender interface {
 	WantedChannels(ctx context.Context, kind notify.Kind) ([]string, error)
 	SendVia(ctx context.Context, channel string, ev notify.Event) error
+	// Quiet 回答此刻是不是在推送的免打扰时段里。
+	Quiet(ctx context.Context) (bool, error)
 }
 
 // Options 构造引擎。
@@ -138,7 +140,16 @@ func (e *Engine) claim(ctx context.Context, t Target, sched Schedule, now time.T
 }
 
 // flush 把到点的待发提醒逐条发出去。
+//
+// 免打扰时段里一条都不发、也不算一次尝试:提醒留在待发里,时段结束后的第一轮照常发出。
+// 它们是按计划发的提醒,不进免打扰汇总 —— 每一条都要单独记「发没发成功」。
 func (e *Engine) flush(ctx context.Context, byKey map[Key]Target, sched Schedule, now time.Time) {
+	if quiet, err := e.sender.Quiet(ctx); err != nil {
+		e.logger.Error("读取推送设置失败", "error", err)
+		return
+	} else if quiet {
+		return
+	}
 	due, err := e.store.DueNotices(ctx, now, 100)
 	if err != nil {
 		e.logger.Error("读取待发提醒失败", "error", err)

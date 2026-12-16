@@ -29,7 +29,10 @@ type Config struct {
 	Timeout  time.Duration
 	// AlertAfter 是连续失败多少次推一条告警;0 表示不推。
 	AlertAfter int
-	Quiet      QuietHours
+	// Quiet 是推送的免打扰时段(与推送设置同一份,可以多段):时段里只记状态不推送,结束后补该补的那一条。
+	Quiet notify.QuietHours
+	// RecoverConfirm 是恢复确认时间:恢复之后稳定这么久才推「已恢复」,期间又进失败不再推。0 = 立即。
+	RecoverConfirm time.Duration
 	// Outbound 是出站探测的调度限额(第三方预算、单台节点上限、并发、单轮上限)。
 	Outbound OutboundLimits
 }
@@ -37,37 +40,10 @@ type Config struct {
 // DefaultConfig 是什么都没设置时的参数。
 func DefaultConfig() Config {
 	return Config{Enabled: true, Interval: DefaultInterval, Timeout: DefaultTimeout, AlertAfter: DefaultAlertAfter,
-		Outbound: DefaultOutboundLimits()}
+		RecoverConfirm: notify.DefaultRecoverConfirm, Outbound: DefaultOutboundLimits()}
 }
 
-// QuietHours 是免打扰时段:只压推送,不停探测、不改统计。
-type QuietHours struct {
-	// Start / End 是一天里的第几分钟;两者相等表示没有设置。
-	Start, End int
-	Location   *time.Location
-}
-
-// ParseQuietHours 解析 "HH:MM-HH:MM";空串表示不设。跨午夜(22:00-07:00)是允许的。
-func ParseQuietHours(raw string) (QuietHours, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return QuietHours{}, nil
-	}
-	a, b, ok := strings.Cut(raw, "-")
-	if !ok {
-		return QuietHours{}, fmt.Errorf("免打扰时段 %q 必须写成 HH:MM-HH:MM", raw)
-	}
-	start, err1 := parseHHMM(a)
-	end, err2 := parseHHMM(b)
-	if err1 != nil || err2 != nil {
-		return QuietHours{}, fmt.Errorf("免打扰时段 %q 必须写成 HH:MM-HH:MM(两位小时)", raw)
-	}
-	if start == end {
-		return QuietHours{}, fmt.Errorf("免打扰时段 %q 的起止不能相同", raw)
-	}
-	return QuietHours{Start: start, End: end}, nil
-}
-
+// parseHHMM 解析两位小时的 "HH:MM",返回一天里的第几分钟(Boce 的时间表在用)。
 func parseHHMM(s string) (int, error) {
 	s = strings.TrimSpace(s)
 	if len(s) != 5 || s[2] != ':' {
@@ -79,31 +55,6 @@ func parseHHMM(s string) (int, error) {
 		return 0, fmt.Errorf("bad")
 	}
 	return h*60 + m, nil
-}
-
-// String 还原成 "HH:MM-HH:MM"。
-func (q QuietHours) String() string {
-	if q.Start == q.End {
-		return ""
-	}
-	return fmt.Sprintf("%02d:%02d-%02d:%02d", q.Start/60, q.Start%60, q.End/60, q.End%60)
-}
-
-// Active 判断 t 是否落在免打扰时段里。
-func (q QuietHours) Active(t time.Time) bool {
-	if q.Start == q.End {
-		return false
-	}
-	loc := q.Location
-	if loc == nil {
-		loc = time.UTC
-	}
-	lt := t.In(loc)
-	m := lt.Hour()*60 + lt.Minute()
-	if q.Start < q.End {
-		return m >= q.Start && m < q.End
-	}
-	return m >= q.Start || m < q.End
 }
 
 // Notifier 是推送出口。生产上是 *notify.Notifier。
@@ -318,12 +269,6 @@ func (e *Engine) RunOnce(ctx context.Context) RoundStatus {
 		return st
 	}
 
-	type emitted struct {
-		t      Target
-		u      TargetUpdate
-		kind   string
-		result Result
-	}
 	var toSend []emitted
 	for _, j := range jobs {
 		st.Probed++
@@ -333,13 +278,13 @@ func (e *Engine) RunOnce(ctx context.Context) RoundStatus {
 		if j.result.Status == StatusOK {
 			u.LastSuccessAt = nowTS
 		}
-		a, emits := decideAlert(alertOf(u), j.result.Status, cfg.AlertAfter, quiet, nowTS)
+		a, emits := decideAlert(alertOf(u), j.result.Status, cfg.AlertAfter, quiet, cfg.RecoverConfirm, nowTS)
 		applyAlert(u, a)
 		for _, k := range emits {
 			toSend = append(toSend, emitted{t: j.t, u: *u, kind: k, result: j.result})
 		}
 	}
-	// 没有探测的目标(停机跳过)也要在免打扰结束后补发攒着的推送。
+	// 没有探测的目标(停机跳过)也要在免打扰结束、恢复确认期满后补发攒着的推送。
 	for _, t := range targets {
 		u := updates[t.ID]
 		if u.LastAt == nowTS && u.LastStatus != string(StatusSkipped) {
@@ -348,7 +293,7 @@ func (e *Engine) RunOnce(ctx context.Context) RoundStatus {
 		if u.RefState == "INVALID" || disabled[t.NodeID] {
 			continue
 		}
-		a, emits := decideAlert(alertOf(u), StatusSkipped, cfg.AlertAfter, quiet, nowTS)
+		a, emits := decideAlert(alertOf(u), StatusSkipped, cfg.AlertAfter, quiet, cfg.RecoverConfirm, nowTS)
 		applyAlert(u, a)
 		for _, k := range emits {
 			toSend = append(toSend, emitted{t: t, u: *u, kind: k})
@@ -364,9 +309,7 @@ func (e *Engine) RunOnce(ctx context.Context) RoundStatus {
 		e.logger.Error("保存探测结果失败", "error", err)
 		return st
 	}
-	for _, m := range toSend {
-		emitProbe(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, m.t, m.u, m.kind, m.result)
-	}
+	emitProbes(ctx, e.notifier, e.logger, e.nodeName, e.baseURL, toSend)
 	e.maybePrune(ctx, start)
 	return st
 }
@@ -470,11 +413,16 @@ const (
 //
 //   - 连续失败达到阈值才进 DOWN,一次抖动不推;可达一次就恢复(ICMP 部分丢包也算可达);
 //   - 每次进 DOWN 只推一条,恢复只推一条 —— 状态持久化在目标行上,面板重启也不会重推;
+//   - **恢复要确认**(confirm > 0):恢复之后稳定 confirm 这么久才推「恢复」;确认期里又进了 DOWN,
+//     「恢复」与新的「失败」都不推 —— 管理员收到的最后一条仍是「失败」,而它确实还没好。
+//     一个反复抖动的目标因此只在每次真正稳定下来时各推一对,而不是抖一次推一对
+//     (生产上一个出站目标一天抖 18 次、推了 36 条)。确认计时的起点记在 alert_since 上:
+//     OK 状态下 alert_since 只在「恢复待推送」期间有值,就是恢复的那一刻;
 //   - 免打扰时段里只记状态不推送,时段结束后:还在失败的补一条「失败」;
-//     「失败」已经推出去、而在时段里恢复了的补一条「恢复」;失败与恢复都发生在时段里的,一条都不推;
+//     「失败」已经推出去、而在时段里恢复了的补一条「恢复」(仍要满足确认);失败与恢复都发生在时段里的,一条都不推;
 //   - 未执行(SKIPPED,如云实例停机)、采集失败、工具不可用、目标受限都不改变计数 ——
 //     停着的机器不是网络故障,连不上机器也不等于目标不通。
-func decideAlert(a alertState, st Status, threshold int, quiet bool, now string) (alertState, []string) {
+func decideAlert(a alertState, st Status, threshold int, quiet bool, confirm time.Duration, now string) (alertState, []string) {
 	switch {
 	case st == StatusSkipped:
 	case st.Reachable():
@@ -483,6 +431,7 @@ func decideAlert(a alertState, st Status, threshold int, quiet bool, now string)
 			a.state, a.since = "OK", ""
 			if a.notified {
 				a.recoveryPending = true
+				a.since = now
 			}
 			a.notified = false
 		}
@@ -491,7 +440,7 @@ func decideAlert(a alertState, st Status, threshold int, quiet bool, now string)
 		if threshold > 0 && a.state == "OK" && a.consecutive >= threshold {
 			a.state, a.since = "DOWN", now
 			if a.recoveryPending {
-				// 「恢复」还没来得及推又挂了:管理员收到的最后一条就是「失败」,不必再推一次。
+				// 「恢复」还没推出去(免打扰里,或者还在确认期)又挂了:管理员收到的最后一条就是「失败」,不必再推一次。
 				a.recoveryPending, a.notified = false, true
 			} else {
 				a.notified = false
@@ -508,12 +457,26 @@ func decideAlert(a alertState, st Status, threshold int, quiet bool, now string)
 			emits = append(emits, emitDown)
 			a.notified = true
 		}
-		if a.recoveryPending {
+		if a.recoveryPending && recoveryConfirmed(a.since, now, confirm) {
 			emits = append(emits, emitRecovered)
-			a.recoveryPending = false
+			a.recoveryPending, a.since = false, ""
 		}
 	}
 	return a, emits
+}
+
+// recoveryConfirmed 判断恢复是否已经稳定够久。读不出时间(旧数据里恢复待推送时没记起点)按已确认处理 ——
+// 宁可早推一条「恢复」,也不能让它永远推不出去。
+func recoveryConfirmed(since, now string, confirm time.Duration) bool {
+	if confirm <= 0 {
+		return true
+	}
+	a, err1 := time.Parse(time.RFC3339, since)
+	b, err2 := time.Parse(time.RFC3339, now)
+	if err1 != nil || err2 != nil {
+		return true
+	}
+	return b.Sub(a) >= confirm
 }
 
 func familyText(f Family) string {

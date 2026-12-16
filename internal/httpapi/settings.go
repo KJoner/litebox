@@ -48,7 +48,7 @@ type settingsResponse struct {
 	SubscriptionOrderScheme      string `json:"subscription_order_scheme"`
 	SubscriptionExternalPosition string `json:"subscription_external_position"`
 
-	// TCP 探测(资产卡片):全局开关、间隔、超时、告警阈值、免打扰。
+	// TCP 探测(资产卡片):全局开关、间隔、超时、告警阈值。免打扰 v23.8 起挪进推送设置(全部推送共用)。
 	// 数值字段 0 / 空串表示用默认,默认值一并下发。
 	ProbeEnabled           bool   `json:"probe_enabled"`
 	ProbeIntervalSec       int    `json:"probe_interval_sec"`
@@ -57,7 +57,6 @@ type settingsResponse struct {
 	DefaultProbeTimeoutMs  int    `json:"default_probe_timeout_ms"`
 	ProbeAlertAfter        string `json:"probe_alert_after"`
 	DefaultProbeAlertAfter int    `json:"default_probe_alert_after"`
-	ProbeQuietHours        string `json:"probe_quiet_hours"`
 }
 
 // currentSettings 组装设置响应。读写两条路径共用它,
@@ -137,7 +136,6 @@ func (s *Server) fillProbeSettings(ctx context.Context, resp *settingsResponse) 
 	if v, _ := s.settings.Get(ctx, settings.KeyProbeAlertAfter); strings.TrimSpace(v) != "" {
 		resp.ProbeAlertAfter = strconv.Itoa(cfg.AlertAfter)
 	}
-	resp.ProbeQuietHours = cfg.Quiet.String()
 }
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +162,6 @@ type updateSettingsRequest struct {
 	ProbeIntervalSec *int    `json:"probe_interval_sec"`
 	ProbeTimeoutMs   *int    `json:"probe_timeout_ms"`
 	ProbeAlertAfter  *string `json:"probe_alert_after"`
-	ProbeQuietHours  *string `json:"probe_quiet_hours"`
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +175,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		req.ExpiryLeadDays == nil && req.ExpirySendTime == nil && req.ExpiryTimezone == nil &&
 		req.SubscriptionOrderScheme == nil &&
 		req.ProbeEnabled == nil && req.ProbeIntervalSec == nil && req.ProbeTimeoutMs == nil &&
-		req.ProbeAlertAfter == nil && req.ProbeQuietHours == nil {
+		req.ProbeAlertAfter == nil {
 		writeError(w, http.StatusBadRequest, "没有要改的设置项")
 		return
 	}
@@ -382,17 +379,6 @@ func (s *Server) saveProbeSettings(ctx context.Context, req updateSettingsReques
 			}
 		}
 		writes = append(writes, kv{settings.KeyProbeAlertAfter, raw, d})
-	}
-	if req.ProbeQuietHours != nil {
-		q, err := probe.ParseQuietHours(*req.ProbeQuietHours)
-		if err != nil {
-			return nil, err
-		}
-		d := "TCP 探测免打扰时段取消"
-		if q.String() != "" {
-			d = "TCP 探测免打扰时段改为 " + q.String()
-		}
-		writes = append(writes, kv{settings.KeyProbeQuietHours, q.String(), d})
 	}
 	var details []string
 	for _, w := range writes {
