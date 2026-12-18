@@ -134,7 +134,9 @@ var protocolCaps = map[Protocol]Capabilities{
 	},
 	ProtocolTrojan: {
 		// TLS 那一层直接复用 VLESS 的 REALITY,用户凭据复用 UUID(当作 Trojan 的 password)。
-		Label: "Trojan + REALITY", Credential: CredentialUUID, MultiEgress: false, ChainLandable: false, Reality: true,
+		// v24 S3 起与 VLESS 对齐:能开多出口(出口凭据是派生的 UUID,trojan 入站按 users[].name 设 metadata.User),
+		// 能当链式落地(发起方的出站由 ClientOutbound 拼成 trojan + REALITY)。
+		Label: "Trojan + REALITY", Credential: CredentialUUID, MultiEgress: true, ChainLandable: true, Reality: true,
 	},
 }
 

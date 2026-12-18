@@ -39,7 +39,7 @@ func TestTrojanInboundRender(t *testing.T) {
 	if err := validateInbound(in); err == nil {
 		t.Fatal("没有握手目标的 Trojan 入站应当被拒")
 	}
-	if !ProtocolTrojan.UsesReality() || !ProtocolTrojan.UsesUUID() || ProtocolTrojan.ChainLandable() {
+	if !ProtocolTrojan.UsesReality() || !ProtocolTrojan.UsesUUID() || !ProtocolTrojan.ChainLandable() || !ProtocolTrojan.MultiEgressSupported() {
 		t.Fatal("Trojan 的能力标记不对")
 	}
 }

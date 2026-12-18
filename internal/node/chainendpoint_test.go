@@ -277,17 +277,17 @@ func TestRelayTargetsRespectGatesAndLoops(t *testing.T) {
 	a := only(t, host)
 	rs := relay.NewStore(svc.store.db)
 
-	// 落地改成 Trojan(已部署):直连与经转发都不能当链式落地。
-	if _, err := svc.store.db.Exec(`UPDATE node_inbounds SET protocol = 'TROJAN', deployed_protocol = 'TROJAN' WHERE id = ?`, b.ID); err != nil {
+	// 落地改成 Snell(已部署):直连与经转发都不能当链式落地(Trojan 从 v24 起可以,见 TestTrojanLandsChain)。
+	if _, err := svc.store.db.Exec(`UPDATE node_inbounds SET protocol = 'SNELL', deployed_protocol = 'SNELL' WHERE id = ?`, b.ID); err != nil {
 		t.Fatal(err)
 	}
 	_, r := relayHostWith(t, svc, "relay-r", "203.0.113.30", relay.CreateParams{
 		ListenPort: 30443, TargetKind: "INBOUND", TargetInboundID: b.ID})
 	if err := svc.store.SetChain(ctx, a.ID, ChainTargetInbound, b.ID); !errors.Is(err, ErrChainTargetProtocol) {
-		t.Fatalf("直连 Trojan 落地应当被拒,得到 %v", err)
+		t.Fatalf("直连 Snell 落地应当被拒,得到 %v", err)
 	}
 	if err := svc.store.SetChain(ctx, a.ID, ChainTargetRelay, r.ID); !errors.Is(err, ErrChainTargetProtocol) {
-		t.Fatalf("经转发到 Trojan 落地同样应当被拒,得到 %v", err)
+		t.Fatalf("经转发到 Snell 落地同样应当被拒,得到 %v", err)
 	}
 
 	// 走到指定地址的转发:不能当代理下一跳。

@@ -108,6 +108,9 @@ func CapabilityMatrix() []CapabilityRow {
 			SnellVersion: 5, SnellPSK: "psk", SnellSharedPSK: true}, no("共享 psk:没有分用户流量,只有入口整体流量"),
 			"撤销一个人 = 换 psk = 所有人一起断;停用、过期、超额的用户照样连得上"},
 	}
+	// 真机验过的组合(证据,不是能力):能不能由能力表回答,验没验过只能登记。本机真实二进制实测不算真机。
+	realChain := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true}
+	realMulti := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true}
 	for _, s := range self {
 		cols := map[string]CapabilityCell{
 			"selfhost": yes("", true), "metering": s.metering,
@@ -116,12 +119,12 @@ func CapabilityMatrix() []CapabilityRow {
 		}
 		// 两列都由 singbox 的协议能力表回答(protospec.go),不在这里另写一份名单。
 		if singbox.Protocol(s.node.Protocol).ChainLandable() {
-			cols["chain_landing"] = yes("", true)
+			cols["chain_landing"] = yes("", realChain[s.key])
 		} else {
 			cols["chain_landing"] = no("这一版不能当链式落地:发起方拼不出连它的出站")
 		}
 		if reason := singbox.MultiEgressBlock(s.node.Protocol, s.node.SnellSharedPSK); reason == "" {
-			cols["multi_egress"] = yes("同一端口按凭据分出口,未匹配的拒绝", false)
+			cols["multi_egress"] = yes("同一端口按凭据分出口,未匹配的拒绝", realMulti[s.key])
 		} else {
 			cols["multi_egress"] = no(reason)
 		}

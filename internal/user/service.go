@@ -185,9 +185,10 @@ func (s *Service) RegenerateUUID(ctx context.Context, id int64) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Trojan 入口用的也是 UUID(当 password),两种协议的机器都要重新下发。
-	s.markProtocolNodes(ctx, id, singbox.ProtocolVLESSReality)
-	s.markProtocolNodes(ctx, id, singbox.ProtocolTrojan)
+	// 用 UUID 的协议由能力表现算(VLESS 与 Trojan),这几种协议的机器都要重新下发。
+	for _, p := range singbox.ProtocolsUsingCredential(singbox.CredentialUUID) {
+		s.markProtocolNodes(ctx, id, p)
+	}
 	return u, nil
 }
 

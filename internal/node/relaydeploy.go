@@ -342,8 +342,8 @@ func (s *Store) probeEgress(ctx context.Context, inboundID int64) (seed, name st
 
 // relayProbeOutbound 按落地协议生成探测出站,server 指向本机的转发端口。
 //
-// 只构造确实打通了的协议:VLESS + REALITY、Trojan + REALITY 与 Shadowsocks。原来这里只分 SS 与「其余」,
-// 其余一律按 VLESS 拼 —— 落地是 Trojan 或 Snell 时探测出站说的是另一种协议,拨测必然失败,
+// 出站由 singbox.ClientOutbound 按落地的真实协议构造(与部署拨测、链式出站同一个函数)。原来这里只分 SS 与
+// 「其余」,其余一律按 VLESS 拼 —— 落地是 Trojan 或 Snell 时探测出站说的是另一种协议,拨测必然失败,
 // 一条完全正确的转发被回滚掉,而报错只说「经代理未取到 HTTP 响应」。Snell 这一版的转发拨测没有打通,
 // 如实记成测不了,不拿一份错的出站去冒充。
 func relayProbeOutbound(

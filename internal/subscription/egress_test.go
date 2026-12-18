@@ -211,3 +211,47 @@ func TestEgressEntryName(t *testing.T) {
 
 // url0Name 是分享链接里 #name 片段的写法(路径转义)。
 func url0Name(name string) string { return url.PathEscape(name) }
+
+// Trojan + REALITY 开多出口(v24 S3):把 VLESS 那个入口改成 Trojan,订阅照样按出口展开,
+// trojan:// 的 password 是派生 UUID(与节点那一侧同一个函数),基础 UUID 不出现。
+func TestTrojanMultiEgressSubscription(t *testing.T) {
+	env := newMultiEnv(t)
+	if _, err := env.db.Exec(`UPDATE node_inbounds SET protocol = 'TROJAN', deployed_protocol = 'TROJAN' WHERE id = ?`,
+		env.vless); err != nil {
+		t.Fatal(err)
+	}
+	uris := env.uris(t)
+	var trojan []string
+	for _, u := range uris {
+		if strings.HasPrefix(u, "trojan://") {
+			trojan = append(trojan, u)
+		}
+		if strings.Contains(u, env.user.UUID) || strings.Contains(u, "upstream-secret") {
+			t.Fatalf("订阅里出现了基础 UUID 或上游认证:%s", u)
+		}
+	}
+	if len(trojan) != 13 {
+		t.Fatalf("Trojan 条目 %d,应为 13", len(trojan))
+	}
+	want, err := singbox.DeriveEgressUser(singbox.User{Code: env.user.UserCode, UUID: env.user.UUID},
+		singbox.ProtocolTrojan, env.vless, fmt.Sprintf("seed-%d-0", env.vless))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u0, err := url.Parse(trojan[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u0.User.Username() != want.UUID || u0.Query().Get("security") != "reality" {
+		t.Fatalf("第一条 Trojan = %s,期望 password %s 且 security=reality", trojan[0], want.UUID)
+	}
+	for _, f := range []Format{FormatSingBox, FormatClash} {
+		res, err := env.svc.Build(t.Context(), env.user.SubToken, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.NodeCount != 26 || !strings.Contains(string(res.Body), want.UUID) {
+			t.Errorf("%s:节点数 %d,或缺少派生凭据", f, res.NodeCount)
+		}
+	}
+}

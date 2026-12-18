@@ -295,6 +295,14 @@ func waitTCP(t *testing.T, port int) {
 // startServer 渲染节点配置并在本机跑起来。返回渲染结果(供核对)。
 func (r *liveRig) startServer(params singbox.NodeParams) singbox.Rendered {
 	r.t.Helper()
+	rendered, pid := r.startNamed("server", params)
+	r.serverPID = pid
+	return rendered
+}
+
+// startNamed 渲染一台「节点」的配置并跑起来(链式实测要两台:落地与发起方)。
+func (r *liveRig) startNamed(name string, params singbox.NodeParams) (singbox.Rendered, int) {
+	r.t.Helper()
 	rendered, err := singbox.RenderJSON(params)
 	if err != nil {
 		r.t.Fatalf("渲染节点配置: %v", err)
@@ -314,11 +322,11 @@ func (r *liveRig) startServer(params singbox.NodeParams) singbox.Rendered {
 		}
 	}
 	patched, _ := json.MarshalIndent(doc, "", "  ")
-	r.serverPID = r.startProcess("server", patched)
+	pid := r.startProcess(name, patched)
 	for _, in := range params.Inbounds {
 		waitTCP(r.t, in.ListenPort)
 	}
-	return rendered
+	return rendered, pid
 }
 
 // fetch 经探测客户端的 SOCKS 端口取一次拨测目标,返回出口身份。
@@ -635,6 +643,8 @@ func TestLiveBinaryProtocols(t *testing.T) {
 	ssExpect := r.withEgresses(&ssMulti, 80, "hkt", "hinet")
 	legacyMulti := r.ssInbound(9, singbox.SSMethodLegacyAES128GCM, users)
 	legacyExpect := r.withEgresses(&legacyMulti, 90, "hkt")
+	trojanMulti, trojanMultiPub := r.realityInbound(10, singbox.ProtocolTrojan, users)
+	trojanExpect := r.withEgresses(&trojanMulti, 100, "hkt", "hinet")
 
 	r.runLiveCases([]liveCase{
 		{in: vless, pub: vlessPub},
@@ -646,5 +656,100 @@ func TestLiveBinaryProtocols(t *testing.T) {
 		{in: vlessMulti, pub: vlessMultiPub, expect: vlessExpect},
 		{in: ssMulti, expect: ssExpect},
 		{in: legacyMulti, expect: legacyExpect},
+		{in: trojanMulti, pub: trojanMultiPub, expect: trojanExpect},
 	})
+}
+
+// liveLanding 是一台链式落地:它的入站、REALITY 公钥(不是 REALITY 时为空)与链路凭据要挂在哪个出口上(0 = 固定出口)。
+type liveLanding struct {
+	in     singbox.InboundParams
+	pub    string
+	pinned int64
+	want   string // 经它出去时取回的出口身份
+}
+
+// TestLiveBinaryChains 是链式落地的本机实测:两台 sing-box(落地与发起方),发起方的链式出站与部署时同一个函数
+// (singbox.SelfClient + ClientOutbound)拼出来。经落地出口取回的身份证明流量真的走到了落地的那个出口;
+// 落地上链路代码的计数器证明是落地那一份凭据在认证。
+func TestLiveBinaryChains(t *testing.T) {
+	r := newLiveRig(t)
+	users := liveUsers(t, 1)
+	chainUUID := liveUUID(t)
+
+	trojanSingle, trojanSinglePub := r.realityInbound(41, singbox.ProtocolTrojan, nil)
+	trojanMulti, trojanMultiPub := r.realityInbound(42, singbox.ProtocolTrojan, nil)
+	multiExpect := r.withEgresses(&trojanMulti, 420, "hkt")
+	var hkt int64
+	for id, want := range multiExpect {
+		if want == "exit:hkt" {
+			hkt = id
+		}
+	}
+	landings := []liveLanding{
+		{in: trojanSingle, pub: trojanSinglePub, want: "exit:direct"},
+		{in: trojanMulti, pub: trojanMultiPub, pinned: hkt, want: "exit:hkt"},
+	}
+
+	landingAPI := freePort(t)
+	lp := singbox.NodeParams{APIPort: landingAPI, LogLevel: "info"}
+	hp := singbox.NodeParams{APIPort: freePort(t), LogLevel: "info"}
+	var hostCases []liveCase
+	for i, l := range landings {
+		code := fmt.Sprintf("chain_%06d", i+1)
+		link := singbox.User{Code: code, UUID: chainUUID, Link: true, EgressID: l.pinned}
+		l.in.Users = append(append([]singbox.User{}, users...), link)
+		lp.Inbounds = append(lp.Inbounds, l.in)
+
+		// 发起方:按落地派生(多出口落地时按选定的出口),再由统一的客户端出站函数拼出链式出站。
+		cred := singbox.User{Code: code, UUID: chainUUID}
+		if l.pinned != 0 {
+			var seed string
+			for _, e := range l.in.Egresses {
+				if e.ID == l.pinned {
+					seed = e.Seed
+				}
+			}
+			d, err := singbox.ChainEgressCredential(cred, l.in.Protocol, l.in.ID, seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cred = d
+		}
+		c, err := singbox.SelfClient(l.in, l.pub, cred, "127.0.0.1", l.in.ListenPort)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, hostPub := r.realityInbound(int64(51+i), singbox.ProtocolVLESSReality, users)
+		host.Chain = &c
+		hp.Inbounds = append(hp.Inbounds, host)
+		hostCases = append(hostCases, liveCase{in: host, pub: hostPub})
+	}
+	r.startNamed("landing", lp)
+	r.startNamed("host", hp)
+	time.Sleep(2 * time.Second)
+
+	for i, hc := range hostCases {
+		got, err := r.probeSingle(hc.in, ProbeTarget{Tag: hc.in.Tag, RealityPublicKey: hc.pub}, users[0])
+		if err != nil {
+			t.Errorf("经 %s 链到 %s:%v", hc.in.Tag, landings[i].in.Tag, err)
+			continue
+		}
+		if got != landings[i].want {
+			t.Errorf("经 %s 链到 %s 取回 %q,想要 %q", hc.in.Tag, landings[i].in.Tag, got, landings[i].want)
+		}
+	}
+	counters := r.counters(landingAPI)
+	for i, l := range landings {
+		code := fmt.Sprintf("chain_%06d", i+1)
+		name := code
+		if l.pinned != 0 {
+			name = billing.EgressCounterName(code, l.in.ID, l.pinned)
+		}
+		if counters[name+"/downlink"] == 0 {
+			t.Errorf("落地 %s 上链路凭据 %s 没有流量:链式出站没有用它认证", l.in.Tag, name)
+		}
+	}
+	if t.Failed() {
+		t.Logf("落地计数器:%v", counters)
+	}
 }

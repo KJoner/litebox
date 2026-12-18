@@ -19,8 +19,11 @@ func TestCapabilityMatrixIsComputed(t *testing.T) {
 	if !tj["selfhost"].OK || !tj["sing-box"].OK || !tj["sing-box"].Verified || !tj["clash"].OK || tj["surge"].OK || tj["surge"].Note == "" {
 		t.Fatalf("Trojan 行 = %+v", tj)
 	}
-	if tj["chain_landing"].OK {
-		t.Fatal("Trojan 这一版不能当链式落地")
+	if !tj["chain_landing"].OK || !tj["multi_egress"].OK {
+		t.Fatalf("Trojan 从 v24 起能当链式落地、能开多出口:%+v / %+v", tj["chain_landing"], tj["multi_egress"])
+	}
+	if by["SNELL_SHARED"].Columns["multi_egress"].OK {
+		t.Fatal("共享凭据的 Snell 没有逐用户身份,不能开多出口")
 	}
 	if by["EXT_HYSTERIA2"].Columns["outbound"].OK {
 		t.Fatal("节点上的精简 sing-box 拨不动 QUIC")
