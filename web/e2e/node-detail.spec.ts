@@ -69,6 +69,25 @@ test('入口 Tab 的「新增入口」菜单列出四类入口', async ({ page }
   await page.keyboard.press('Escape')
 })
 
+test('Snell 入口表单:逐用户 v6 写明要 mihomo 1.19.35+ 与旧版的后果;v5 只有 sing-box 与 Surge;共享凭据各版本都行', async ({ page, api }) => {
+  api.on('GET', '/api/nodes/1/addresses', { json: { items: [] } })
+  await openEntries(page)
+  await page.locator('.ant-dropdown-button').first().getByRole('button').first().click()
+  const dialog = page.getByRole('dialog').filter({ hasText: '新增 sing-box 入口' })
+  await dialog.getByText('Snell', { exact: true }).click()
+  const clients = dialog.locator('.ant-form-item').filter({ hasText: '哪些客户端用得上' })
+  // 默认逐用户 + v6:Clash 订阅里写 version 6 + userkey,旧版 mihomo 拒绝整份订阅这件事要说出来。
+  await expect(clients).toContainText('mihomo 1.19.35+')
+  await expect(clients).toContainText('拒绝整份 Clash 订阅')
+  await expect(dialog.locator('.ant-form-item').filter({ hasText: '凭据模式' })).toContainText('1.19.35 及以上')
+  await dialog.getByText(/^v5 —— /).click()
+  await expect(clients).toContainText('只有 sing-box 1.14+ 与 Surge')
+  await expect(clients).not.toContainText('拒绝整份')
+  await dialog.getByText('共享凭据', { exact: true }).click()
+  await expect(clients).toContainText('各版本的 Clash / mihomo')
+  expect(api.mutations()).toEqual([])
+})
+
 test('下发配置:取消时一个写请求都不发', async ({ page, api }) => {
   await openEntries(page)
   await page.locator('[data-service="singbox"]').getByRole('button', { name: '下发配置' }).click()

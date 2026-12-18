@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/litebox/litebox/internal/singbox"
 )
 
@@ -61,27 +63,102 @@ func TestSnellOutboundTranslatesServerVersion(t *testing.T) {
 	}
 }
 
-// Snell 条目在 URI 与 Clash 两种格式里都不出现,而且这是【故意】的。
+// Snell 条目在 URI 那一种格式里永远不出现,而且这是【故意】的:Snell 没有通用的分享链接。
+// 造一个出来没有客户端认识,用户导入时要么报错、要么导进一条永远连不上的节点。
+func TestSnellHasNoShareLink(t *testing.T) {
+	for _, v := range []int{singbox.SnellVersion5, singbox.SnellVersion6} {
+		entry, err := EntryFor(snellCred(), snellNode(v))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry.URI != "" {
+			t.Errorf("v%d:Snell 条目不该有分享链接,却得到 %q —— "+
+				"没有客户端认识它,用户会导入到一条永远连不上的节点", v, entry.URI)
+		}
+		if entry.Outbound == nil {
+			t.Fatalf("v%d:Snell 条目必须有 sing-box 出站,否则它哪种格式都进不去", v)
+		}
+	}
+}
+
+// **逐用户 + v6 进 Clash,写 version 6 + userkey + mode。**
 //
-//	base64 / uri   Snell 没有通用的分享链接。造一个出来没有客户端认识,
-//	               用户导入时要么报错、要么导进一条永远连不上的节点。
-//	clash          mihomo 的 snell proxy 没有 userkey 字段,它写进请求的
-//	               client-id 长度恒为 0 —— 真机实测,多用户服务端回
-//	               `snell: bad user key`。
-func TestSnellHasNoShareLinkAndNoClashProxy(t *testing.T) {
-	entry, err := EntryFor(snellCred(), snellNode(singbox.SnellVersion6))
+// mihomo 从 1.19.35 起在 v6 上认 userkey(那是请求里的 client-id,服务端拿它查用户表)。
+// 少了 userkey,多用户服务端回 `snell: bad user key`;版本写成别的数,userkey 那一项
+// 在 mihomo 里直接报错(它只在 v6 上认)。mode 连默认值也写出来,v5 的混淆一个字都不带。
+func TestMultiUserSnellV6ReachesClashWithUserKey(t *testing.T) {
+	n := snellNode(singbox.SnellVersion6)
+	n.SnellObfsMode = "http" // 从 v5 切过来时那一列不清空 —— 它不该跟进 v6 的 proxy
+	n.SnellObfsHost = "www.bing.com"
+	n.TCPFastOpen = true
+	entry, err := EntryFor(snellCred(), n)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entry.URI != "" {
-		t.Errorf("Snell 条目不该有分享链接,却得到 %q —— "+
-			"没有客户端认识它,用户会导入到一条永远连不上的节点", entry.URI)
+	if entry.Proxy == nil {
+		t.Fatal("逐用户 + v6 的 Snell 应当进得了 Clash(mihomo ≥ 1.19.35)")
+	}
+	raw, err := yaml.Marshal(entry.Proxy("东京 Snell"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := yaml.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"name": "东京 Snell", "type": "snell", "server": "192.0.2.10", "port": 28443,
+		"psk": testSnellPSK, "userkey": testSnellUser, "version": 6, "udp": true, "tfo": true, "mode": "default",
+	}
+	if len(got) != len(want) {
+		t.Errorf("键的集合不对(多出来的键 mihomo 可能拒绝整条):\n%s", raw)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %v,期望 %v\n%s", k, got[k], v, raw)
+		}
+	}
+
+	// 整形模式按节点上已生效的那一份。
+	n.SnellV6Mode = "unshaped"
+	entry, _ = EntryFor(snellCred(), n)
+	if p := entry.Proxy("t").(*clashSnellProxy); p.Mode != "unshaped" {
+		t.Errorf("mode = %q,期望 unshaped", p.Mode)
+	}
+}
+
+// 整形模式认不出来时整条不进 Clash —— 判在赋值处,不靠函数返回 nil。
+//
+// 返回 typed nil 的函数会让条目照常进名单、在 YAML 里渲染成 null,而 mihomo 对坏 proxy
+// 是整份配置拒绝。
+func TestMultiUserSnellV6WithBadModeStaysOutOfClash(t *testing.T) {
+	n := snellNode(singbox.SnellVersion6)
+	n.SnellV6Mode = "turbo"
+	entry, err := EntryFor(snellCred(), n)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if entry.Proxy != nil {
-		t.Error("Snell 条目不该有 Clash proxy —— mihomo 发不出 userkey")
+		t.Error("认不出的整形模式进了 Clash —— mihomo 会拒绝整份配置")
 	}
-	if entry.Outbound == nil {
-		t.Fatal("Snell 条目必须有 sing-box 出站,否则它哪种格式都进不去")
+}
+
+// 共享 + v5 的 Clash proxy 与加上 userkey / mode 两项之前逐字节相同:升级之后已经在用的
+// 那一份订阅不变。
+func TestSharedSnellClashProxyBytesUnchanged(t *testing.T) {
+	n := sharedSnellNode()
+	n.SnellV6Mode = "unshaped" // 残留的 v6 列不该跟进 v5 的 proxy
+	entry, err := EntryFor(snellCred(), n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := yaml.Marshal(entry.Proxy("香港01"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "name: 香港01\ntype: snell\nserver: 192.0.2.10\nport: 28443\npsk: " + testSnellPSK + "\nversion: 4\nudp: true\n"
+	if string(raw) != want {
+		t.Errorf("共享 + v5 的 proxy 变了:\n%s\n期望:\n%s", raw, want)
 	}
 }
 
@@ -171,11 +248,11 @@ func sharedSnellNode() Node {
 	return n
 }
 
-// **共享模式是 Snell 进 Clash 的唯一途径。**
+// **共享模式让任何版本的 mihomo 都能用 Snell。**
 //
-// mihomo 的 snell proxy 没有 userkey 那一栏,它写进请求的 client-id
+// mihomo 1.19.35 之前的版本没有 userkey 那一栏,它写进请求的 client-id
 // 长度恒为 0 —— 连多用户入口必然拿到 `snell: bad user key`(真机实测)。
-// 而共享入口没有逐用户凭据,psk 就是全部,那正好是 mihomo 能表达的形状。
+// 而共享入口没有逐用户凭据,psk 就是全部,那正好是它们能表达的形状。
 func TestSharedSnellGetsAClashProxy(t *testing.T) {
 	entry, err := EntryFor(snellCred(), sharedSnellNode())
 	if err != nil {
@@ -202,24 +279,25 @@ func TestSharedSnellGetsAClashProxy(t *testing.T) {
 	}
 }
 
-// 多用户入口绝不能进 Clash。
+// 逐用户 + v5 绝不能进 Clash。
 //
-// 进去的话用户拿到一条 TCP 连得上、握手必然被拒的线路 ——
-// 表现是"这个节点时好时坏",而没有任何一层报错。
-func TestMultiUserSnellStaysOutOfClash(t *testing.T) {
+// mihomo 把 5 当 4 处理,而 4 上写 userkey 是建 proxy 时报错;不写的话 client-id 为空,
+// 用户拿到一条 TCP 连得上、握手必然被拒的线路 —— 表现是"这个节点时好时坏",
+// 而没有任何一层报错。
+func TestMultiUserSnellV5StaysOutOfClash(t *testing.T) {
 	entry, err := EntryFor(snellCred(), snellNode(singbox.SnellVersion5))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if entry.Proxy != nil {
-		t.Error("多用户 Snell 进了 Clash —— mihomo 发不出 userkey,必然握手失败")
+		t.Error("逐用户 + v5 的 Snell 进了 Clash —— mihomo 在 v5 上写不了 userkey,必然握手失败")
 	}
 }
 
 // **共享 + v6 一律不进 Clash,哪怕库里就是这么写的。**
 //
-// mihomo 对 version 6 是【整份配置拒绝】,一条坏 proxy 会让那个用户
-// 订阅里的**全部**节点一起消失。保存时已经拦过一次,这里是第二道 ——
+// 共享模式是给发不出 userkey 的旧版 mihomo 用的,而它们对 version 6 是【整份配置拒绝】,
+// 一条坏 proxy 会让那个用户订阅里的**全部**节点一起消失。保存时已经拦过一次,这里是第二道 ——
 // 判据必须在 Entry.Proxy 的**赋值处**,不能靠函数返回 nil:
 // AssignClashNames 过滤的是"函数是不是 nil",一个返回 typed nil 的函数
 // 会让这条条目照常进名单,然后在 YAML 里渲染成一个 null。

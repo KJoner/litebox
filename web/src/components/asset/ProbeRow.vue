@@ -10,6 +10,8 @@ import {
   probeMuted,
   probeTone,
   probeValue,
+  probeValueShort,
+  probeValueTitle,
   protoChip,
   rateName,
   rateOf,
@@ -82,9 +84,12 @@ const labelTitle = computed(() => {
         :class="{ 'pr__tone--warn': (p.last?.http_status ?? 0) >= 500 }"
         :title="(p.last?.http_status ?? 0) >= 500 ? '取得了响应,但服务返回异常状态(网络是通的)' : '最近一次的 HTTP 状态码'"
       >{{ httpCodeText(p) }}</span>
-      <span class="pr__rtt lb-tabular" :class="`pr__tone--${probeTone(p.state)}`" :title="p.state_text">
-        {{ probeValue(p) }}
-      </span>
+      <span
+        class="pr__rtt lb-tabular lb-ellipsis"
+        :class="`pr__tone--${probeTone(p.state)}`"
+        :title="probeValueTitle(p)"
+        data-testid="probe-row-value"
+      >{{ compact ? probeValueShort(p) : probeValue(p) }}</span>
     </div>
     <ProbeDots :dots="p.dots" :seconds="p.dot_seconds" :metric="p.metric" :muted="probeMuted(p.state)" :dense="compact" />
     <div class="pr__meta lb-tabular">
@@ -113,9 +118,10 @@ const labelTitle = computed(() => {
   gap: var(--sp-1);
   min-width: 0;
 }
+/* 名字至少留几个字的宽度,右边的值放不下时由它截断 —— 反过来的话,一个长结果名会把名字挤成零宽。 */
 .pr__label {
   flex: 1;
-  min-width: 0;
+  min-width: 3.5em;
   font-size: var(--fs-xs);
   color: var(--text2);
 }
@@ -136,7 +142,8 @@ const labelTitle = computed(() => {
   color: var(--text3);
 }
 .pr__rtt {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--text);

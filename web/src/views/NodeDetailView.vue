@@ -1780,7 +1780,9 @@ const needsPortForward = computed(() =>
                         {{
                           i.snell_shared_psk
                             ? 'sing-box 1.14+ / Surge / Clash · mihomo'
-                            : 'sing-box 1.14+ / Surge'
+                            : i.snell_version === 6
+                              ? 'sing-box 1.14+ / Surge / mihomo 1.19.35+'
+                              : 'sing-box 1.14+ / Surge'
                         }}
                         —— 两种模式都不进 URI 订阅
                       </b>

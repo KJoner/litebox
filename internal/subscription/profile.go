@@ -88,7 +88,7 @@ var Placeholders = []Placeholder{
 	{
 		Name: PlaceholderClashSubURL,
 		Description: "该用户的 Clash 原生订阅(?format=clash),proxy-providers 的 url 用它 —— " +
-			"比 sub_url 多出没有分享链接的线路(如共享凭据的 Snell)",
+			"比 sub_url 多出没有分享链接的线路(如 Snell)",
 		Kinds: []Kind{KindClash},
 	},
 	{
@@ -518,7 +518,7 @@ type ProfileContext struct {
 // ClashSubURL 是该用户的 Clash 原生订阅链接,$(clash_sub_url) 展开成它。
 //
 // **它不再是 $(sub_url) 的别名。** 那一条是分享链接的列表,而有些线路压根
-// 没有通用的分享链接(共享凭据的 Snell),在那条路上它们不存在 —— 用
+// 没有通用的分享链接(Snell),在那条路上它们不存在 —— 用
 // proxy-providers 拉它的 Clash 模板就少了那几条,而门户、模板、订阅三处
 // 都不报错,管理员在入口表单上看到的还是「Clash / mihomo 可用」。
 // mihomo 的 http provider 读得了一份完整配置里的 proxies(其余键忽略),

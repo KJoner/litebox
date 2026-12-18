@@ -8,7 +8,7 @@ import (
 
 // $(clash_sub_url) 指向 Clash 原生订阅,$(sub_url) 仍是通用订阅。
 //
-// 前者给 proxy-providers 用。通用订阅是分享链接的列表,共享凭据的 Snell
+// 前者给 proxy-providers 用。通用订阅是分享链接的列表,Snell
 // 这类没有分享链接的线路在那条路上根本不存在 —— 用 provider 拉它的
 // Clash 模板就少了它们,而哪一层都不报错。
 func TestClashSubURLPointsAtClashFormat(t *testing.T) {

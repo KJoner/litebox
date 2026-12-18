@@ -301,6 +301,26 @@ test('出站采集失败:不算丢包、不进失败计数、不进「需要处�
   await expect(page.getByTestId('dashboard-headline')).toContainText('一切正常')
 })
 
+test('最近一次失败时长结果名不挤掉名字:格子里只放括号前那一截,完整说法在悬停', async ({ page, api }) => {
+  // 生产上撞到过:统一延迟超时的结果名「超时(预热或采样没收到响应)」原样塞进半宽一列,名字被挤成零宽。
+  calmish(api).patch('GET /api/dashboard/cards', (d: { outbound: Record<string, unknown>[] }) => {
+    Object.assign(d.outbound[0]!, {
+      metric: 'HTTP_UNIFIED', protocol: 'HTTP', state: 'FAILING', state_text: '最近一次超时(预热或采样没收到响应)',
+      last: { at: '2026-10-17T11:46:06Z', status: 'TIMEOUT', label: '超时(预热或采样没收到响应)', rtt_ms: null, error: '', sent: 1, received: 0 },
+    })
+  })
+  await page.goto('/dashboard')
+  const row = card(page, 'NODE-1').getByTestId('probe-row-11')
+  const name = row.getByTestId('probe-row-name')
+  await expect(name).toHaveText('公共 DNS(演示)')
+  const box = await name.boundingBox()
+  expect(box && box.width > 40).toBeTruthy()
+  const value = row.getByTestId('probe-row-value')
+  await expect(value).toHaveText('超时')
+  await expect(value).toHaveAttribute('title', /超时\(预热或采样没收到响应\)/)
+  await expect(row).toContainText('最近一次超时(预热或采样没收到响应)')
+})
+
 test('入口连通性连续失败:卡片标红、进「需要处理」(预警,不说一切正常)', async ({ page, api }) => {
   calmish(api).patch('GET /api/dashboard/cards', (d: { targets: Record<string, unknown>[] }) => {
     Object.assign(d.targets[0]!, { state: 'DOWN', state_text: '连续 4 次失败', consecutive_failures: 4, alert_state: 'DOWN' })

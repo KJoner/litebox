@@ -4,7 +4,7 @@ import { portalApi, ApiError, type PortalProbeCard, type PortalProbeItem } from 
 import { formatTime } from '@/utils/format'
 import { LbEmptyState, LbInfoTip, LbStatusTag, LbTimeText, LbUsageBar, metaOf, type LbStatusMeta } from '@/components/lb'
 import { regionFlag, uptimeNow, uptimeText } from '@/components/asset/assetModel'
-import { rateName, rateText, rttText } from '@/components/asset/probeView'
+import { rateName, rateText, rttText, shortResultLabel } from '@/components/asset/probeView'
 
 /**
  * 探针。你能用的那几台机器此刻怎么样:CPU / 内存 / 磁盘的使用率,以及管理员挑出来的几个网络检测。
@@ -124,7 +124,12 @@ function tone(p: PortalProbeItem): string {
 
 function valueText(p: PortalProbeItem): string {
   if (p.rtt_ms != null) return rttText(p.rtt_ms)
-  return p.last_label || '—'
+  return p.last_label ? shortResultLabel(p.last_label) : '—'
+}
+
+/** 值那一格的悬停:格子里只放得下短说法时,完整结果名在这里。 */
+function valueTitle(p: PortalProbeItem): string | undefined {
+  return p.rtt_ms == null && p.last_label ? `最近一次:${p.last_label}` : undefined
 }
 
 const DOT_TEXT: Record<string, string> = {
@@ -227,7 +232,11 @@ function rows(c: PortalProbeCard): number {
                   <div v-if="side[i - 1]" class="pp__item" data-testid="portal-probe-item">
                     <div class="pp__line">
                       <span class="pp__label lb-ellipsis" :title="side[i - 1].name">{{ side[i - 1].name }}</span>
-                      <span class="pp__val lb-tabular" :class="`pp__tone--${tone(side[i - 1])}`">{{ valueText(side[i - 1]) }}</span>
+                      <span
+                        class="pp__val lb-tabular lb-ellipsis"
+                        :class="`pp__tone--${tone(side[i - 1])}`"
+                        :title="valueTitle(side[i - 1])"
+                      >{{ valueText(side[i - 1]) }}</span>
                     </div>
                     <div class="pp__dots" role="img" :aria-label="`最近 ${side[i - 1].dots.length} 个时间段的检测结果`">
                       <span
@@ -372,14 +381,16 @@ function rows(c: PortalProbeCard): number {
   gap: var(--sp-1);
   min-width: 0;
 }
+/* 名字至少留几个字的宽度,值放不下时由值截断(与资产卡片的 ProbeRow 同一条规矩)。 */
 .pp__label {
   flex: 1;
-  min-width: 0;
+  min-width: 3.5em;
   font-size: var(--fs-xs);
   color: var(--text2);
 }
 .pp__val {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--text);

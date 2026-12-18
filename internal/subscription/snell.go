@@ -4,29 +4,32 @@ import "github.com/litebox/litebox/internal/singbox"
 
 // Snell 条目(V14)。
 //
-// **URI 恒为空,Proxy 只在共享模式下有。** 两条缺口各有各的原因,
-// 都不是"暂时没做":
+// **URI 恒为空;Proxy 只在「共享 + v5」与「逐用户 + v6」两种形状上有。**
+// 缺口各有各的原因,都不是"暂时没做":
 //
 //	base64 / uri   Snell 没有通用的分享链接,两种模式都一样。
 //	               **不自己造一个** —— 造出来的链接没有任何客户端认识,
 //	               用户导入时要么报错、要么导进一条永远连不上的节点,
 //	               而他会以为是自己的客户端有问题。少一条至少是能被发现的。
 //
-//	clash          mihomo 的 snell proxy **没有 userkey 字段**
-//	               (adapter/outbound/snell.go 里只有 psk),它写进请求的
-//	               client-id 长度恒为 0。所以它连**多用户**入口必然拿到
-//	               `snell: bad user key`(真机实测)。
-//	               而共享模式的入口没有逐用户凭据,psk 就是全部 ——
-//	               那正好是 mihomo 能表达的形状,于是它进得了 Clash。
+//	clash          mihomo 的 snell proxy **只在 version 6 上有 userkey**
+//	               (1.19.35 起,adapter/outbound/snell.go;v6 本身 1.19.34 起)。
+//	               v5 它按 v4 处理,而 v4 上写 userkey 是建 proxy 时报错 ——
+//	               不写的话 client-id 长度为 0,连多用户入口必然拿到
+//	               `snell: bad user key`(V14 真机实测)。所以:
+//	                 共享 + v5   psk 就是全部,任何版本的 mihomo 都能表达;
+//	                 逐用户 + v6 写 version 6 + userkey,要 mihomo ≥ 1.19.35;
+//	                 逐用户 + v5 进不去;共享 + v6 保存时就拦了。
 //
-// 也就是说客户端覆盖面由**入口的模式**决定,而不是协议:
+// 客户端覆盖面因此由**入口的模式与版本**一起决定:
 //
-//	逐用户凭据   sing-box 1.14+ / Surge         有分用户流量、能单独撤销
-//	共享凭据     再加上 Clash / mihomo          没有分用户流量、撤销要换 psk
+//	逐用户凭据 v6   sing-box 1.14+ / Surge / mihomo ≥ 1.19.35   有分用户流量、能单独撤销
+//	逐用户凭据 v5   sing-box 1.14+ / Surge                       同上
+//	共享凭据(v5)  再加上各版本的 Clash / mihomo                没有分用户流量、撤销要换 psk
 //
-// 这张表要写在管理端的入口表单上 —— 不写的话,管理员建完一个多用户
-// Snell 入口,用 Clash 的那些用户会发现自己的节点数比别人少,
-// 而没有任何一层报错。
+// ⚠️ 逐用户 v6 进 Clash 是用户定的「直接下发、不加开关」(2026-12-18):还在用
+// mihomo 1.19.34 之前版本的人,遇到 version 6 会拒绝【整份配置】—— 他订阅里的全部节点
+// 一起消失,不只是这一条。这个代价要写在入口表单上。
 //
 // 与 Mieru 恰好互补:那一个是 Outbound 恒为 nil、Proxy 有;这一个的
 // Outbound 永远有、URI 永远没有。两者一起把「Entry 的三个字段各自回答
@@ -101,36 +104,56 @@ func snellClientOutbound(o OutboundOptions, userKey string, node Node) *snellOut
 
 // clashSnellProxy 是 mihomo 配置里的一个 snell proxy。
 //
-// **只有共享模式的入口才生成它**,而且必须是版本 5。两条都不能省:
+// **只有两种形状生成它**(判据 snellInClash):共享 + v5,与逐用户 + v6。
 //
-//   - 多用户入口生成出来的 proxy 连得上 TCP、握手却必然被拒
-//     (mihomo 发不出 client-id),用户看到的是一条时好时坏的线路;
-//   - 版本 6 更糟 —— mihomo 对它是**整份配置拒绝**
-//     (`Parse config error: proxy N: snell version error: 6`),
-//     那个用户订阅里的**全部**节点会一起消失。
+//   - 逐用户 + v5 生成出来的 proxy 写不了 userkey(mihomo 只在 v6 上认),
+//     连得上 TCP、握手却必然被拒,用户看到的是一条时好时坏的线路;
+//   - 共享 + v6 保存时就拦了(SharedPSKVersion)。
 //
 // 字段名照 mihomo 的写法,写错就是静默忽略或整条 proxy 被拒:
-// obfs 那一组是 `obfs-opts: {mode, host}`(不是 obfs_mode / obfs-mode)。
+// obfs 那一组是 `obfs-opts: {mode, host}`(不是 obfs_mode / obfs-mode),
+// v6 的整形是 `mode`、身份是 `userkey`。新加的两项都是 omitempty ——
+// 共享 + v5 的输出与加它们之前逐字节相同。
 type clashSnellProxy struct {
 	Name    string `yaml:"name"`
 	Type    string `yaml:"type"`
 	Server  string `yaml:"server"`
 	Port    int    `yaml:"port"`
 	PSK     string `yaml:"psk"`
+	UserKey string `yaml:"userkey,omitempty"`
 	Version int    `yaml:"version"`
-	// UDP 在 snell v3 及以上可用,而共享模式固定 v4/v5 那一支。
-	UDP      bool              `yaml:"udp"`
-	TFO      bool              `yaml:"tfo,omitempty"`
+	// UDP 在 snell v3 及以上可用(v6 走 UDP over TCP)。
+	UDP bool `yaml:"udp"`
+	TFO bool `yaml:"tfo,omitempty"`
+	// Mode 只在 v6 上写,而且连默认值也写出来:mihomo 对空 mode 怎么解释没有在文档里说死,
+	// 而 default 是文档列出的取值。写错版本的那一项 mihomo 建 proxy 时直接报错。
+	Mode     string            `yaml:"mode,omitempty"`
 	ObfsOpts map[string]string `yaml:"obfs-opts,omitempty"`
 }
 
-// snellClashProxy 生成 mihomo 配置里的 snell proxy。
+// snellInClash 回答「这个 Snell 入口进不进得了 Clash / mihomo 那一份」。
 //
-// 返回 nil 表示这个条目进不了 Clash —— 调用方(Entry.Proxy 为 nil 或
-// 返回 nil)据此跳过它。宁可让这一条从 Clash 那一份里消失,
+// 判据只此一处,Entry.Proxy 的赋值处与 snellClashProxy 都问它 —— 赋值处必须自己判,
+// 不能靠函数返回 nil(见 entryFor 里那段注释)。
+func snellInClash(node Node) bool {
+	if node.SnellSharedPSK {
+		return node.SnellVersion == singbox.SharedPSKVersion
+	}
+	if node.SnellVersion != singbox.SnellVersion6 {
+		return false
+	}
+	// 整形模式认不出时整条不进(保存时已经校验过,这里是第二道):写一个 mihomo 不认的 mode,
+	// 它拒绝的是整份配置。
+	_, err := singbox.ParseSnellV6Mode(node.SnellV6Mode)
+	return err == nil
+}
+
+// snellClashProxy 生成 mihomo 配置里的 snell proxy。userKey 只在逐用户入口上用。
+//
+// 返回 nil 表示这个条目进不了 Clash。宁可让这一条从 Clash 那一份里消失,
 // 也不能产出一条会让 mihomo 拒绝整份配置的 proxy。
-func snellClashProxy(name string, node Node) *clashSnellProxy {
-	if !node.SnellSharedPSK || node.SnellVersion != singbox.SharedPSKVersion {
+func snellClashProxy(name, userKey string, node Node) *clashSnellProxy {
+	if !snellInClash(node) {
 		return nil
 	}
 	p := &clashSnellProxy{
@@ -145,6 +168,17 @@ func snellClashProxy(name string, node Node) *clashSnellProxy {
 		Version: singbox.SnellClientVersion(node.SnellVersion),
 		UDP:     true,
 		TFO:     node.TCPFastOpen,
+	}
+	if node.SnellVersion == singbox.SnellVersion6 {
+		// 逐用户 v6:userkey 就是身份,与 sing-box 出站里那一份同一个来源。
+		// v6 没有 obfs(mihomo 对 v6 的 http / tls 混淆直接报错),整形模式按节点上已生效的那一份。
+		p.UserKey = userKey
+		mode, err := singbox.ParseSnellV6Mode(node.SnellV6Mode)
+		if err != nil {
+			return nil
+		}
+		p.Mode = string(mode)
+		return p
 	}
 	if mode, err := singbox.ParseSnellObfsMode(node.SnellObfsMode); err == nil &&
 		mode != singbox.SnellObfsNone {

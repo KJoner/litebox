@@ -779,8 +779,8 @@ export interface NodeInbound {
   /**
    * 为真时这个入口**不下发逐用户凭据**,所有人共用 psk。
    *
-   * 唯一的理由是让 Clash / mihomo 能用 —— 它们的 snell proxy 没有
-   * userkey 那一栏。代价:没有分用户流量、撤销一个人要换 psk
+   * 理由是让发不出 userkey 的客户端(1.19.35 之前的 mihomo)也能用;认得 v6 的 mihomo
+   * 用逐用户 + v6 就行。代价:没有分用户流量、撤销一个人要换 psk
    * (所有人一起断)、用户额度对它不生效。强制版本 5。
    */
   snell_shared_psk: boolean

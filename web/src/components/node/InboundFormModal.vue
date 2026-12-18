@@ -669,8 +669,8 @@ async function saveExisting(entryID: number) {
             v6 用流量整形取代了 v5 的混淆,是这个协议现在的形态。改版本要重新部署这台机器。
             <template v-if="form.snell_shared_psk">
               <br />
-              <b>共享凭据下只能用 v5</b> —— mihomo 对 v6 是<b>整份配置拒绝</b>,
-              而共享凭据唯一的理由就是让它能用。
+              <b>共享凭据下只能用 v5</b> —— 共享凭据是给发不出 userkey 的旧版 Clash / mihomo 用的,
+              而它们对 v6 是<b>整份配置拒绝</b>。认得 v6 的 mihomo(≥ 1.19.35)直接用逐用户凭据就行。
             </template>
           </div>
         </a-form-item>
@@ -682,8 +682,8 @@ async function saveExisting(entryID: number) {
             <a-radio-button :value="true">共享凭据</a-radio-button>
           </a-radio-group>
           <div v-if="form.snell_shared_psk" class="ifm__warn">
-            所有人共用这个入口的一把 psk。换来的是 <b>Clash / mihomo 能用它</b>,
-            代价有三条:<br />
+            所有人共用这个入口的一把 psk。换来的是<b>各版本的 Clash / mihomo 都能用它</b>
+            (包括 1.19.35 之前、没有 userkey 那一栏的),代价有三条:<br />
             · <b>没有分用户流量</b> —— 这个入口的流量只记在机器头上,
             分不到任何一个人;用户额度对它不生效。<br />
             · <b>撤销一个人 = 换掉这个入口的 psk = 所有人一起断</b>。
@@ -693,7 +693,12 @@ async function saveExisting(entryID: number) {
           </div>
           <div v-else class="ifm__hint">
             每人一把 userkey:分用户计流量、能单独撤销、额度照常生效。
-            代价是 <b>Clash / mihomo 用不了</b> —— 它们的 snell 配置里没有那一栏。
+            <template v-if="form.snell_version === 6">
+              Clash / mihomo 要 <b>1.19.35 及以上</b>才能用 —— 从那一版起它的 snell 配置里才有 userkey 那一栏。
+            </template>
+            <template v-else>
+              代价是 <b>Clash / mihomo 用不了</b> —— 它只在 v6 上有 userkey 那一栏。
+            </template>
           </div>
         </a-form-item>
         <a-form-item v-if="form.snell_version === 5" label="混淆">
@@ -725,13 +730,22 @@ async function saveExisting(entryID: number) {
         <a-form-item label="哪些客户端用得上">
           <div class="ifm__hint">
             <template v-if="form.snell_shared_psk">
-              <b>sing-box 1.14+、Surge,以及 Clash / mihomo。</b>
+              <b>sing-box 1.14+、Surge,以及各版本的 Clash / mihomo。</b>
+            </template>
+            <template v-else-if="form.snell_version === 6">
+              <b>sing-box 1.14+、Surge,以及 mihomo 1.19.35+。</b>
+              Clash 订阅里这一条写成 version 6 + userkey。<br />
+              <span class="ifm__warn-text">
+                1.19.35 之前的 mihomo 用不了这一条,其中 1.19.34 之前的版本遇到 v6 会<b>拒绝整份 Clash 订阅</b> ——
+                那个用户的全部节点一起消失,不只是这一条。上线前先让用 Clash 订阅的人升级客户端;
+                小火箭(走的也是 Clash 订阅)认不认 v6 没有验证过。
+              </span>
             </template>
             <template v-else>
               <b>只有 sing-box 1.14+ 与 Surge。</b>
               用 Clash / mihomo 的用户<b>看不到这个入口</b>,而没有任何一层报错 ——
-              他们只会发现自己的节点数比别人少。要让他们也能用,把上面的凭据模式
-              改成「共享凭据」。
+              他们只会发现自己的节点数比别人少。要让他们也能用,把版本改成 v6
+              (要求 mihomo 1.19.35+),或把凭据模式改成「共享凭据」。
             </template>
             <br />
             两种模式下它都<b>不会出现</b>在 base64 / URI 两种订阅里 ——
@@ -917,6 +931,9 @@ async function saveExisting(entryID: number) {
   font-size: var(--fs-xs);
   line-height: 1.6;
   color: var(--bad);
+}
+.ifm__warn-text {
+  color: var(--warn);
 }
 
 /* 混淆 Host 跟在下拉框后面同一行。 */

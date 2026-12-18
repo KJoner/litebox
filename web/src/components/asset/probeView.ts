@@ -75,6 +75,30 @@ export function probeValue(p: ProbeSummary): string {
   return l.label
 }
 
+/**
+ * 结果名的短说法:括号里是解释(「超时(预热或采样没收到响应)」「全部丢包(ping 不通)」),卡片上半宽的一列
+ * 放不下 —— 原样塞进去会把左边的名字挤成零宽,看起来像被提示挡住了。只留括号前那一截,完整说法进悬停。
+ * 以括号开头的(没有可留的前半截)原样返回。
+ */
+export function shortResultLabel(label: string): string {
+  const i = label.search(/[(（]/)
+  return i > 0 ? label.slice(0, i).trim() : label
+}
+
+/** 卡片上那一格的值:与 probeValue 相同,只是结果名用短说法。 */
+export function probeValueShort(p: ProbeSummary): string {
+  const v = probeValue(p)
+  return p.last && v === p.last.label ? shortResultLabel(v) : v
+}
+
+/** 值那一格的悬停说明:最近一次没测出数字时先写完整的结果名(格子里可能只有短说法),再写状态。 */
+export function probeValueTitle(p: ProbeSummary): string {
+  const l = p.last
+  const full = l && probeValue(p) === l.label ? l.label : ''
+  if (!full || p.state_text.includes(full)) return p.state_text
+  return `最近一次:${full}\n${p.state_text}`
+}
+
 /** HTTP 最近一次的状态码(没取得响应、或不是 HTTP 序列时为空串)。 */
 export function httpCodeText(p: { metric: ProbeMetric; last?: { http_status?: number } | null }): string {
   const code = p.last?.http_status

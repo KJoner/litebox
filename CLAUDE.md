@@ -1560,7 +1560,8 @@ IPv6 从「机器填了地址就无条件给每个入口加一条」变成「入
   mihomo 的 http provider 读得了一份完整配置里的 `proxies`(其余键忽略),所以现有模板
   一个字不用改。**代价是两条路不等价**:这一侧的 proxy 按字段重建、不透传上游的 `raw_uri`,
   翻不成 mihomo proxy 的外部代理(认不出的混淆插件之类)会从 provider 里退出;
-  逐用户凭据的 Snell 两条路上都没有。想要原来那条路的模板改用 `$(sub_url)`。
+  逐用户凭据的 Snell 在 `$(sub_url)` 那条路上没有,v23.9 起逐用户 + v6 的进得了这一侧(见那一节)。
+  想要原来那条路的模板改用 `$(sub_url)`。
   URL 由 `ProfileContext.ClashSubURL()` 从 `SubURL` 派生,不另存一个字段 ——
   ProfileContext 有好几处构造,分开存的话迟早有一处忘了填,provider 的 url 就成了空串;
 
@@ -2034,16 +2035,18 @@ Snell 是第四种落地协议、第三种 sing-box 入站(`node_inbounds.protoc
   用户丢的不是一个节点,是全部节点,而管理员在面板上看到的是"版本 5"。
   拨测那一侧写错时报出来的是"探测客户端未能监听端口",完全看不出原因;
 
-* **客户端覆盖面由【入口的凭据模式】决定,不是由协议决定**(V14.1):
+* **客户端覆盖面由【入口的凭据模式与版本】决定,不是由协议决定**(V14.1,v23.9 改):
 
   | 模式 | 能用的客户端 | 代价 |
   |---|---|---|
-  | 逐用户凭据(默认) | sing-box 1.14+ / Surge | Clash / mihomo 用不了 |
-  | 共享凭据 | 再加上 Clash / mihomo | 没有分用户流量、撤销要换 psk |
+  | 逐用户凭据 v6(默认) | sing-box 1.14+ / Surge / mihomo ≥ 1.19.35 | 旧版 mihomo 拒绝整份 Clash 订阅 |
+  | 逐用户凭据 v5 | sing-box 1.14+ / Surge | Clash / mihomo 用不了 |
+  | 共享凭据(v5) | 再加上各版本的 Clash / mihomo | 没有分用户流量、撤销要换 psk |
 
-  mihomo 的 snell proxy **没有 userkey 字段**(`adapter/outbound/snell.go`
-  里只有 psk),它写进请求的 client-id 长度恒为 0 —— 所以它连**多用户**入站
-  必然拿到 `snell: bad user key`(真机实测)。共享模式见下面单独那一节。
+  V14 时 mihomo 的 snell proxy **没有 userkey 字段**,它写进请求的 client-id 长度恒为 0 ——
+  所以它连**多用户**入站必然拿到 `snell: bad user key`(真机实测)。mihomo 1.19.35 起在 **v6 上**
+  有了 `userkey`(v5 它按 v4 处理,v4 上写 userkey 是建 proxy 时报错),见「Snell v6 进 Clash 订阅约束(v23.9)」。
+  共享模式见下面单独那一节。
 
   **`Entry.URI` 两种模式下都为空。** **不自己造一个 `snell://`**:
   造出来的链接没有任何客户端认识,用户导入时要么报错、要么导进一条永远
@@ -2147,6 +2150,8 @@ Snell 是第四种落地协议、第三种 sing-box 入站(`node_inbounds.protoc
 **加它的理由只有一条,而且是被客户端逼出来的**:mihomo 的 snell proxy
 没有用户凭据那一栏,发不出 client-id,所以它连多用户入站必然失败。
 要让 Clash / mihomo 那一支用上 Snell,就只能不下发 users。
+(v23.9:mihomo 1.19.35 起在 v6 上有了 userkey,逐用户 + v6 直接进 Clash 订阅;共享模式现在照顾的是
+1.19.35 之前的 mihomo 与别的发不出 userkey 的客户端,所以仍然强制 v5。)
 
 * **它把"静默"变成"显式",而不是放宽 `ErrSnellNoUsers`。**
   那一条一个字都没改:多用户模式下 users 渲染成空列表仍然硬拦。
@@ -2155,13 +2160,14 @@ Snell 是第四种落地协议、第三种 sing-box 入站(`node_inbounds.protoc
 
 * **共享模式强制版本 5,而且是【拒绝】不是悄悄改。**
   悄悄改的话,管理员选了 v6、保存成功、详情里显示 v5,他会以为面板坏了。
-  而这个组合本身没有好处:mihomo 只支持 v1~v5(v5 内部按 v4 处理),
+  而这个组合本身没有好处:1.19.34 之前的 mihomo 只支持 v1~v5(v5 内部按 v4 处理),
   对 `version: 6` 是**整份配置拒绝**——
   `Parse config error: proxy N: snell version error: 6`,那个用户订阅里的
-  **全部**节点会一起消失。所以"共享 + v6"既拿不到分用户流量、
-  也用不了 mihomo;
+  **全部**节点会一起消失(本机 mihomo 1.19.33 复现过,2026-12-18)。认得 v6 的 mihomo
+  也认得 userkey,直接用逐用户 + v6 就行。所以"共享 + v6"既拿不到分用户流量、
+  也照顾不到旧版 mihomo;
 
-* **`Entry.Proxy` 的两个条件必须判在【赋值处】,不能靠函数返回 nil。**
+* **`Entry.Proxy` 的条件必须判在【赋值处】,不能靠函数返回 nil**(v23.9 起判据是 `snellInClash`)。
   `AssignClashNames` 过滤的是「`Proxy` 这个**函数**是不是 nil」,
   不是它的返回值 —— 一个返回 typed nil 的函数会让这条条目照常进名单,
   然后在 YAML 里渲染成一个 `null`,而 mihomo 对坏 proxy 是整份配置拒绝。
@@ -4070,6 +4076,29 @@ TCP 三次握手在宿主机上就完成了,上游那条连接要到第一个请
   合并的那一条不带去重键(Bark 不折叠它),逐条的日志照写;
 * 推送事件带 `Subject`(节点名),汇总按它分组;界面上三个设置在「监控与推送」里,网络探测那一节不再有免打扰输入框。
 
+## Snell v6 进 Clash 订阅约束(v23.9)
+
+没有迁移。mihomo 1.19.34 起支持 Snell v6,1.19.35(2026-12-12 正式版)起在 v6 上有 `userkey`
+(`adapter/outbound/snell.go` 的 `proxy:"userkey,omitempty"`,作为请求里的 client-id 发出去)。
+于是**逐用户凭据 + v6** 的 Snell 入口第一次能进 `?format=clash` 与 `$(clash_proxies)`。
+
+* **进 Clash 的只有两种形状,判据只在 `subscription.snellInClash`**:共享 + v5(psk 就是全部,写 version 4,
+  与原来逐字节相同)、逐用户 + v6(写 `version: 6` + `userkey` + `mode`)。逐用户 + v5 进不去 ——
+  mihomo 把 5 当 4,而 4 上写 userkey 是建 proxy 时报错,不写的话 client-id 为空、握手必然被拒。
+  共享 + v6 保存时就拦了。**判在 `Entry.Proxy` 的赋值处**(V14.1 那条),整形模式认不出时也不进;
+* **v6 的 `mode` 连默认值也写**(`mode: default`):mihomo 对空 mode 怎么解释文档没说死,`default` 是文档列出的取值。
+  v6 没有 obfs —— mihomo 对 v6 的 http / tls 混淆直接报错,从 v5 切过来残留的混淆列一个字都不带;
+  userkey 与 sing-box 出站里那一份同一个来源(用户的 Snell 凭据);
+* **用户定的是「直接下发、不加开关」(2026-12-18)**:升级之后已有的逐用户 v6 Snell 入口立刻出现在 Clash 订阅里。
+  **代价:1.19.34 之前的 mihomo 遇到 `version: 6` 拒绝整份配置**(本机 mihomo 1.19.33 实测:`proxy 0: snell version error: 6`),
+  那个用户订阅里的全部节点一起消失,不只是这一条;小火箭也走 Clash 订阅,认不认 v6 没有验证过。
+  入口表单「哪些客户端用得上」与详情页把这条写出来,能力矩阵的备注同样写;
+* **共享凭据仍然强制 v5**:它现在照顾的是 1.19.35 之前的 mihomo 与别的发不出 userkey 的客户端,而那些客户端不认 v6;
+  认得 v6 的 mihomo 也认得 userkey,直接用逐用户 + v6;
+* **没有在 mihomo 1.19.35 上真连过**:证据表里逐用户 v6 的 Clash 那一格仍是「写得出来」。字段名照 mihomo 的源码与文档写,
+  键的集合由 `TestMultiUserSnellV6ReachesClashWithUserKey` 钉着;共享 + v5 的输出由
+  `TestSharedSnellClashProxyBytesUnchanged` 钉着逐字节不变。
+
 ## 工程约束
 
 * 不假设 VLESS 用户可动态热更新,用户变化必须通过配置生成和安全重启生效;
@@ -5037,5 +5066,14 @@ v23.8 推送免打扰、重复提醒与恢复确认(分支 feat/notify-quiet-hou
 * 真机:测试主控 + 本机假 Bark,对 djj-ph:免打扰里巡检的「连不上」与「已恢复」被压下、探测只记状态不推,时段一结束 30 秒内
   发出一条汇总,探测补推一条合并的「(2 个目标)」;目标恢复后稳定 1 分钟才推「已恢复」;恢复后 1 分钟内又失败,两条都没推;
   「发送测试」在免打扰里照常送达。重复提醒(最短 30 分钟)只有单元测试
+
+v23.9 Snell v6 进 Clash 订阅 + 探针行名字被挤掉(约束见上面「Snell v6 进 Clash 订阅约束(v23.9)」,没有迁移):
+
+* 逐用户 + v6 的 Snell 进 `?format=clash`(version 6 + userkey + mode)、入口表单与详情页的客户端说明、能力矩阵备注 —— 已完成;
+* 资产卡片与门户探针:最近一次失败时结果名只在格子里留括号前那一截(完整说法进悬停),名字至少留 3.5em,
+  值放不下时由值截断 —— 原来统一延迟超时的长结果名会把名字挤成零宽;
+* 测试:subscription / singbox / node / httpapi 在 SQLite 上通过;Playwright 全部 232 个通过(新增 2 个);
+  本机 mihomo 1.19.33 解析面板生成的配置,v6 那一条让整份配置失败(印证了代价)。
+  **没有在 mihomo 1.19.35 上真连过**(下载新版 mihomo 被自动模式拦下,等用户决定)
 
 未完成当前阶段前,不要提前开发后续阶段的功能。

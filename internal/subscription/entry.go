@@ -89,7 +89,7 @@ type Node struct {
 	SnellV6Mode   string
 	// SnellSharedPSK 取节点上【已经生效】的那一份。为真时这个入口没有
 	// 逐用户凭据,psk 就是全部 —— 客户端配置里不写 userkey,
-	// 而 Clash / mihomo 也因此终于能用它。
+	// 而发不出 userkey 的客户端(1.19.35 之前的 mihomo)也因此能用它。
 	SnellSharedPSK bool
 
 	// Egress 非 nil 表示这是多出口入口(v23.5)上一个出口的条目:凭据由用户的基础凭据按
@@ -115,7 +115,7 @@ type Entry struct {
 	// 有问题,而少一条至少是能被发现的。
 	//
 	// 三个字段各自回答"这个条目在这种格式里长什么样",取值范围互不覆盖:
-	// Mieru 是 Outbound 为 nil,Snell 是 URI 与 Proxy 都为空。
+	// Mieru 是 Outbound 为 nil,Snell 是 URI 为空、Proxy 只在部分形状下有(snellInClash)。
 	URI string
 	// Outbound 生成 sing-box 客户端配置里的出站;为 nil 表示这个条目
 	// 无法表达成 sing-box 出站(将来的外部代理可能用不认识的协议),
@@ -191,11 +191,10 @@ func entryFor(cred Credentials, node Node) (Entry, error) {
 		// 照常进名单,然后在 YAML 里渲染成一个 `null`,而 mihomo 对
 		// 坏 proxy 是**整份配置拒绝**:那个用户订阅里的全部节点一起消失。
 		//
-		// 条件一:共享模式。mihomo 发不出 client-id,连多用户入口必然
-		// 拿到 `snell: bad user key`。
-		// 条件二:版本 5。mihomo 对 version 6 直接拒绝整份配置。
-		if node.SnellSharedPSK && node.SnellVersion == singbox.SharedPSKVersion {
-			entry.Proxy = func(name string) any { return snellClashProxy(name, node) }
+		// 进得去的只有两种形状(判据 snellInClash):共享 + v5(psk 就是全部),
+		// 逐用户 + v6(mihomo ≥ 1.19.35 才有 userkey 那一栏,v5 上它写不了)。
+		if snellInClash(node) {
+			entry.Proxy = func(name string) any { return snellClashProxy(name, cred.SnellUserKey, node) }
 		}
 		return entry, nil
 	case singbox.ProtocolShadowsocks:

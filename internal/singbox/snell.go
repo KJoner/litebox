@@ -34,9 +34,9 @@ const (
 	// DefaultSnellVersion 是新建 Snell 入站的默认版本。
 	//
 	// 取 6 而不是 5:v6 用流量整形(mode)取代了 v5 的 HTTP 混淆,
-	// 那是这个协议现在的形态;而两者的客户端支持范围完全一样
-	// (多用户本来就把客户端限定在 sing-box 1.14+ 与 Surge 上,
-	// 两者都认 v6)。选 5 唯一的理由是要用 obfs,那由管理员显式决定。
+	// 那是这个协议现在的形态;而且逐用户凭据下 v6 的客户端覆盖面更大 ——
+	// mihomo 从 1.19.35 起在 v6 上有 userkey 那一栏,v5 上没有(它把 5 当 4 处理,
+	// 4 上写 userkey 直接报错)。选 5 的理由只剩要用 obfs,那由管理员显式决定。
 	DefaultSnellVersion = SnellVersion6
 )
 
@@ -62,10 +62,11 @@ const (
 
 // SharedPSKVersion 是共享凭据模式唯一允许的版本。
 //
-// 共享模式的**唯一理由**是让 mihomo 能用,而 mihomo 只支持 snell v1~v5
-// (v5 内部按 v4 处理),对 version 6 是【整份配置拒绝】——
+// 共享模式的理由是让发不出 userkey 的客户端也能用:mihomo 1.19.35 之前的版本
+// 只支持 snell v1~v5(v5 内部按 v4 处理),对 version 6 是【整份配置拒绝】——
 // `Parse config error: proxy 1: snell version error: 6`,那个用户订阅里的
-// 全部节点会一起消失。所以"共享 + v6"是一个只有代价没有好处的组合。
+// 全部节点会一起消失。认得 v6 的 mihomo(≥ 1.19.35)也认得 userkey,直接用逐用户凭据 + v6
+// 就行,所以"共享 + v6"仍然是一个只有代价没有好处的组合。
 const SharedPSKVersion = SnellVersion5
 
 var (

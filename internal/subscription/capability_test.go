@@ -31,4 +31,8 @@ func TestCapabilityMatrixIsComputed(t *testing.T) {
 	if by["SNELL_SHARED"].Columns["metering"].OK {
 		t.Fatal("共享 Snell 没有分用户流量")
 	}
+	// 逐用户 v6 进得了 Clash(mihomo ≥ 1.19.35 认 userkey),共享 v5 一直进得了。
+	if !by["SNELL"].Columns["clash"].OK || !by["SNELL_SHARED"].Columns["clash"].OK {
+		t.Fatalf("Snell 的 Clash 列 = %+v / %+v", by["SNELL"].Columns["clash"], by["SNELL_SHARED"].Columns["clash"])
+	}
 }
