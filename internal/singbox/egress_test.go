@@ -329,9 +329,12 @@ func TestDiffAddingEgressIsNotCredentialReset(t *testing.T) {
 
 func TestMultiEgressValidation(t *testing.T) {
 	bad := map[string]func(*NodeParams){
-		"Snell 不能多出口": func(p *NodeParams) { p.Inbounds[0].Protocol = ProtocolSnell },
-		"没有种子":        func(p *NodeParams) { p.Inbounds[0].Egresses[0].Seed = "" },
-		"出口 id 重复":    func(p *NodeParams) { p.Inbounds[0].Egresses[1].ID = 3 },
+		"共享凭据的 Snell 不能多出口": func(p *NodeParams) {
+			in := &p.Inbounds[0]
+			in.Protocol, in.SnellVersion, in.SnellPSK, in.SnellSharedPSK = ProtocolSnell, SnellVersion5, testSnellPSKV5, true
+		},
+		"没有种子":     func(p *NodeParams) { p.Inbounds[0].Egresses[0].Seed = "" },
+		"出口 id 重复": func(p *NodeParams) { p.Inbounds[0].Egresses[1].ID = 3 },
 		"多出口又有固定链式": func(p *NodeParams) {
 			p.Inbounds[0].Chain = &ChainOutbound{Protocol: ProtocolShadowsocks}
 		},

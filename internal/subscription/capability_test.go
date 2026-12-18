@@ -22,8 +22,8 @@ func TestCapabilityMatrixIsComputed(t *testing.T) {
 	if !tj["chain_landing"].OK || !tj["multi_egress"].OK {
 		t.Fatalf("Trojan 从 v24 起能当链式落地、能开多出口:%+v / %+v", tj["chain_landing"], tj["multi_egress"])
 	}
-	if by["SNELL_SHARED"].Columns["multi_egress"].OK {
-		t.Fatal("共享凭据的 Snell 没有逐用户身份,不能开多出口")
+	if !by["SNELL"].Columns["multi_egress"].OK || by["SNELL_SHARED"].Columns["multi_egress"].OK {
+		t.Fatal("逐用户凭据的 Snell 能开多出口,共享凭据的不能(没有逐用户身份)")
 	}
 	if by["EXT_HYSTERIA2"].Columns["outbound"].OK {
 		t.Fatal("节点上的精简 sing-box 拨不动 QUIC")

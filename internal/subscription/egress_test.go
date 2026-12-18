@@ -255,3 +255,48 @@ func TestTrojanMultiEgressSubscription(t *testing.T) {
 		}
 	}
 }
+
+// 逐用户凭据的 Snell 开多出口(v24 S4):把 VLESS 那个入口改成 Snell。sing-box 那一份每个出口一条、userkey 是派生的;
+// Clash 那一份只收 v6(mihomo 在 v5 上没有 userkey),v5 时 Snell 条目整个不进 Clash。
+func TestSnellMultiEgressSubscription(t *testing.T) {
+	for _, v := range []int{singbox.SnellVersion6, singbox.SnellVersion5} {
+		env := newMultiEnv(t)
+		psk, err := singbox.GenerateSnellKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.db.Exec(`UPDATE node_inbounds SET protocol = 'SNELL', deployed_protocol = 'SNELL',
+			snell_version = ?, deployed_snell_version = ?, snell_psk_encrypted = ? WHERE id = ?`,
+			v, v, env.encrypt(t, psk), env.vless); err != nil {
+			t.Fatal(err)
+		}
+		want, err := singbox.DeriveEgressUser(singbox.User{Code: env.user.UserCode, SnellUserKey: env.user.SnellPassword},
+			singbox.ProtocolSnell, env.vless, fmt.Sprintf("seed-%d-0", env.vless))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb, err := env.svc.Build(t.Context(), env.user.SubToken, FormatSingBox)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := string(sb.Body)
+		if sb.NodeCount != 26 || !strings.Contains(body, want.SnellUserKey) || strings.Contains(body, env.user.SnellPassword) {
+			t.Fatalf("v%d sing-box:节点数 %d,应带派生 userkey、不带基础 userkey", v, sb.NodeCount)
+		}
+		cl, err := env.svc.Build(t.Context(), env.user.SubToken, FormatClash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snellInClash := strings.Count(string(cl.Body), "type: snell")
+		switch v {
+		case singbox.SnellVersion6:
+			if snellInClash != 13 || !strings.Contains(string(cl.Body), "userkey: "+want.SnellUserKey) {
+				t.Fatalf("v6 Clash:snell 条目 %d,应为 13 且带派生 userkey", snellInClash)
+			}
+		default:
+			if snellInClash != 0 || strings.Count(string(cl.Body), "type: ss") != 13 {
+				t.Fatalf("v5 不进 Clash:snell 条目 %d", snellInClash)
+			}
+		}
+	}
+}

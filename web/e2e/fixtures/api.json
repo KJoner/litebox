@@ -841,7 +841,7 @@
             {
               "value": "SNELL",
               "label": "Snell",
-              "multi_egress": false,
+              "multi_egress": true,
               "chain_landable": false,
               "reality": false,
               "credential": "SNELL_KEY"
@@ -977,7 +977,7 @@
             {
               "value": "SNELL",
               "label": "Snell",
-              "multi_egress": false,
+              "multi_egress": true,
               "chain_landable": false,
               "reality": false,
               "credential": "SNELL_KEY"
@@ -2861,7 +2861,7 @@
         {
           "value": "SNELL",
           "label": "Snell",
-          "multi_egress": false,
+          "multi_egress": true,
           "chain_landable": false,
           "reality": false,
           "credential": "SNELL_KEY"
@@ -3701,7 +3701,7 @@
         {
           "value": "SNELL",
           "label": "Snell",
-          "multi_egress": false,
+          "multi_egress": true,
           "chain_landable": false,
           "reality": false,
           "credential": "SNELL_KEY"

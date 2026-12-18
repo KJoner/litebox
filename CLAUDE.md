@@ -4129,6 +4129,12 @@ TCP 三次握手在宿主机上就完成了,上游那条连接要到第一个请
   能当链式落地与多出口目标(发起方的出站由 `ClientOutbound` 拼成 trojan + REALITY,链路凭据复用 chain UUID)。
   落地这一侧不需要任何新代码 —— 入站渲染、链路凭据投放、按出口派生原来就是按凭据种类走的,只差能力表里那两个开关。
   已有的单出口 Trojan 入口配置逐字节不变(多出口与链式只在管理员显式打开时才进配置);
+* **逐用户凭据的 Snell(v5 与 v6)能开多出口(S4),共享 psk 的不能**:出口凭据是派生的 userkey(32 字节 base64url,
+  与 `GenerateSnellKey` 同形状),sing-box 的 snell 入站按 users[].name 设 metadata.User(TCP / UDP 两条路径都设),
+  auth_user 分得开 —— 先在本机真实二进制上验过不同 userkey 分到不同出口,才打开能力表的开关。
+  订阅:sing-box 那一份每个出口一条(带派生 userkey);Clash 那一份只收 v6(mihomo 在 v5 上没有 userkey,
+  判据仍是 `snellInClash`),v5 的多出口条目整个不进 Clash。**Snell 仍不能当链式落地**:链路凭据(chain_xxxxxx)
+  只有 UUID 与 SS 密钥两份,拿 UUID 现编一个 userkey 等于加一种没人管的派生;经转发的拨测也仍然跳过;
 * **能力矩阵里「能不能」与「验没验过」分开**:能不能由能力表现算,验没验过是登记的证据(`realChain` / `realMulti`)——
   本机真实二进制实测不算真机,新打开的能力在真机验过之前显示「未实测」。
 
@@ -5127,5 +5133,7 @@ v24 协议扩展与多出口通用化(分支 feat/protocol-expansion,需求是�
   Trojan 落地的单元测试;外部 Trojan + REALITY 的链接与 JSON 导入翻成节点出站与 Clash proxy;本机真实二进制:
   Trojan 多出口逐出口取回对应身份、基础凭据被拒,VLESS 入口链到 Trojan 单出口 / 多出口落地取回落地出口的身份、
   落地链路计数器有流量)。**没有在真机上验过**
+* S4 Snell 多出口 —— 已完成(本机真实二进制先验 v5 / v6 逐用户 userkey 分到不同出口,再打开能力表;渲染派生一致、
+  共享 psk 被拦并写原因、订阅 sing-box 每出口一条、Clash 只收 v6)。mihomo 1.19.35 真连与真机出口 IP 见下面的真机记录
 
 未完成当前阶段前,不要提前开发后续阶段的功能。

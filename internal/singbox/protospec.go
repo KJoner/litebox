@@ -126,10 +126,12 @@ var protocolCaps = map[Protocol]Capabilities{
 		Label: "Shadowsocks", Credential: CredentialSSKey, MultiEgress: true, ChainLandable: true,
 	},
 	ProtocolSnell: {
-		// 链式落地这一版不开:发起方要拼 snell 出站,而链路凭据里没有 Snell 那一份(要另一列或另一套派生),
-		// 需求里也没有。逐用户凭据的 Snell 能开多出口(sing-box 的 snell 入站按 users[].name 设 metadata.User),
-		// 共享 psk 的不能,见 MultiEgressBlock。
-		Label: "Snell", Credential: CredentialSnellKey, MultiEgress: false, ChainLandable: false,
+		// 逐用户凭据的 Snell(v5 与 v6)能开多出口(v24 S4):sing-box 的 snell 入站按 users[].name 设 metadata.User,
+		// TCP 与 UDP 两条路径都设,auth_user 认得出来 —— 本机真实二进制实测过不同 userkey 分到不同出口。
+		// 共享 psk 的不能(没有逐用户身份),见 MultiEgressBlock。
+		// 链式落地这一版不开:链路凭据里没有 Snell 那一份(chain_xxxxxx 只有 UUID 与 SS 密钥),
+		// 拿 UUID 现编一个 userkey 等于给链路凭据加一种没人管的派生,需求里也没有。
+		Label: "Snell", Credential: CredentialSnellKey, MultiEgress: true, ChainLandable: false,
 		MinVersion: snellMinVersion,
 	},
 	ProtocolTrojan: {

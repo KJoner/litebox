@@ -65,16 +65,18 @@ test('出口列表:切到多出口、加直连与外部代理,保存发出整组
   await expect(page.getByText(/下发这台机器的 sing-box 之后生效/)).toBeVisible()
 })
 
-test('出口设置:不支持多出口的协议禁用「多出口」并说明原因', async ({ page, api }) => {
+test('出口设置:共享凭据的 Snell 入口禁用「多出口」并说明原因', async ({ page, api }) => {
   adminOnly(api)
   mockEntryForm(api)
-  api.patch('GET /api/nodes/1', (n: { inbounds: { protocol: string }[] }) => {
+  api.patch('GET /api/nodes/1', (n: { inbounds: { protocol: string; snell_shared_psk?: boolean; snell_version?: number }[] }) => {
     n.inbounds[0].protocol = 'SNELL'
+    n.inbounds[0].snell_shared_psk = true
+    n.inbounds[0].snell_version = 5
   })
   await page.goto('/nodes/1/entries')
   await page.getByRole('button', { name: '出口', exact: true }).first().click()
   const dialog = page.getByRole('dialog').filter({ hasText: '编辑入口「上海-alpha」' })
-  await expect(dialog.getByText(/多出口不可用:Snell 入口不支持多出口/)).toBeVisible()
+  await expect(dialog.getByText(/多出口不可用:共享凭据的 Snell 入口没有逐用户身份/)).toBeVisible()
   await expect(dialog.locator('input[value="MULTI"]')).toBeDisabled()
   expect(api.mutations()).toHaveLength(0)
 })

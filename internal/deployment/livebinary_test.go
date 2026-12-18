@@ -645,6 +645,12 @@ func TestLiveBinaryProtocols(t *testing.T) {
 	legacyExpect := r.withEgresses(&legacyMulti, 90, "hkt")
 	trojanMulti, trojanMultiPub := r.realityInbound(10, singbox.ProtocolTrojan, users)
 	trojanExpect := r.withEgresses(&trojanMulti, 100, "hkt", "hinet")
+	// Snell 逐用户凭据(v5 与 v6)多出口:不同 userkey 必须被内核认成不同的路由身份(S4 的前置验证)。
+	snell6Multi := r.snellInbound(11, singbox.SnellVersion6, false, users)
+	snell6Expect := r.withEgresses(&snell6Multi, 110, "hkt", "hinet")
+	snell5Multi := r.snellInbound(12, singbox.SnellVersion5, false, users)
+	snell5Multi.SnellObfsMode = singbox.SnellObfsHTTP
+	snell5Expect := r.withEgresses(&snell5Multi, 120, "hkt")
 
 	r.runLiveCases([]liveCase{
 		{in: vless, pub: vlessPub},
@@ -657,6 +663,8 @@ func TestLiveBinaryProtocols(t *testing.T) {
 		{in: ssMulti, expect: ssExpect},
 		{in: legacyMulti, expect: legacyExpect},
 		{in: trojanMulti, pub: trojanMultiPub, expect: trojanExpect},
+		{in: snell6Multi, expect: snell6Expect},
+		{in: snell5Multi, expect: snell5Expect},
 	})
 }
 
