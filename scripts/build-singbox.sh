@@ -21,7 +21,7 @@ fi
 # 固定版本,禁止使用 latest。升级前需重新执行 Phase 0 的验证脚本。
 # scripts/litebox-install.sh 从这一行读版本号,判断已有的构建要不要重来 ——
 # 改写法时两处一起改。
-SINGBOX_VERSION="${SINGBOX_VERSION:-v1.14.0}"
+SINGBOX_VERSION="${SINGBOX_VERSION:-v1.14.10}"
 OUTPUT_DIR="${OUTPUT_DIR:-assets/singbox}"
 WORK_DIR="${WORK_DIR:-.build/sing-box}"
 
@@ -87,7 +87,7 @@ cat > "$OUTPUT_DIR/build-metadata.json" <<EOF
   "singbox_version": "${SINGBOX_VERSION}",
   "version_string": "${VERSION_STRING}",
   "build_tags": "${BUILD_TAGS}",
-  "go_version": "$(go version | awk '{print $3}')",
+  "go_version": "$(GOTOOLCHAIN=local go env GOVERSION)",
   "revision": "$(git -C "$WORK_DIR" rev-parse HEAD)",
   "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }

@@ -31,7 +31,7 @@
 #   SKIP_MIERU=1       跳过 Mieru 用的 mita/mieru 下载(不打算用 Mieru 入口时)
 #   SKIP_REALM=1       跳过 realm 下载(不打算用 realm 转发时)
 #
-# sing-box 只分发一支(固定 v1.14.0,本身就带 Snell);V14 的 WITH_SNELL 预览版通道已撤掉,
+# sing-box 只分发一支(固定 v1.14.10,本身就带 Snell);V14 的 WITH_SNELL 预览版通道已撤掉,
 # 旧面板留在 /opt/litebox/assets/singbox/ 下的预览版文件会被顺手删掉。
 set -euo pipefail
 

@@ -1976,7 +1976,7 @@ Snell 是第四种落地协议、第三种 sing-box 入站(`node_inbounds.protoc
 与 lax-1(Alpine / OpenRC / **NAT**)两台上各跑完一遍。
 
 **⚠️ 版本通道已撤掉(1.14.0 正式发布之后)。** 面板只分发一支 sing-box
-(`scripts/build-singbox.sh` 固定 v1.14.0),本节里标了删除线的是通道那一套,
+(`scripts/build-singbox.sh` 固定 v1.14.10,v24 起;1.14.0 时撤的通道),本节里标了删除线的是通道那一套,
 留着只为说明当初为什么那样做。接替它的几条:
 
 * **`nodes.singbox_channel` 冻结**,与迁移 0019/0020 冻结的那些列同一个处理(刻意不 DROP),
@@ -5075,5 +5075,17 @@ v23.9 Snell v6 进 Clash 订阅 + 探针行名字被挤掉(约束见上面「Sne
 * 测试:subscription / singbox / node / httpapi 在 SQLite 上通过;Playwright 全部 232 个通过(新增 2 个);
   本机 mihomo 1.19.33 解析面板生成的配置,v6 那一条让整份配置失败(印证了代价)。
   **没有在 mihomo 1.19.35 上真连过**(下载新版 mihomo 被自动模式拦下,等用户决定)
+
+v24 协议扩展与多出口通用化(分支 feat/protocol-expansion,需求是用户粘贴的《LiteBox 下一阶段开发:协议扩展与多出口通用化(S1–S5)》):
+
+* S1 sing-box 升到 v1.14.10 —— 已完成(`build-singbox.sh` 只改版本号,没有源码补丁;1.14.1–1.14.10 的更新说明只有修复,
+  外加移除 CCM / OCM 两个服务,面板用不到)。`build-metadata.json` 的 `go_version` 改成 `GOTOOLCHAIN=local go env GOVERSION`:
+  原来在源码目录里读 `go version`,报的是 go.mod 触发自动下载的那一版,而构建用的是本机那一版(本机 1.26.3、记成 1.26.12)。
+  **本机真实二进制实测**(`internal/deployment/livebinary_test.go`,`LITEBOX_SINGBOX_BIN` 指向能在本机跑的 sing-box):
+  面板渲染的节点配置 + 部署拨测同一个函数生成的探测客户端 + 每个外部出口一个本地 SOCKS5 替身(只会回答自己的「出口身份」),
+  逐入站逐用户逐出口核对取回的身份与计数器名。v1.14.0 与 v1.14.10 的 Windows 版各跑一遍全过。
+  体积(本机 go1.26.3 同一工具链):amd64 36,647,038 → 37,474,430(+2.3%),arm64 34,078,846 → 34,930,814(+2.5%)。
+  内存(Docker 里的 Linux/amd64,同一份配置与流量,各 3 轮):启动后都约 31.6 MB;跑完全部拨测后 v1.14.0 34.7–35.5 MB、
+  v1.14.10 35.8–36.8 MB(约 +1 MB)。**真机上的新装 / 升级 / 下发 / 重启 / 回滚还没做**(测试机的 Netcatty 会话没打开)
 
 未完成当前阶段前,不要提前开发后续阶段的功能。

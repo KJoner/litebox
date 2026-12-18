@@ -74,46 +74,11 @@ func (d *Deployer) checkDialEgresses(
 	if !ok {
 		return "", errNoProbeUser
 	}
-	dials := make([]*egressDial, 0, len(target.Egresses))
-	outbounds := make([]any, 0, len(target.Egresses))
-	socksUsers := make([]any, 0, len(target.Egresses))
-	rules := make([]any, 0, len(target.Egresses)+1)
-	for _, e := range target.Egresses {
-		derived, err := singbox.DeriveEgressUser(user, inbound.Protocol, inbound.ID, e.Seed)
-		if err != nil {
-			return "", fmt.Errorf("派生出口 %s 的拨测凭据: %w", e.Label, err)
-		}
-		out, err := probeOutbound(inbound, target, derived)
-		if err != nil {
-			return "", err
-		}
-		tag := "probe-" + strconv.FormatInt(e.ID, 10)
-		out["tag"] = tag
-		outbounds = append(outbounds, out)
-		pass, err := randomHex(12)
-		if err != nil {
-			return "", err
-		}
-		name := "e" + strconv.FormatInt(e.ID, 10)
-		socksUsers = append(socksUsers, map[string]any{"username": name, "password": pass})
-		rules = append(rules, map[string]any{"auth_user": []string{name}, "outbound": tag})
-		dials = append(dials, &egressDial{probe: e, user: name, pass: pass})
-	}
-	rules = append(rules, map[string]any{"inbound": []string{"probe-in"}, "action": "reject"})
-
 	probePort, err := d.pickProbePort(ctx, client)
 	if err != nil {
 		return "", err
 	}
-	raw, err := json.MarshalIndent(map[string]any{
-		"log": map[string]any{"level": "error", "timestamp": true},
-		"inbounds": []any{map[string]any{
-			"type": "mixed", "tag": "probe-in", "listen": "127.0.0.1", "listen_port": probePort,
-			"users": socksUsers,
-		}},
-		"outbounds": outbounds,
-		"route":     map[string]any{"rules": rules},
-	}, "", "  ")
+	raw, dials, err := buildMultiProbeConfig(inbound, target, user, probePort)
 	if err != nil {
 		return "", err
 	}
@@ -161,6 +126,53 @@ func (d *Deployer) checkDialEgresses(
 	return summarizeEgressDials(dials, user.Code, probeURL.Raw, func() string {
 		return nodeLogNote(ctx, client, init, d.layout, inbound.Tag)
 	})
+}
+
+// buildMultiProbeConfig 生成多出口拨测用的探测客户端配置:mixed 入站按 SOCKS5 用户名(e<出口 id>)分流到
+// 各个出口的派生凭据出站,没匹配上的拒绝。节点上的拨测与本机实测(livebinary_test.go)走的是同一个函数 ——
+// 两边各拼一遍的话,本机测的就不是部署时用的那一份了。
+func buildMultiProbeConfig(
+	inbound singbox.InboundParams, target ProbeTarget, user singbox.User, probePort int,
+) ([]byte, []*egressDial, error) {
+	dials := make([]*egressDial, 0, len(target.Egresses))
+	outbounds := make([]any, 0, len(target.Egresses))
+	socksUsers := make([]any, 0, len(target.Egresses))
+	rules := make([]any, 0, len(target.Egresses)+1)
+	for _, e := range target.Egresses {
+		derived, err := singbox.DeriveEgressUser(user, inbound.Protocol, inbound.ID, e.Seed)
+		if err != nil {
+			return nil, nil, fmt.Errorf("派生出口 %s 的拨测凭据: %w", e.Label, err)
+		}
+		out, err := probeOutbound(inbound, target, derived)
+		if err != nil {
+			return nil, nil, err
+		}
+		tag := "probe-" + strconv.FormatInt(e.ID, 10)
+		out["tag"] = tag
+		outbounds = append(outbounds, out)
+		pass, err := randomHex(12)
+		if err != nil {
+			return nil, nil, err
+		}
+		name := "e" + strconv.FormatInt(e.ID, 10)
+		socksUsers = append(socksUsers, map[string]any{"username": name, "password": pass})
+		rules = append(rules, map[string]any{"auth_user": []string{name}, "outbound": tag})
+		dials = append(dials, &egressDial{probe: e, user: name, pass: pass})
+	}
+	rules = append(rules, map[string]any{"inbound": []string{"probe-in"}, "action": "reject"})
+	raw, err := json.MarshalIndent(map[string]any{
+		"log": map[string]any{"level": "error", "timestamp": true},
+		"inbounds": []any{map[string]any{
+			"type": "mixed", "tag": "probe-in", "listen": "127.0.0.1", "listen_port": probePort,
+			"users": socksUsers,
+		}},
+		"outbounds": outbounds,
+		"route":     map[string]any{"rules": rules},
+	}, "", "  ")
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, dials, nil
 }
 
 // summarizeEgressDials 把逐出口的结果合成一步。全部不通是错误(调用方回滚);部分不通照样成功,详情里点名。

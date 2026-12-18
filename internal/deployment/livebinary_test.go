@@ -1,0 +1,650 @@
+package deployment
+
+// 本机真实二进制实测(LITEBOX_SINGBOX_BIN 指向一个能在本机跑的 sing-box,构建标签与节点上那一份相同)。
+//
+// 单元测试只能证明「渲染出来的 JSON 长什么样」,证明不了 sing-box 认不认、认了之后流量是不是真的走到了
+// 管理员选的那个出口 —— 多出口最怕的正是「连得上,但从别的出口出去了」。这里把三件事接到一起:
+//
+//   - 服务端:面板渲染出的那份节点配置(只改两处让它在本机跑:入站只听回环、REALITY 握手目标换成本机一个
+//     TLS 1.3 服务 —— 后者不改的话测试要依赖外网 DNS,而本机开着 TUN 时那份 DNS 是假的);
+//   - 客户端:部署拨测用的同一个函数(buildProbeConfig / buildMultiProbeConfig)生成的探测客户端配置;
+//   - 出口:每个外部代理出口背后是一个本地 SOCKS5 替身,它不管 CONNECT 的目的地,一律连到自己的「出口身份」
+//     HTTP 服务。于是经出口 k 取回来的正文就是 k 的身份 —— 相当于真机上的「出口 IP」。直连出口直接连目标,
+//     取回的是目标自己的身份。
+//
+// 最后再读一次 V2Ray 计数器,核对流量记在了「用户代码@入口#出口」上、拆回来的用户代码对得上。
+//
+// 跑法:LITEBOX_SINGBOX_BIN=.build/win/sing-box-v1.14.10.exe go test ./internal/deployment/ -run TestLiveBinary -v
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/litebox/litebox/internal/billing"
+	"github.com/litebox/litebox/internal/singbox"
+	"github.com/litebox/litebox/internal/v2rayapi"
+)
+
+func liveBinary(t *testing.T) string {
+	t.Helper()
+	bin := os.Getenv("LITEBOX_SINGBOX_BIN")
+	if bin == "" {
+		t.Skip("设 LITEBOX_SINGBOX_BIN 指向本机可执行的 sing-box 才跑")
+	}
+	abs, err := filepath.Abs(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(abs); err != nil {
+		t.Fatalf("LITEBOX_SINGBOX_BIN: %v", err)
+	}
+	return abs
+}
+
+// liveRig 是一次本机实测的环境。
+type liveRig struct {
+	t   *testing.T
+	bin string
+	dir string
+
+	destPort   int // REALITY 握手目标(本机 TLS 1.3)
+	serverPID  int
+	targetPort int // 拨测目标:直连出口取回的身份是 "exit:direct"
+	exits      map[string]int
+}
+
+func newLiveRig(t *testing.T) *liveRig {
+	r := &liveRig{t: t, bin: liveBinary(t), dir: t.TempDir(), exits: map[string]int{}}
+	r.destPort = r.tlsDest()
+	r.targetPort = r.identityServer("direct")
+	return r
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func selfSignedCert(t *testing.T, names ...string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: names[0]},
+		DNSNames:     names,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// tlsDest 起一个本机 TLS 1.3 服务当 REALITY 的握手目标。
+func (r *liveRig) tlsDest() int {
+	cert := selfSignedCert(r.t, "reality.example.com")
+	l, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13,
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	srv := &http.Server{ErrorLog: log.New(io.Discard, "", 0), Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "dest")
+	})}
+	go func() { _ = srv.Serve(l) }()
+	r.t.Cleanup(func() { _ = srv.Close() })
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// identityServer 起一个只会回答自己身份的 HTTP 服务。
+func (r *liveRig) identityServer(id string) int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		// 带上请求体的大小,让测试可以造一段确定大小的上行流量。
+		n, _ := io.Copy(io.Discard, req.Body)
+		size, _ := strconv.Atoi(req.URL.Query().Get("pad"))
+		_, _ = io.WriteString(w, "exit:"+id+"|"+strconv.FormatInt(n, 10)+"|")
+		if size > 0 {
+			_, _ = w.Write(make([]byte, size))
+		}
+	})}
+	go func() { _ = srv.Serve(l) }()
+	r.t.Cleanup(func() { _ = srv.Close() })
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// socksExit 起一个 SOCKS5 替身:无认证或用户名密码认证都收,不管 CONNECT 的目的地,一律连到自己的身份服务。
+// 返回它的端口;身份是 id。
+func (r *liveRig) socksExit(id string) int {
+	if p, ok := r.exits[id]; ok {
+		return p
+	}
+	upstream := r.identityServer(id)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go serveSocksStub(c, upstream)
+		}
+	}()
+	port := l.Addr().(*net.TCPAddr).Port
+	r.exits[id] = port
+	return port
+}
+
+func serveSocksStub(c net.Conn, upstream int) {
+	defer c.Close()
+	br := bufio.NewReader(c)
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(br, head); err != nil || head[0] != 5 {
+		return
+	}
+	methods := make([]byte, head[1])
+	if _, err := io.ReadFull(br, methods); err != nil {
+		return
+	}
+	method := byte(0)
+	for _, m := range methods {
+		if m == 2 {
+			method = 2
+		}
+	}
+	_, _ = c.Write([]byte{5, method})
+	if method == 2 {
+		ver := make([]byte, 2)
+		if _, err := io.ReadFull(br, ver); err != nil {
+			return
+		}
+		u := make([]byte, ver[1])
+		_, _ = io.ReadFull(br, u)
+		pl := make([]byte, 1)
+		_, _ = io.ReadFull(br, pl)
+		p := make([]byte, pl[0])
+		_, _ = io.ReadFull(br, p)
+		_, _ = c.Write([]byte{1, 0})
+	}
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(br, req); err != nil {
+		return
+	}
+	switch req[3] {
+	case 1:
+		_, _ = io.ReadFull(br, make([]byte, 4+2))
+	case 4:
+		_, _ = io.ReadFull(br, make([]byte, 16+2))
+	case 3:
+		l := make([]byte, 1)
+		_, _ = io.ReadFull(br, l)
+		_, _ = io.ReadFull(br, make([]byte, int(l[0])+2))
+	}
+	up, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(upstream)))
+	if err != nil {
+		_, _ = c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	defer up.Close()
+	_, _ = c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() { defer wg.Done(); _, _ = io.Copy(up, br); _ = up.(*net.TCPConn).CloseWrite() }()
+	_, _ = io.Copy(c, up)
+	wg.Wait()
+}
+
+// socksEgressOutbound 是指向一个 SOCKS5 替身的外部代理出站参数(与 externalproxy 翻出来的形状一致)。
+func (r *liveRig) socksEgressOutbound(id string) *singbox.ChainOutbound {
+	port := r.socksExit(id)
+	return &singbox.ChainOutbound{Prebuilt: &singbox.Outbound{
+		Type: "socks", Server: "127.0.0.1", ServerPort: port, Version: "5",
+		Username: "litebox-" + id, Password: "pw-" + id,
+	}}
+}
+
+// startProcess 写配置并起一个 sing-box 进程;测试结束时按进程号结束它(只结束自己起的)。返回进程号。
+func (r *liveRig) startProcess(name string, cfg []byte) int {
+	path := filepath.Join(r.dir, name+".json")
+	if err := os.WriteFile(path, cfg, 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+	check := exec.Command(r.bin, "check", "-c", path)
+	if out, err := check.CombinedOutput(); err != nil {
+		r.t.Fatalf("%s: sing-box check 失败: %v\n%s\n配置:\n%s", name, err, out, cfg)
+	}
+	logf, err := os.Create(filepath.Join(r.dir, name+".log"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	cmd := exec.Command(r.bin, "run", "-c", path)
+	cmd.Stdout, cmd.Stderr = logf, logf
+	if err := cmd.Start(); err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		_ = logf.Close()
+		if r.t.Failed() {
+			b, _ := os.ReadFile(filepath.Join(r.dir, name+".log"))
+			r.t.Logf("%s 的日志:\n%s", name, b)
+		}
+	})
+	return cmd.Process.Pid
+}
+
+func waitTCP(t *testing.T, port int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 300*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("端口 %d 没有在 10 秒内开始监听", port)
+}
+
+// startServer 渲染节点配置并在本机跑起来。返回渲染结果(供核对)。
+func (r *liveRig) startServer(params singbox.NodeParams) singbox.Rendered {
+	r.t.Helper()
+	rendered, err := singbox.RenderJSON(params)
+	if err != nil {
+		r.t.Fatalf("渲染节点配置: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rendered.JSON, &doc); err != nil {
+		r.t.Fatal(err)
+	}
+	for _, raw := range doc["inbounds"].([]any) {
+		in := raw.(map[string]any)
+		in["listen"] = "127.0.0.1"
+		if tlsCfg, ok := in["tls"].(map[string]any); ok {
+			if reality, ok := tlsCfg["reality"].(map[string]any); ok {
+				hs := reality["handshake"].(map[string]any)
+				hs["server"] = "127.0.0.1"
+			}
+		}
+	}
+	patched, _ := json.MarshalIndent(doc, "", "  ")
+	r.serverPID = r.startProcess("server", patched)
+	for _, in := range params.Inbounds {
+		waitTCP(r.t, in.ListenPort)
+	}
+	return rendered
+}
+
+// fetch 经探测客户端的 SOCKS 端口取一次拨测目标,返回出口身份。
+func (r *liveRig) fetch(socksPort int, user, pass string, upload, pad int) (string, error) {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(socksPort)), 3*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if err := socks5ConnectAs(conn, "127.0.0.1", r.targetPort, user, pass); err != nil {
+		return "", err
+	}
+	body := strings.Repeat("u", upload)
+	req := fmt.Sprintf("POST /?pad=%d HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		pad, len(body), body)
+	if _, err := io.WriteString(conn, req); err != nil {
+		return "", err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	parts := strings.SplitN(string(b), "|", 3)
+	return parts[0], nil
+}
+
+// probeSingle 用部署拨测的那份客户端配置(单用户)取一次。
+func (r *liveRig) probeSingle(in singbox.InboundParams, target ProbeTarget, user singbox.User) (string, error) {
+	port := freePort(r.t)
+	cfg, err := buildProbeConfig(in, target, user, port)
+	if err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("client-%s-%s", in.Tag, user.Code)
+	r.startProcess(name, cfg)
+	waitTCP(r.t, port)
+	return r.fetch(port, "", "", 0, 0)
+}
+
+// probeMulti 用部署拨测的那份多出口客户端配置逐出口取一次;返回 出口 id → 出口身份(或错误文本)。
+func (r *liveRig) probeMulti(in singbox.InboundParams, target ProbeTarget, user singbox.User, upload, pad int) map[int64]string {
+	port := freePort(r.t)
+	cfg, dials, err := buildMultiProbeConfig(in, target, user, port)
+	if err != nil {
+		r.t.Fatalf("多出口探测配置: %v", err)
+	}
+	r.startProcess(fmt.Sprintf("client-%s-%s-multi", in.Tag, user.Code), cfg)
+	waitTCP(r.t, port)
+	out := make(map[int64]string, len(dials))
+	for _, d := range dials {
+		id, err := r.fetch(port, d.user, d.pass, upload, pad)
+		if err != nil {
+			id = "ERR:" + err.Error()
+		}
+		out[d.probe.ID] = id
+	}
+	return out
+}
+
+func (r *liveRig) counters(apiPort int) map[string]int64 {
+	r.t.Helper()
+	c, err := v2rayapi.NewClient(net.JoinHostPort("127.0.0.1", strconv.Itoa(apiPort)),
+		func(ctx context.Context, addr string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", addr)
+		})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	snap, err := c.Sample(ctx, nil)
+	if err != nil {
+		r.t.Fatalf("读计数器: %v", err)
+	}
+	out := make(map[string]int64, len(snap.Counters))
+	for k, v := range snap.Counters {
+		out[k.UserCode+"/"+string(k.Direction)] = v
+	}
+	return out
+}
+
+// ---- 测试数据 ----
+
+func liveRealityKeys(t *testing.T) (priv, pub string) {
+	t.Helper()
+	k, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := base64.RawURLEncoding
+	return enc.EncodeToString(k.Bytes()), enc.EncodeToString(k.PublicKey().Bytes())
+}
+
+func liveUUID(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func liveUsers(t *testing.T, n int) []singbox.User {
+	t.Helper()
+	users := make([]singbox.User, 0, n)
+	for i := 1; i <= n; i++ {
+		ss, err := singbox.GenerateSSKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snell, err := singbox.GenerateSnellKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		users = append(users, singbox.User{
+			Code: fmt.Sprintf("user_%06d", i), UUID: liveUUID(t), SSPassword: ss, SnellUserKey: snell,
+		})
+	}
+	return users
+}
+
+func liveShortID(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// liveCase 是一个入站与它在本机实测里要验的东西。
+type liveCase struct {
+	in     singbox.InboundParams
+	pub    string
+	expect map[int64]string // 多出口:出口 id → 期望的出口身份
+}
+
+func (r *liveRig) realityInbound(id int64, proto singbox.Protocol, users []singbox.User) (singbox.InboundParams, string) {
+	priv, pub := liveRealityKeys(r.t)
+	return singbox.InboundParams{
+		ID: id, Tag: fmt.Sprintf("in-%d", id), Protocol: proto, ListenPort: freePort(r.t),
+		RealityDest: "reality.example.com", RealityPort: r.destPort,
+		RealityPrivateKey: priv, ShortID: liveShortID(r.t), Users: users,
+	}, pub
+}
+
+func (r *liveRig) ssInbound(id int64, method singbox.SSMethod, users []singbox.User) singbox.InboundParams {
+	key, err := singbox.GenerateSSKey()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return singbox.InboundParams{
+		ID: id, Tag: fmt.Sprintf("in-%d", id), Protocol: singbox.ProtocolShadowsocks, ListenPort: freePort(r.t),
+		SSMethod: method, SSPassword: key, Users: users,
+	}
+}
+
+func (r *liveRig) snellInbound(id int64, version int, shared bool, users []singbox.User) singbox.InboundParams {
+	psk, err := singbox.GenerateSnellKey()
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	in := singbox.InboundParams{
+		ID: id, Tag: fmt.Sprintf("in-%d", id), Protocol: singbox.ProtocolSnell, ListenPort: freePort(r.t),
+		SnellVersion: version, SnellPSK: psk, SnellSharedPSK: shared, Users: users,
+	}
+	if shared {
+		in.Users = nil
+		in.SnellObfsMode = singbox.SnellObfsHTTP
+	}
+	return in
+}
+
+// withEgresses 把一个入站改成多出口:一个直连出口 + 每个替身身份一个外部代理出口。
+// 返回出口 id → 期望的出口身份。exitIDs 里同一个身份出现两次时两个出口共用一个出站(ShareKey 相同)。
+func (r *liveRig) withEgresses(in *singbox.InboundParams, firstID int64, exitIDs ...string) map[int64]string {
+	in.MultiEgress = true
+	expect := map[int64]string{}
+	id := firstID
+	in.Egresses = append(in.Egresses, singbox.EgressParams{ID: id, Seed: "seed-direct-" + in.Tag, Direct: true})
+	expect[id] = "exit:direct"
+	for _, x := range exitIDs {
+		id++
+		in.Egresses = append(in.Egresses, singbox.EgressParams{
+			ID: id, Seed: fmt.Sprintf("seed-%s-%d", in.Tag, id), Chain: r.socksEgressOutbound(x),
+			ShareKey: "ext-" + x,
+		})
+		expect[id] = "exit:" + x
+	}
+	return expect
+}
+
+// runLiveCases 起服务端、逐入站逐用户拨,核对出口身份与计数器。
+func (r *liveRig) runLiveCases(cases []liveCase) {
+	t := r.t
+	apiPort := freePort(t)
+	params := singbox.NodeParams{APIPort: apiPort, LogLevel: "info"}
+	for _, c := range cases {
+		params.Inbounds = append(params.Inbounds, c.in)
+	}
+	rendered := r.startServer(params)
+	_ = rendered
+	time.Sleep(2 * time.Second)
+	idle := procMemory(r.serverPID)
+
+	const upload, pad = 3000, 5000
+	for _, c := range cases {
+		c := c
+		target := ProbeTarget{Tag: c.in.Tag, RealityPublicKey: c.pub}
+		if !c.in.MultiEgress {
+			users := c.in.Users
+			if c.in.SharedCredential() {
+				users = []singbox.User{{Code: "shared"}}
+			}
+			for _, u := range users {
+				got, err := r.probeSingle(c.in, target, u)
+				if err != nil {
+					t.Errorf("%s(%s)用户 %s:%v", c.in.Tag, c.in.Protocol.Label(), u.Code, err)
+					continue
+				}
+				if got != "exit:direct" {
+					t.Errorf("%s 用户 %s 取回 %q,想要 exit:direct", c.in.Tag, u.Code, got)
+				}
+			}
+			continue
+		}
+		for _, e := range c.in.Egresses {
+			target.Egresses = append(target.Egresses, EgressProbe{ID: e.ID, Seed: e.Seed, Label: strconv.FormatInt(e.ID, 10)})
+		}
+		for _, u := range c.in.Users {
+			if u.Link {
+				continue
+			}
+			got := r.probeMulti(c.in, target, u, upload, pad)
+			for eid, want := range c.expect {
+				if got[eid] != want {
+					t.Errorf("%s(%s)用户 %s 出口 %d:取回 %q,想要 %q",
+						c.in.Tag, c.in.Protocol.Label(), u.Code, eid, got[eid], want)
+				}
+			}
+		}
+		// 基础凭据直接连多出口入站必须被拒:它不属于任何出口,兜底规则拒绝,不能回落到 direct。
+		if got, err := r.probeSingle(c.in, target, c.in.Users[0]); err == nil {
+			t.Errorf("%s(%s):用户的基础凭据直接连多出口入站居然通了(取回 %q)—— 应当被拒绝",
+				c.in.Tag, c.in.Protocol.Label(), got)
+		}
+	}
+
+	// 计数器:多出口入站上的流量记在「用户代码@入口#出口」上,拆回来是真实用户代码。
+	counters := r.counters(apiPort)
+	for _, c := range cases {
+		if !c.in.MultiEgress || c.in.Unmetered {
+			continue
+		}
+		for _, u := range c.in.Users {
+			for _, e := range c.in.Egresses {
+				name := billing.EgressCounterName(u.Code, c.in.ID, e.ID)
+				down := counters[name+"/downlink"]
+				up := counters[name+"/uplink"]
+				if down < pad || up < upload {
+					t.Errorf("%s 用户 %s 出口 %d 的计数器 %s:上行 %d / 下行 %d,至少应有 %d / %d",
+						c.in.Tag, u.Code, e.ID, name, up, down, upload, pad)
+				}
+				code, _, eg, ok := billing.SplitEgressCounter(name)
+				if !ok || code != u.Code || eg != e.ID {
+					t.Errorf("计数器名 %s 拆不回 %s / 出口 %d", name, u.Code, e.ID)
+				}
+			}
+		}
+	}
+	if t.Failed() {
+		t.Logf("计数器:%v", counters)
+	}
+	if idle != "" {
+		t.Logf("服务端内存:启动后 %s;跑完全部拨测后 %s", idle, procMemory(r.serverPID))
+	}
+}
+
+// procMemory 读一个进程的 VmRSS 与 VmHWM(只在 Linux 上有;别的系统返回空串)。
+func procMemory(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return ""
+	}
+	var parts []string
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") || strings.HasPrefix(line, "VmHWM:") {
+			parts = append(parts, strings.Join(strings.Fields(line), " "))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// TestLiveBinaryProtocols 是 S1 的协议回归:现有每一种入站形态在真实二进制上都要能连、能分流。
+func TestLiveBinaryProtocols(t *testing.T) {
+	r := newLiveRig(t)
+	users := liveUsers(t, 2)
+
+	vless, vlessPub := r.realityInbound(1, singbox.ProtocolVLESSReality, users)
+	trojan, trojanPub := r.realityInbound(2, singbox.ProtocolTrojan, users)
+	vlessMulti, vlessMultiPub := r.realityInbound(7, singbox.ProtocolVLESSReality, users)
+	vlessExpect := r.withEgresses(&vlessMulti, 70, "hkt", "hinet")
+	ssMulti := r.ssInbound(8, singbox.SSMethodAES128GCM, users)
+	ssExpect := r.withEgresses(&ssMulti, 80, "hkt", "hinet")
+	legacyMulti := r.ssInbound(9, singbox.SSMethodLegacyAES128GCM, users)
+	legacyExpect := r.withEgresses(&legacyMulti, 90, "hkt")
+
+	r.runLiveCases([]liveCase{
+		{in: vless, pub: vlessPub},
+		{in: trojan, pub: trojanPub},
+		{in: r.ssInbound(3, singbox.SSMethodAES128GCM, users)},
+		{in: r.ssInbound(4, singbox.SSMethodLegacyChaCha20, users)},
+		{in: r.snellInbound(5, singbox.SnellVersion6, false, users)},
+		{in: r.snellInbound(6, singbox.SnellVersion5, true, nil)},
+		{in: vlessMulti, pub: vlessMultiPub, expect: vlessExpect},
+		{in: ssMulti, expect: ssExpect},
+		{in: legacyMulti, expect: legacyExpect},
+	})
+}
