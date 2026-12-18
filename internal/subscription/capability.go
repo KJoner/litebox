@@ -41,6 +41,7 @@ var CapabilityColumns = []struct {
 	{"import", "外部导入"},
 	{"outbound", "节点出站 / 链式出口"},
 	{"chain_landing", "链式落地"},
+	{"multi_egress", "共享入站多出口"},
 	{"relay", "nginx / realm 转发落地"},
 	{"uri", "分享链接"},
 	{"sing-box", "sing-box"},
@@ -113,10 +114,16 @@ func CapabilityMatrix() []CapabilityRow {
 			"import":   no("这是自建入站;外部导入见下面外部那几行"),
 			"outbound": no("自建入站不是出站"),
 		}
+		// 两列都由 singbox 的协议能力表回答(protospec.go),不在这里另写一份名单。
 		if singbox.Protocol(s.node.Protocol).ChainLandable() {
 			cols["chain_landing"] = yes("", true)
 		} else {
-			cols["chain_landing"] = no("链式出站只会拼 VLESS 与 Shadowsocks")
+			cols["chain_landing"] = no("这一版不能当链式落地:发起方拼不出连它的出站")
+		}
+		if reason := singbox.MultiEgressBlock(s.node.Protocol, s.node.SnellSharedPSK); reason == "" {
+			cols["multi_egress"] = yes("同一端口按凭据分出口,未匹配的拒绝", false)
+		} else {
+			cols["multi_egress"] = no(reason)
 		}
 		if s.node.Protocol == singbox.ProtocolSnell {
 			cols["relay"] = no("Snell 不能当落地(另一台机器的 sing-box 版本要求)")
@@ -133,7 +140,8 @@ func CapabilityMatrix() []CapabilityRow {
 	mieruCols := map[string]CapabilityCell{
 		"selfhost": yes("mita,一个入口一个实例", true), "metering": yes("", true), "import": no(""), "outbound": no(""),
 		"chain_landing": no("一条转发只指一个上游端口,而客户端会在整段里跳"), "relay": no("端口段对单端口"),
-		"uri": yes("mierus://", false), "sing-box": no("sing-box 没有 mieru 出站"),
+		"multi_egress": no("mita 的出口是实例级的:一个入口一个出口,多出口要一个出口一个实例(不做)"),
+		"uri":          yes("mierus://", false), "sing-box": no("sing-box 没有 mieru 出站"),
 		"clash": {OK: true, Note: EvidenceRecord{Level: EvidenceGenerated}.Note(), Evidence: &EvidenceRecord{Level: EvidenceGenerated}},
 		// 「没有写法」是 LiteBox 这一侧的适配缺口,不等于客户端没有这个能力(Stash 的文档就列有 Mieru,R09)。
 		"stash": no("LiteBox 的 Stash 适配器还没有 Mieru 的写法(未实现、未验证)"),
@@ -162,6 +170,7 @@ func CapabilityMatrix() []CapabilityRow {
 			"metering":      no("上游给的是整个机场账号的总量,按我们的用户拆不开"),
 			"import":        yes("", true),
 			"chain_landing": no(""),
+			"multi_egress":  no("外部代理只能当别的入口的出口"),
 		}
 		if x.p.DialableByNode() {
 			cols["outbound"] = yes("", true)

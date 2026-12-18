@@ -230,12 +230,21 @@ func entryFor(cred Credentials, node Node) (Entry, error) {
 // egressCredentials 派生用户在一个多出口条目上的凭据。与节点那一侧渲染 users 用的是同一个函数
 // (singbox.DeriveEgressUser),两边各算一遍才对得上 —— 订阅里写错一位,这条节点就是一条认证被拒的线路。
 func egressCredentials(cred Credentials, node Node) (Credentials, error) {
-	d, err := singbox.DeriveEgressUser(singbox.User{Code: cred.UserCode, UUID: cred.UUID, SSPassword: cred.SSPassword},
-		node.Protocol, node.Egress.InboundID, node.Egress.Seed)
+	d, err := singbox.DeriveEgressUser(singbox.User{
+		Code: cred.UserCode, UUID: cred.UUID, SSPassword: cred.SSPassword, SnellUserKey: cred.SnellUserKey,
+	}, node.Protocol, node.Egress.InboundID, node.Egress.Seed)
 	if err != nil {
 		return Credentials{}, err
 	}
+	// 派生只换这个协议用的那一份(能力表里的凭据种类),别的原样 —— 它们在这个条目上本来就用不到。
 	out := cred
-	out.UUID, out.SSPassword = d.UUID, d.SSPassword
+	switch node.Protocol.Caps().Credential {
+	case singbox.CredentialUUID:
+		out.UUID = d.UUID
+	case singbox.CredentialSSKey:
+		out.SSPassword = d.SSPassword
+	case singbox.CredentialSnellKey:
+		out.SnellUserKey = d.SnellUserKey
+	}
 	return out, nil
 }

@@ -167,7 +167,7 @@ func TestMultiEgressSaveAndRender(t *testing.T) {
 func TestMultiEgressProtocolGate(t *testing.T) {
 	svc, n := newConfigStateFixture(t, singbox.User{Code: "user_000001", UUID: "0e53ec27-4f42-48da-a473-6ada91959d35"})
 	in := only(t, n)
-	if err := svc.store.checkEgressMode(t.Context(), in, singbox.ProtocolSnell, singbox.EgressMulti); !errors.Is(err, ErrMultiEgress) {
-		t.Fatalf("Snell 开多出口应被拒:%v", err)
+	if err := svc.store.checkEgressMode(t.Context(), in, singbox.ProtocolSnell, true, singbox.EgressMulti); !errors.Is(err, ErrMultiEgress) {
+		t.Fatalf("共享凭据的 Snell 开多出口应被拒(没有逐用户身份):%v", err)
 	}
 }

@@ -329,9 +329,9 @@ func (s *Store) RegenerateUUID(ctx context.Context, id int64) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Trojan 入口用的也是 UUID(当 password),两种协议的机器都要重新下发。
+	// 用 UUID 的协议不止 VLESS(Trojan 拿它当 password),名单由能力表现算。
 	return s.rotateCredential(ctx, id, "uuid_encrypted", enc, false,
-		singbox.ProtocolVLESSReality, singbox.ProtocolTrojan)
+		singbox.ProtocolsUsingCredential(singbox.CredentialUUID)...)
 }
 
 // RegenerateSubToken 重新生成订阅 Token,旧订阅地址立即失效。

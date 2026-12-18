@@ -5,7 +5,7 @@ import { message } from 'ant-design-vue'
 import {
   api,
   ApiError,
-  PROTOCOL_LABEL,
+  FALLBACK_PROTOCOLS,
   SNELL_OBFS_LABEL,
   SNELL_V6_MODE_LABEL,
   SNELL_VERSION_LABEL,
@@ -317,10 +317,7 @@ async function pickDest(server: string) {
  */
 const protocolChoices = computed(
   () =>
-    props.node.available_protocols ?? [
-      { value: 'VLESS_REALITY' as NodeProtocol, label: PROTOCOL_LABEL.VLESS_REALITY },
-      { value: 'SHADOWSOCKS' as NodeProtocol, label: PROTOCOL_LABEL.SHADOWSOCKS },
-    ],
+    props.node.available_protocols ?? FALLBACK_PROTOCOLS,
 )
 
 /**
@@ -588,6 +585,7 @@ async function saveExisting(entryID: number) {
         :inbound="inbound"
         :node="node"
         :protocol="form.protocol"
+        :snell-shared="form.protocol === 'SNELL' && form.snell_shared_psk"
         @imported="emit('saved')"
       />
     </div>

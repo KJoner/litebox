@@ -45,10 +45,8 @@ func multiProbeUser(in singbox.InboundParams) (singbox.User, bool) {
 		if u.Link {
 			continue
 		}
-		if in.Protocol == singbox.ProtocolShadowsocks && u.SSPassword == "" {
-			continue
-		}
-		if in.Protocol != singbox.ProtocolShadowsocks && u.UUID == "" {
+		// 有没有这份基础凭据按能力表里的凭据种类问,不按协议名猜(Snell 的是 userkey,不是 UUID)。
+		if in.Protocol.Caps().Credential.Of(u) == "" {
 			continue
 		}
 		return u, true

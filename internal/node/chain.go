@@ -91,6 +91,16 @@ type ChainInboundTarget struct {
 	EgressSeed string
 }
 
+// inboundParams 把落地翻成 singbox.SelfClient 要的那几项:客户端出站只由 singbox.ClientOutbound 一处构建
+// (链式出站、部署拨测、透明转发拨测共用),这里不再按协议各拼一份。
+func (t *ChainInboundTarget) inboundParams() singbox.InboundParams {
+	return singbox.InboundParams{
+		ID: t.ID, Protocol: t.Protocol,
+		RealityDest: t.RealityDest, ShortID: t.RealityShortID,
+		SSMethod: t.SSMethod, SSPassword: t.SSServerKey,
+	}
+}
+
 // ChainExternalTarget 是落地为外部代理时的连接参数。
 //
 // 带上完整的 Params 而不是只取 method/password:plugin 那几项要原样传给

@@ -824,15 +824,27 @@
           "available_protocols": [
             {
               "value": "VLESS_REALITY",
-              "label": "VLESS + REALITY"
+              "label": "VLESS + REALITY",
+              "multi_egress": true,
+              "chain_landable": true,
+              "reality": true,
+              "credential": "UUID"
             },
             {
               "value": "SHADOWSOCKS",
-              "label": "Shadowsocks 2022"
+              "label": "Shadowsocks 2022",
+              "multi_egress": true,
+              "chain_landable": true,
+              "reality": false,
+              "credential": "SS_KEY"
             },
             {
               "value": "SNELL",
-              "label": "Snell"
+              "label": "Snell",
+              "multi_egress": false,
+              "chain_landable": false,
+              "reality": false,
+              "credential": "SNELL_KEY"
             }
           ],
           "cloud": null,
@@ -948,15 +960,27 @@
           "available_protocols": [
             {
               "value": "VLESS_REALITY",
-              "label": "VLESS + REALITY"
+              "label": "VLESS + REALITY",
+              "multi_egress": true,
+              "chain_landable": true,
+              "reality": true,
+              "credential": "UUID"
             },
             {
               "value": "SHADOWSOCKS",
-              "label": "Shadowsocks 2022"
+              "label": "Shadowsocks 2022",
+              "multi_egress": true,
+              "chain_landable": true,
+              "reality": false,
+              "credential": "SS_KEY"
             },
             {
               "value": "SNELL",
-              "label": "Snell"
+              "label": "Snell",
+              "multi_egress": false,
+              "chain_landable": false,
+              "reality": false,
+              "credential": "SNELL_KEY"
             }
           ],
           "cloud": null,
@@ -2820,15 +2844,27 @@
       "available_protocols": [
         {
           "value": "VLESS_REALITY",
-          "label": "VLESS + REALITY"
+          "label": "VLESS + REALITY",
+          "multi_egress": true,
+          "chain_landable": true,
+          "reality": true,
+          "credential": "UUID"
         },
         {
           "value": "SHADOWSOCKS",
-          "label": "Shadowsocks 2022"
+          "label": "Shadowsocks 2022",
+          "multi_egress": true,
+          "chain_landable": true,
+          "reality": false,
+          "credential": "SS_KEY"
         },
         {
           "value": "SNELL",
-          "label": "Snell"
+          "label": "Snell",
+          "multi_egress": false,
+          "chain_landable": false,
+          "reality": false,
+          "credential": "SNELL_KEY"
         }
       ],
       "cloud": null,
@@ -3648,15 +3684,27 @@
       "available_protocols": [
         {
           "value": "VLESS_REALITY",
-          "label": "VLESS + REALITY"
+          "label": "VLESS + REALITY",
+          "multi_egress": true,
+          "chain_landable": true,
+          "reality": true,
+          "credential": "UUID"
         },
         {
           "value": "SHADOWSOCKS",
-          "label": "Shadowsocks 2022"
+          "label": "Shadowsocks 2022",
+          "multi_egress": true,
+          "chain_landable": true,
+          "reality": false,
+          "credential": "SS_KEY"
         },
         {
           "value": "SNELL",
-          "label": "Snell"
+          "label": "Snell",
+          "multi_egress": false,
+          "chain_landable": false,
+          "reality": false,
+          "credential": "SNELL_KEY"
         }
       ],
       "cloud": null,

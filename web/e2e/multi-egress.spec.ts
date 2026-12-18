@@ -74,7 +74,7 @@ test('出口设置:不支持多出口的协议禁用「多出口」并说明原�
   await page.goto('/nodes/1/entries')
   await page.getByRole('button', { name: '出口', exact: true }).first().click()
   const dialog = page.getByRole('dialog').filter({ hasText: '编辑入口「上海-alpha」' })
-  await expect(dialog.getByText(/多出口不可用:只有 VLESS \+ REALITY 与 Shadowsocks/)).toBeVisible()
+  await expect(dialog.getByText(/多出口不可用:Snell 入口不支持多出口/)).toBeVisible()
   await expect(dialog.locator('input[value="MULTI"]')).toBeDisabled()
   expect(api.mutations()).toHaveLength(0)
 })

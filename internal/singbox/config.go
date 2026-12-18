@@ -201,7 +201,10 @@ type Outbound struct {
 	ServerPort int    `json:"server_port,omitempty"`
 
 	// SOCKS 专有(外部代理,v23.5)。密码复用下面的 Password。全部 omitempty:别的出站一个字节不变。
-	Version  string `json:"version,omitempty"`
+	//
+	// Version 是 any:SOCKS 的版本是字符串("5"),Snell 的是整数(客户端版本 4 / 6),两种都叫 "version"。
+	// 写成 string 的话 Snell 出站拼不出来;写成 int 的话 SOCKS 的 "5" 变成 5,sing-box 拒绝。
+	Version  any    `json:"version,omitempty"`
 	Username string `json:"username,omitempty"`
 
 	// VLESS 专有。
@@ -230,6 +233,14 @@ type Outbound struct {
 	Plugin     string      `json:"plugin,omitempty"`
 	PluginOpts string      `json:"plugin_opts,omitempty"`
 	UDPOverTCP *UDPOverTCP `json:"udp_over_tcp,omitempty"`
+
+	// Snell(自建入口的探测客户端与多出口落地用;版本写在上面的 Version 里,是客户端版本)。
+	// 全部 omitempty,别的出站一个字节不变。
+	PSK      string `json:"psk,omitempty"`
+	UserKey  string `json:"userkey,omitempty"`
+	ObfsMode string `json:"obfs_mode,omitempty"`
+	ObfsHost string `json:"obfs_host,omitempty"`
+	Mode     string `json:"mode,omitempty"`
 
 	// Hysteria2。
 	Obfs     *OutboundObfs `json:"obfs,omitempty"`

@@ -603,8 +603,9 @@ func egressModeLabel(m singbox.EgressMode) string {
 	return "固定出口"
 }
 
-// checkEgressMode 校验一个入口(按改动之后的协议)能不能处在这个出口模式。
-func (s *Store) checkEgressMode(ctx context.Context, cur *Inbound, protocol singbox.Protocol, mode singbox.EgressMode) error {
+// checkEgressMode 校验一个入口(按改动之后的协议与凭据模式)能不能处在这个出口模式。
+func (s *Store) checkEgressMode(ctx context.Context, cur *Inbound, protocol singbox.Protocol, snellShared bool,
+	mode singbox.EgressMode) error {
 	if mode != singbox.EgressMulti {
 		if cur.EgressMode == singbox.EgressMulti {
 			// 别的入口把这个入口的某个出口选作下一跳时,改回固定出口会让那些链路的凭据无处可去。
@@ -619,8 +620,9 @@ func (s *Store) checkEgressMode(ctx context.Context, cur *Inbound, protocol sing
 		}
 		return nil
 	}
-	if !protocol.MultiEgressSupported() {
-		return fmt.Errorf("%w:%s 入口不能开多出口(本期只有 VLESS + REALITY 与 Shadowsocks)", ErrMultiEgress, protocol.Label())
+	// 判据只有 singbox.MultiEgressBlock 一处:协议能不能,以及这个入口有没有逐用户身份(共享 psk 的 Snell 没有)。
+	if reason := singbox.MultiEgressBlock(protocol, snellShared); reason != "" {
+		return fmt.Errorf("%w:%s", ErrMultiEgress, reason)
 	}
 	if cur.ChainTargetKind.Enabled() {
 		return fmt.Errorf("%w:这个入口配着固定出口(链式),先解除它;多出口模式下去向由出口列表决定", ErrMultiEgress)
@@ -782,7 +784,7 @@ func (s *Store) replaceChainWithEgresses(ctx context.Context, cur *Inbound, inpu
 	}
 	probe := *cur
 	probe.ChainTargetKind = ChainTargetNone
-	if err := s.checkEgressMode(ctx, &probe, cur.Protocol, singbox.EgressMulti); err != nil {
+	if err := s.checkEgressMode(ctx, &probe, cur.Protocol, cur.SnellSharedPSK, singbox.EgressMulti); err != nil {
 		return effect, err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -811,7 +813,7 @@ func (s *Store) SetEgressMode(ctx context.Context, inboundID int64, mode singbox
 	if err != nil {
 		return err
 	}
-	if err := s.checkEgressMode(ctx, cur, cur.Protocol, mode); err != nil {
+	if err := s.checkEgressMode(ctx, cur, cur.Protocol, cur.SnellSharedPSK, mode); err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE node_inbounds SET egress_mode = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL`,

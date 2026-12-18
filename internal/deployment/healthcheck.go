@@ -497,97 +497,26 @@ func buildProbeConfig(
 	return json.MarshalIndent(cfg, "", "  ")
 }
 
-// probeOutbound 按协议生成探测出站。
+// probeOutbound 生成探测出站。
 //
 // 参数一律取自【本次即将部署的那份配置】里这个入站的输入,而不是数据库里的
 // 当前值 —— 拨测要验证的正是刚刚写上去的那一份。
+//
+// 协议细节(Snell 的客户端版本翻译、SS 的 password 拼接、REALITY 那一段)全在 singbox.ClientOutbound 里,
+// 与节点配置里的链式出站、透明转发的拨测客户端是同一个函数 —— 三处各拼一份的话,
+// 某天改了一处,拨测就会用一份与真实客户端不一样的参数去测。
 func probeOutbound(
 	inbound singbox.InboundParams, target ProbeTarget, user singbox.User,
 ) (map[string]any, error) {
-	base := map[string]any{
-		"tag":         "probe-out",
-		"server":      "127.0.0.1",
-		"server_port": inbound.ListenPort,
+	c, err := singbox.SelfClient(inbound, target.RealityPublicKey, user, "127.0.0.1", inbound.ListenPort)
+	if err != nil {
+		return nil, fmt.Errorf("探测客户端:%w", err)
 	}
-
-	if inbound.Protocol == singbox.ProtocolSnell {
-		// **版本要经 SnellClientVersion 翻译。** 服务端的 5 对应客户端的 4,
-		// 上游刻意不提供 v5 客户端;照着服务端的数字写 5,探测客户端会在
-		// decode 阶段拒掉整份配置,而报出来的是"探测客户端未能监听端口" ——
-		// 那句话完全看不出真正的原因。翻译只有那一处实现。
-		version, err := singbox.ParseSnellVersion(inbound.SnellVersion)
-		if err != nil {
-			return nil, err
-		}
-		base["type"] = "snell"
-		base["version"] = singbox.SnellClientVersion(version)
-		base["psk"] = inbound.SnellPSK
-		// 共享模式**不带 userkey** —— 服务端在单用户模式下根本不读它。
-		// 带上去也能连,但那验的就不是真实客户端(mihomo 发不出 userkey)
-		// 走的那条路了,而拨测存在的意义正是"验真实客户端走的那条路"。
-		if !inbound.SharedCredential() {
-			// 用真实用户的 userkey。临时造一个只能证明"新账号能连",
-			// 而且那一份不在刚下发的配置里 —— 服务端会直接判它 bad user key。
-			base["userkey"] = user.SnellUserKey
-		}
-		// 混淆模式两端必须一致,否则第一个记录就解不开。
-		// obfs_host 客户端可以不填(服务端不校验它),这里就不填 ——
-		// 拨测要验的是链路能不能通,不是伪装像不像。
-		if version == singbox.SnellVersion5 {
-			mode, err := singbox.ParseSnellObfsMode(string(inbound.SnellObfsMode))
-			if err != nil {
-				return nil, err
-			}
-			if mode != singbox.SnellObfsNone {
-				base["obfs_mode"] = string(mode)
-			}
-		} else {
-			mode, err := singbox.ParseSnellV6Mode(string(inbound.SnellV6Mode))
-			if err != nil {
-				return nil, err
-			}
-			if mode != singbox.SnellV6Default {
-				base["mode"] = string(mode)
-			}
-		}
-		return base, nil
+	out, err := singbox.ClientOutbound(c, "probe-out")
+	if err != nil {
+		return nil, fmt.Errorf("探测客户端:%w", err)
 	}
-
-	if inbound.Protocol == singbox.ProtocolShadowsocks {
-		// password 走 SSClientPassword,与订阅生成同一个实现。
-		// 这里另拼一遍的话,某天改了拼法只改到一处,表现是
-		// "拨测通过但用户连不上",或者反过来 —— 两条路径各自看起来都对。
-		password, err := singbox.SSClientPassword(
-			inbound.SSPassword, user.SSPassword, inbound.SSMethod)
-		if err != nil {
-			return nil, fmt.Errorf("拼接探测用的 Shadowsocks 凭据: %w", err)
-		}
-		base["type"] = "shadowsocks"
-		base["method"] = string(inbound.SSMethod)
-		base["password"] = password
-		return base, nil
-	}
-
-	if inbound.Protocol == singbox.ProtocolTrojan {
-		// TLS 那一段与 VLESS 一字不差(REALITY),只是出站类型与凭据不同:password 就是用户的 UUID。
-		base["type"] = "trojan"
-		base["password"] = user.UUID
-	} else {
-		base["type"] = "vless"
-		base["uuid"] = user.UUID
-		base["flow"] = singbox.FlowVision
-	}
-	base["tls"] = map[string]any{
-		"enabled":     true,
-		"server_name": inbound.RealityDest,
-		"utls":        map[string]any{"enabled": true, "fingerprint": "chrome"},
-		"reality": map[string]any{
-			"enabled":    true,
-			"public_key": target.RealityPublicKey,
-			"short_id":   inbound.ShortID,
-		},
-	}
-	return base, nil
+	return out.AsMap()
 }
 
 // socksReplyMeaning 把 RFC 1928 的应答码翻译成人话。

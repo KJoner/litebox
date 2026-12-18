@@ -115,6 +115,11 @@ type nodeView struct {
 type protocolOption struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
+	// 以下取自 singbox 的协议能力表(protospec.go),前端据此决定出口设置里能选什么,不按协议名自己判。
+	MultiEgress   bool   `json:"multi_egress"`
+	ChainLandable bool   `json:"chain_landable"`
+	Reality       bool   `json:"reality"`
+	Credential    string `json:"credential"`
 }
 
 // availableProtocols 按这台机器上装的 sing-box 版本给出可选协议。
@@ -125,11 +130,14 @@ type protocolOption struct {
 // 那句话放在协议这一栏的下面(表单里),而不是塞进选项本身。
 func availableProtocols(installedVersion string) []protocolOption {
 	list := []protocolOption{}
-	for _, p := range []singbox.Protocol{
-		singbox.ProtocolVLESSReality, singbox.ProtocolTrojan, singbox.ProtocolShadowsocks, singbox.ProtocolSnell,
-	} {
+	for _, p := range singbox.InboundProtocols() {
 		if node.ProtocolSupported(installedVersion, p) {
-			list = append(list, protocolOption{Value: string(p), Label: p.Label()})
+			c := p.Caps()
+			list = append(list, protocolOption{
+				Value: string(p), Label: c.Label,
+				MultiEgress: c.MultiEgress, ChainLandable: c.ChainLandable, Reality: c.Reality,
+				Credential: string(c.Credential),
+			})
 		}
 	}
 	return list

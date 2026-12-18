@@ -45,11 +45,13 @@ func (s *Server) egressesView(ctx context.Context, id int64) (map[string]any, er
 		return nil, err
 	}
 	return map[string]any{
-		"inbound_id":      in.ID,
-		"mode":            in.EgressMode,
-		"deployed_mode":   in.DeployedEgressMode,
-		"protocol":        in.Protocol,
-		"multi_supported": in.Protocol.MultiEgressSupported(),
+		"inbound_id":    in.ID,
+		"mode":          in.EgressMode,
+		"deployed_mode": in.DeployedEgressMode,
+		"protocol":      in.Protocol,
+		// 能不能开多出口由 singbox.MultiEgressBlock 一处回答,前端不按协议名自己判。
+		"multi_supported": singbox.MultiEgressBlock(in.Protocol, in.SnellSharedPSK) == "",
+		"multi_reason":    singbox.MultiEgressBlock(in.Protocol, in.SnellSharedPSK),
 		"has_fixed_chain": in.ChainTargetKind.Enabled(),
 		"max_egresses":    node.MaxEgressesPerInbound,
 		"items":           items,

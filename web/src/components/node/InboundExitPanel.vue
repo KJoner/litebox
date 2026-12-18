@@ -5,6 +5,9 @@ import {
   api,
   ApiError,
   EXTERNAL_PROTOCOL_LABEL,
+  FALLBACK_PROTOCOLS,
+  chainLandable,
+  multiEgressBlock,
   type ChainApplyResult,
   type EgressInput,
   type EgressKind,
@@ -67,6 +70,8 @@ const props = defineProps<{
   node: Node
   /** 表单里当前选的协议(新建时决定能不能开多出口) */
   protocol: NodeProtocol
+  /** 共享凭据的 Snell(没有逐用户身份,不能开多出口) */
+  snellShared?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -76,7 +81,11 @@ const emit = defineEmits<{
 
 const nodeLabel = computed(() => props.node.display_name || props.node.name)
 const isNew = computed(() => !props.inbound)
-const multiSupported = computed(() => props.protocol === 'VLESS_REALITY' || props.protocol === 'SHADOWSOCKS')
+// 能不能开多出口问后端下发的协议能力表(available_protocols),不按协议名自己判。
+const multiReason = computed(() =>
+  multiEgressBlock(props.protocol, !!props.snellShared, props.node.available_protocols ?? FALLBACK_PROTOCOLS),
+)
+const multiSupported = computed(() => multiReason.value === '')
 
 // ---------------------------------------------------------------- 模式
 
@@ -85,7 +94,7 @@ const mode = ref<ExitMode>(initialMode)
 
 const multiDisabled = computed(() => {
   if (multiSupported.value || props.inbound?.egress_mode === 'MULTI') return ''
-  return '只有 VLESS + REALITY 与 Shadowsocks(2022 与传统 AEAD)能开多出口'
+  return multiReason.value
 })
 const linearDisabled = computed(() => {
   if (props.inbound?.egress_mode === 'MULTI') {
@@ -347,7 +356,7 @@ const enabledCount = computed(() => rows.value.filter((r) => r.enabled).length)
 
 const multiBlocked = computed(() => {
   if (!multiLoaded.value) return '正在读取出口列表'
-  if (!multiSupported.value) return '这个协议不支持多出口(只有 VLESS + REALITY 与 Shadowsocks)'
+  if (!multiSupported.value) return multiReason.value
   if (!enabledCount.value) return '多出口模式至少要有一个启用的出口'
   if (rows.value.length > maxEgresses.value) return `一个入口最多 ${maxEgresses.value} 个出口`
   return ''
@@ -444,7 +453,7 @@ async function loadLinear() {
 const inboundOptions = computed<Option[]>(() =>
   linearNodes.value.flatMap((n) =>
     (n.inbounds ?? [])
-      .filter((i) => i.deployed_protocol === 'VLESS_REALITY' || i.deployed_protocol === 'SHADOWSOCKS')
+      .filter((i) => chainLandable(i.deployed_protocol, n.available_protocols))
       .map((i) => ({ value: i.id, label: `${n.display_name || n.name} / ${i.display_name}`, nodeId: n.id })),
   ),
 )

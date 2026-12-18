@@ -639,7 +639,7 @@ func (s *Store) UpdateInbound(
 			return nil, InboundEffect{}, err
 		}
 	}
-	if err := s.checkEgressMode(ctx, cur, singbox.Protocol(p.Protocol), egressMode); err != nil {
+	if err := s.checkEgressMode(ctx, cur, singbox.Protocol(p.Protocol), p.SnellSharedPSK, egressMode); err != nil {
 		return nil, InboundEffect{}, err
 	}
 	effect := InboundEffect{

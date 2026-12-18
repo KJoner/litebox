@@ -478,9 +478,61 @@ export const PROTOCOL_LABEL: Record<NodeProtocol, string> = {
 }
 
 /**
+ * 后端没带 available_protocols 时(比如从别的接口拿到的 Node)的回落:只有两种通用协议,能力照 v23.5 时的事实。
+ * 少一个选项是能被发现的,多一个不能选的选项会让人白填一遍表单。
+ */
+export const FALLBACK_PROTOCOLS: ProtocolOption[] = [
+  { value: 'VLESS_REALITY', label: 'VLESS + REALITY', multi_egress: true, chain_landable: true, reality: true, credential: 'UUID' },
+  { value: 'SHADOWSOCKS', label: 'Shadowsocks', multi_egress: true, chain_landable: true, credential: 'SS_KEY' },
+]
+
+/**
  * 用 REALITY 的协议(握手目标、密钥对、short_id 那一套):VLESS 与 Trojan。
  * 判据与后端 singbox.Protocol.UsesReality 一致,前端各处不再写 `=== 'VLESS_REALITY'`。
  */
+/**
+ * 一种入站协议的能力,取自后端的协议能力表(singbox/protospec.go,经 available_protocols 下发)。
+ * 「能不能开多出口、能不能当链式落地」一律问它,前端不按协议名自己判 —— 判据只能有一处。
+ */
+export interface ProtocolOption {
+  value: NodeProtocol
+  label: string
+  /** 协议这一层能不能开多出口;具体入口还要看有没有逐用户凭据(共享 psk 的 Snell 没有),见 multiEgressBlock */
+  multi_egress?: boolean
+  chain_landable?: boolean
+  reality?: boolean
+  /** 用户凭据取自哪一份:UUID / SS_KEY / SNELL_KEY */
+  credential?: string
+}
+
+/**
+ * 这个入口能不能开多出口:能返回空串,不能返回原因。与后端 singbox.MultiEgressBlock 同一套规则 ——
+ * 协议能不能由能力表回答,共享凭据的 Snell 没有逐用户身份、按凭据分不出出口。
+ */
+export function multiEgressBlock(
+  protocol: NodeProtocol,
+  snellShared: boolean,
+  options: ProtocolOption[] | undefined,
+): string {
+  const opt = options?.find((o) => o.value === protocol)
+  if (!opt?.multi_egress) {
+    const names = (options ?? [])
+      .filter((o) => o.multi_egress)
+      .map((o) => (o.value === 'SNELL' ? '逐用户凭据的 Snell' : o.label))
+    return `${opt?.label ?? protocol} 入口不支持多出口` + (names.length ? `(能开多出口的是 ${names.join('、')})` : '')
+  }
+  if (protocol === 'SNELL' && snellShared) {
+    return '共享凭据的 Snell 入口没有逐用户身份,按凭据分不出出口:改成逐用户凭据之后才能开多出口'
+  }
+  return ''
+}
+
+/** 这种协议的入口能不能当链式落地(能力表的 chain_landable;没带能力表时按回落列表)。 */
+export function chainLandable(protocol: string | null | undefined, options: ProtocolOption[] | undefined): boolean {
+  if (!protocol) return false
+  return !!(options ?? FALLBACK_PROTOCOLS).find((o) => o.value === protocol)?.chain_landable
+}
+
 export function usesReality(p: NodeProtocol | string | null | undefined): boolean {
   return p === 'VLESS_REALITY' || p === 'TROJAN'
 }
@@ -1026,7 +1078,7 @@ export interface Node {
    *
    * 只有 GET /api/nodes 与 GET /api/nodes/{id} 会带上它。
    */
-  available_protocols?: { value: NodeProtocol; label: string }[]
+  available_protocols?: ProtocolOption[]
   /**
    * 绑定的阿里云实例(V17),没绑定时是 null —— 据此决定要不要显示「云实例」
    * 那一块,不显示一个全是空值的卡片。只有 GET /api/nodes 与 GET /api/nodes/{id} 带它。

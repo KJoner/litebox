@@ -720,35 +720,21 @@ func chainOutboundFor(
 		t := target.Inbound
 		// 落地是多出口入口时,链路凭据按选定的出口派生(派生只有 singbox.ChainEgressCredential 一处实现,
 		// 落地渲染用户列表时走的是同一个函数)。
+		chainUser := singbox.User{Code: chainCode, UUID: chainUUID, SSPassword: chainSSPassword}
 		if t.Multi && t.EgressSeed != "" {
-			d, err := singbox.ChainEgressCredential(singbox.User{Code: chainCode, UUID: chainUUID, SSPassword: chainSSPassword},
-				t.Protocol, t.ID, t.EgressSeed)
+			d, err := singbox.ChainEgressCredential(chainUser, t.Protocol, t.ID, t.EgressSeed)
 			if err != nil {
 				return nil, fmt.Errorf("派生链路 %s 在多出口落地上的凭据: %w", chainCode, err)
 			}
-			chainUUID, chainSSPassword = d.UUID, d.SSPassword
+			chainUser = d
 		}
-		out := &singbox.ChainOutbound{
-			Protocol:    t.Protocol,
-			Server:      t.Host,
-			ServerPort:  t.Port,
-			TCPFastOpen: t.TCPFastOpen,
+		// 出站参数由 singbox.SelfClient 一处翻译(SS 的 password 拼接在那里,与拨测、订阅共用)。
+		out, err := singbox.SelfClient(t.inboundParams(), t.RealityPublicKey, chainUser, t.Host, t.Port)
+		if err != nil {
+			return nil, fmt.Errorf("链路 %s:%w", chainCode, err)
 		}
-		if t.Protocol == singbox.ProtocolShadowsocks {
-			// 拼接只有 SSClientPassword 一处实现,与拨测、订阅共用。
-			password, err := singbox.SSClientPassword(t.SSServerKey, chainSSPassword, t.SSMethod)
-			if err != nil {
-				return nil, fmt.Errorf("拼接链路 %s 的 Shadowsocks 凭据: %w", chainCode, err)
-			}
-			out.SSMethod = t.SSMethod
-			out.SSPassword = password
-			return out, nil
-		}
-		out.UUID = chainUUID
-		out.RealityDest = t.RealityDest
-		out.RealityPublicKey = t.RealityPublicKey
-		out.RealityShortID = t.RealityShortID
-		return out, nil
+		out.TCPFastOpen = t.TCPFastOpen
+		return &out, nil
 
 	case ChainTargetExternal:
 		t := target.External

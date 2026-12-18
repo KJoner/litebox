@@ -409,7 +409,8 @@ func TestExternalViaRelayKeepsSNI(t *testing.T) {
 // 转发拨测按落地的真实协议构造:Trojan 是 trojan 出站,不再被当成 VLESS;Snell 这一版没打通,如实跳过。
 func TestRelayProbeOutboundProtocols(t *testing.T) {
 	user := singbox.User{Code: "user_000001", UUID: "11111111-2222-3333-4444-555555555555"}
-	tj := &ChainInboundTarget{DisplayName: "tj", Protocol: singbox.ProtocolTrojan, RealityDest: "www.example.com"}
+	tj := &ChainInboundTarget{DisplayName: "tj", Protocol: singbox.ProtocolTrojan, RealityDest: "www.example.com",
+		RealityPublicKey: "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0", RealityShortID: "abcd1234"}
 	out, reason, err := relayProbeOutbound(tj, user, 30443)
 	if err != nil || reason != "" || out["type"] != "trojan" || out["password"] != user.UUID {
 		t.Fatalf("Trojan 落地的探测出站 = %v / %q / %v", out, reason, err)

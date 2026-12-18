@@ -349,48 +349,23 @@ func (s *Store) probeEgress(ctx context.Context, inboundID int64) (seed, name st
 func relayProbeOutbound(
 	target *ChainInboundTarget, user singbox.User, listenPort int,
 ) (map[string]any, string, error) {
-	base := map[string]any{
-		"tag": "probe-out",
-		// 连本机的 nginx 监听端口,走的是与真实用户完全相同的那条转发。
-		// 是 listen_port 而不是公网端口:探测客户端跑在这台机器上,
-		// NAT 映射的那个号码在本机的回环上没有任何东西监听。
-		"server":      "127.0.0.1",
-		"server_port": listenPort,
-	}
-	switch target.Protocol {
-	case singbox.ProtocolShadowsocks:
-		// password 走 SSClientPassword,与部署拨测、订阅生成同一个实现。
-		password, err := singbox.SSClientPassword(target.SSServerKey, user.SSPassword, target.SSMethod)
-		if err != nil {
-			return nil, "", fmt.Errorf("拼接探测用的 Shadowsocks 凭据: %w", err)
-		}
-		base["type"] = "shadowsocks"
-		base["method"] = string(target.SSMethod)
-		base["password"] = password
-		return base, "", nil
-	case singbox.ProtocolVLESSReality:
-		base["type"] = "vless"
-		base["uuid"] = user.UUID
-		base["flow"] = singbox.FlowVision
-	case singbox.ProtocolTrojan:
-		// TLS 那一段与 VLESS 一字不差(REALITY),只是出站类型与凭据不同:password 就是用户的 UUID。
-		base["type"] = "trojan"
-		base["password"] = user.UUID
-	default:
+	if target.Protocol == singbox.ProtocolSnell {
 		return nil, fmt.Sprintf("落地「%s」是 %s,经转发的拨测这一版没有打通,这一次没有拨测它",
 			target.DisplayName, target.Protocol.Label()), nil
 	}
-	base["tls"] = map[string]any{
-		"enabled":     true,
-		"server_name": target.RealityDest,
-		"utls":        map[string]any{"enabled": true, "fingerprint": "chrome"},
-		"reality": map[string]any{
-			"enabled":    true,
-			"public_key": target.RealityPublicKey,
-			"short_id":   target.RealityShortID,
-		},
+	// 连本机的转发监听端口,走的是与真实用户完全相同的那条转发。是 listen_port 而不是公网端口:
+	// 探测客户端跑在这台机器上,NAT 映射的那个号码在本机的回环上没有任何东西监听。
+	// 协议参数由 singbox.ClientOutbound 一处构建(与部署拨测、链式出站同一个函数)。
+	c, err := singbox.SelfClient(target.inboundParams(), target.RealityPublicKey, user, "127.0.0.1", listenPort)
+	if err != nil {
+		return nil, "", fmt.Errorf("探测客户端:%w", err)
 	}
-	return base, "", nil
+	out, err := singbox.ClientOutbound(c, "probe-out")
+	if err != nil {
+		return nil, "", fmt.Errorf("探测客户端:%w", err)
+	}
+	m, err := out.AsMap()
+	return m, "", err
 }
 
 // externalRelayTarget 读出外部代理的转发目标。

@@ -275,6 +275,17 @@ type ChainOutbound struct {
 	// 表现是"拨测通过但链路连不上",或者反过来。
 	SSMethod   SSMethod
 	SSPassword string
+
+	// Snell 专有(只在探测客户端里出现:Snell 这一版不能当链式落地)。SnellVersion 是【服务端】版本,
+	// 翻成客户端版本只在 ClientOutbound 里做(SnellClientVersion)。SnellShared 为真时不写 userkey ——
+	// 服务端在单用户模式下根本不读它,带上去验的就不是真实客户端走的那条路了。
+	SnellVersion  int
+	SnellPSK      string
+	SnellUserKey  string
+	SnellObfsMode SnellObfsMode
+	SnellObfsHost string
+	SnellV6Mode   SnellV6Mode
+	SnellShared   bool
 }
 
 // Render 生成节点配置。
@@ -468,6 +479,16 @@ func buildOutbounds(
 }
 
 func buildChainOutbound(c ChainOutbound, tag string) (Outbound, error) {
+	return ClientOutbound(c, tag)
+}
+
+// ClientOutbound 是「连一个自建入站(或外部代理)的客户端出站」唯一的构建函数(v24 S2)。
+//
+// 三个调用方共用它:节点配置里的链式 / 多出口出站(buildChainOutbound)、部署拨测的探测客户端、
+// 透明转发的拨测客户端。原来是三份各写各的(一份结构体、两份 map),加一种协议要改三处,
+// 而漏改一处的表现是「拨测用一份与真实配置不一样的参数去测」—— 它会给一份错的配置发绿灯。
+// 订阅里的客户端配置仍由 subscription 自己生成:那一份已经在用户的客户端里,字段与顺序要逐字节稳定。
+func ClientOutbound(c ChainOutbound, tag string) (Outbound, error) {
 	if c.Prebuilt != nil {
 		out := *c.Prebuilt
 		out.Tag = tag
@@ -501,7 +522,8 @@ func buildChainOutbound(c ChainOutbound, tag string) (Outbound, error) {
 		ServerPort:  c.ServerPort,
 		TCPFastOpen: c.TCPFastOpen,
 	}
-	if c.Protocol == ProtocolShadowsocks {
+	switch c.Protocol {
+	case ProtocolShadowsocks:
 		// 出站用 ParseOutboundSSMethod 而不是 ParseSSMethod:后者答的是
 		// "我们自己愿意跑哪几种",拿它来校验别人的线路会把机场里最常见的
 		// chacha20-ietf-poly1305 拦在这里 —— 而拦下来的时机是部署中途,
@@ -516,6 +538,46 @@ func buildChainOutbound(c ChainOutbound, tag string) (Outbound, error) {
 		out.Method = string(c.SSMethod)
 		out.Password = c.SSPassword
 		return out, nil
+
+	case ProtocolSnell:
+		// **版本要经 SnellClientVersion 翻译。** 服务端的 5 对应客户端的 4,上游刻意不提供 v5 客户端;
+		// 照着服务端的数字写 5,客户端会在 decode 阶段拒掉整份配置。翻译只有那一处实现。
+		version, err := ParseSnellVersion(c.SnellVersion)
+		if err != nil {
+			return Outbound{}, err
+		}
+		if c.SnellPSK == "" {
+			return Outbound{}, errors.New("Snell 缺少 psk")
+		}
+		out.Type = "snell"
+		out.Version = SnellClientVersion(version)
+		out.PSK = c.SnellPSK
+		if !c.SnellShared {
+			if c.SnellUserKey == "" {
+				return Outbound{}, errors.New("Snell 缺少 userkey")
+			}
+			out.UserKey = c.SnellUserKey
+		}
+		// 混淆 / 整形模式两端必须一致,否则第一个记录就解不开;只在非默认值时写(与入站同一规矩)。
+		if version == SnellVersion5 {
+			mode, err := ParseSnellObfsMode(string(c.SnellObfsMode))
+			if err != nil {
+				return Outbound{}, err
+			}
+			if mode != SnellObfsNone {
+				out.ObfsMode = string(mode)
+				out.ObfsHost = c.SnellObfsHost
+			}
+		} else {
+			mode, err := ParseSnellV6Mode(string(c.SnellV6Mode))
+			if err != nil {
+				return Outbound{}, err
+			}
+			if mode != SnellV6Default {
+				out.Mode = string(mode)
+			}
+		}
+		return out, nil
 	}
 
 	if err := ValidateUUID(c.UUID); err != nil {
@@ -527,9 +589,15 @@ func buildChainOutbound(c ChainOutbound, tag string) (Outbound, error) {
 	if c.RealityPublicKey == "" || c.RealityShortID == "" {
 		return Outbound{}, errors.New("链式落地缺少 REALITY 公钥或 short_id")
 	}
-	out.Type = "vless"
-	out.UUID = c.UUID
-	out.Flow = FlowVision
+	if c.Protocol == ProtocolTrojan {
+		// TLS 那一段与 VLESS 一字不差(REALITY),只是出站类型与凭据不同:password 就是用户的 UUID,没有 flow。
+		out.Type = "trojan"
+		out.Password = c.UUID
+	} else {
+		out.Type = "vless"
+		out.UUID = c.UUID
+		out.Flow = FlowVision
+	}
 	out.TLS = &OutboundTLS{
 		Enabled:    true,
 		ServerName: c.RealityDest,
@@ -542,6 +610,30 @@ func buildChainOutbound(c ChainOutbound, tag string) (Outbound, error) {
 		},
 	}
 	return out, nil
+}
+
+// SelfClient 把「一个自建入站 + 一份用户凭据」翻成 ClientOutbound 的输入:地址与端口由调用方给
+// (探测客户端连 127.0.0.1:监听端口,链式连落地的对外地址)。SS 的客户端 password 在这里拼
+// (SSClientPassword,与订阅同一个实现);共享 psk 的 Snell 不带 userkey。
+func SelfClient(in InboundParams, realityPublicKey string, u User, server string, port int) (ChainOutbound, error) {
+	c := ChainOutbound{Protocol: in.Protocol, Server: server, ServerPort: port}
+	switch in.Protocol {
+	case ProtocolShadowsocks:
+		password, err := SSClientPassword(in.SSPassword, u.SSPassword, in.SSMethod)
+		if err != nil {
+			return ChainOutbound{}, fmt.Errorf("拼接 Shadowsocks 凭据: %w", err)
+		}
+		c.SSMethod, c.SSPassword = in.SSMethod, password
+	case ProtocolSnell:
+		c.SnellVersion, c.SnellPSK = in.SnellVersion, in.SnellPSK
+		c.SnellObfsMode, c.SnellV6Mode = in.SnellObfsMode, in.SnellV6Mode
+		c.SnellShared = in.SharedCredential()
+		c.SnellUserKey = u.SnellUserKey
+	default:
+		c.UUID = u.UUID
+		c.RealityDest, c.RealityPublicKey, c.RealityShortID = in.RealityDest, realityPublicKey, in.ShortID
+	}
+	return c, nil
 }
 
 // ErrChainNotRouted 表示配置里的链式出站与路由规则对不上。

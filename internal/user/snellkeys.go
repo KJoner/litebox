@@ -95,5 +95,6 @@ func (s *Store) RegenerateSnellKey(ctx context.Context, id int64) (*User, error)
 	if err != nil {
 		return nil, err
 	}
-	return s.rotateCredential(ctx, id, "snell_password_encrypted", enc, false, singbox.ProtocolSnell)
+	return s.rotateCredential(ctx, id, "snell_password_encrypted", enc, false,
+		singbox.ProtocolsUsingCredential(singbox.CredentialSnellKey)...)
 }

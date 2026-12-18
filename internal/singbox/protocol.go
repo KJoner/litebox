@@ -51,20 +51,8 @@ func ParseProtocol(raw string) (Protocol, error) {
 	return "", fmt.Errorf("未知的落地协议 %q", raw)
 }
 
-// Label 是给人看的协议名,用于审计与界面。
-func (p Protocol) Label() string {
-	switch p {
-	case ProtocolShadowsocks:
-		// 不写「2022」:同一个协议下现在还有传统 AEAD,具体是哪一种看加密方法。
-		return "Shadowsocks"
-	case ProtocolSnell:
-		return "Snell"
-	case ProtocolTrojan:
-		return "Trojan + REALITY"
-	default:
-		return "VLESS + REALITY"
-	}
-}
+// Label 是给人看的协议名,用于审计与界面。名字写在能力表里(protospec.go)。
+func (p Protocol) Label() string { return p.Caps().Label }
 
 // snellMinVersion 是第一个有 snell 入站的 sing-box。
 var snellMinVersion = Version{Major: 1, Minor: 14}
@@ -79,10 +67,8 @@ var snellMinVersion = Version{Major: 1, Minor: 14}
 // 部署到一半 sing-box check 失败并回滚,而报错是一句
 // "unknown inbound type: snell" —— 它不会提"这台机器上的 sing-box 太旧"。
 func (p Protocol) MinVersion() (min Version, needs bool) {
-	if p == ProtocolSnell {
-		return snellMinVersion, true
-	}
-	return Version{}, false
+	min = p.Caps().MinVersion
+	return min, min != (Version{})
 }
 
 // LegacyInboundTag 返回 V8 之前那一版按协议现算的入站标签。
@@ -98,18 +84,16 @@ func (p Protocol) LegacyInboundTag() string {
 }
 
 // UsesReality 表示该协议需要 REALITY 的握手目标、私钥与 short_id。
-func (p Protocol) UsesReality() bool { return p == ProtocolVLESSReality || p == ProtocolTrojan }
+func (p Protocol) UsesReality() bool { return p.Caps().Reality }
 
 // UsesUUID 表示这个协议的用户凭据是 UUID(VLESS 的 uuid、Trojan 的 password)。
-// 重置 UUID 时要标脏的就是这两种协议的入口所在的机器。
-func (p Protocol) UsesUUID() bool { return p == ProtocolVLESSReality || p == ProtocolTrojan }
+// 重置 UUID 时要标脏的就是这些协议的入口所在的机器。
+func (p Protocol) UsesUUID() bool { return p.Caps().Credential == CredentialUUID }
 
-// ChainLandable 表示这个协议的入站能不能当链式出口的落地。Trojan 这一版不能:
-// 链式出站的渲染(buildChainOutbound)只会拼 VLESS 与 Shadowsocks,让它落到默认分支
-// 会拼出一个 VLESS 出站去连 Trojan 入站 —— 握手失败、部署回滚,报错落在入口机上。
-func (p Protocol) ChainLandable() bool {
-	return p == ProtocolVLESSReality || p == ProtocolShadowsocks || p == ""
-}
+// ChainLandable 表示这个协议的入站能不能当链式出口的落地:发起方的 sing-box 要拼得出连它的出站
+// (buildChainOutbound)。不能当落地的协议让它落到默认分支,会拼出一个 VLESS 出站去连别的协议的入站 ——
+// 握手失败、部署回滚,报错落在入口机上。
+func (p Protocol) ChainLandable() bool { return p.Caps().ChainLandable }
 
 // SSMethod 是 Shadowsocks 的加密方法。
 //

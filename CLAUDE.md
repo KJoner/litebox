@@ -4099,6 +4099,31 @@ TCP 三次握手在宿主机上就完成了,上游那条连接要到第一个请
   键的集合由 `TestMultiUserSnellV6ReachesClashWithUserKey` 钉着;共享 + v5 的输出由
   `TestSharedSnellClashProxyBytesUnchanged` 钉着逐字节不变。
 
+## 协议能力表与多出口通用化约束(v24)
+
+需求见用户粘贴的《协议扩展与多出口通用化(S1–S5)》。S2 把「这种协议能做什么」从散在各处的 `p == VLESS || p == SS`
+收成一张表(`internal/singbox/protospec.go`),**只统一判据,不统一底层认证**:凭据仍按各自的形状派生,渲染、拨测、
+订阅的序列化仍按协议分支 —— 那几处的差异是协议本身的差异。
+
+* **能力只问 `Protocol.Caps()`**:凭据种类(`CredentialKind`:UUID / SS_KEY / SNELL_KEY)、能不能开多出口、能不能当
+  链式落地、是不是 REALITY、最低 sing-box 版本。`Label / MinVersion / UsesReality / UsesUUID / ChainLandable /
+  MultiEgressSupported` 都只是它的投影;`InboundProtocols()` 是表单下拉与 `available_protocols` 的唯一来源。
+  加一种协议:填表、补渲染 / `ClientOutbound` / 订阅各自那一支,别的地方不该再出现协议名;
+* **「这个入口能不能开多出口」只有 `singbox.MultiEgressBlock(protocol, snellShared)` 一处**:协议这一层看能力表,
+  入口这一层看有没有逐用户身份(共享 psk 的 Snell 没有)。渲染期校验、保存出口模式(`checkEgressMode` 改成带上
+  凭据模式)、出口接口的 `multi_supported / multi_reason`、能力矩阵的「共享入站多出口」列都问它;前端的
+  `multiEgressBlock` 照同一规则读 `available_protocols` 里的能力,不再写死协议名;
+* **出口凭据派生按凭据种类走一处**(`CredentialKind.derive`):HMAC-SHA256(key = 基础凭据, 固定前缀 | 种子 | 入口 id),
+  再编码成**与基础凭据同一种形状**(UUID v4 形状 / 32 字节标准 base64 / 32 字节 base64url 无填充),下游不必知道它是
+  派生的。VLESS / SS 的派生结果与 v23.5 逐字节相同(固定前缀一个字没改)。派生出来的 User 只带这个协议用的那一份;
+* **重置一份凭据要标脏的协议由能力表现算**(`ProtocolsUsingCredential`),不在重置处手写 —— 加一种用 UUID 的协议
+  忘了回来改的表现是重置之后那种入口上旧凭据一直有效;
+* **连自建入站的客户端出站只有 `singbox.ClientOutbound` 一处构建**(+ `SelfClient` 把入站与凭据翻成它的输入):
+  节点配置里的链式 / 多出口出站、部署拨测、透明转发拨测共用。原来是三份(一份结构体、两份 map),加协议要改三处,
+  漏一处就是拨测拿与真实配置不一样的参数去测。订阅里的客户端配置不走它(已经在用户客户端里,字节要稳定);
+  `Outbound.Version` 因此是 `any`(SOCKS 是字符串 "5",Snell 是整数客户端版本);
+* 本机真实二进制实测(`livebinary_test.go`)是这一节改动的回归网:改了派生、路由或客户端出站之后跑一遍。
+
 ## 工程约束
 
 * 不假设 VLESS 用户可动态热更新,用户变化必须通过配置生成和安全重启生效;
@@ -5087,5 +5112,8 @@ v24 协议扩展与多出口通用化(分支 feat/protocol-expansion,需求是�
   体积(本机 go1.26.3 同一工具链):amd64 36,647,038 → 37,474,430(+2.3%),arm64 34,078,846 → 34,930,814(+2.5%)。
   内存(Docker 里的 Linux/amd64,同一份配置与流量,各 3 轮):启动后都约 31.6 MB;跑完全部拨测后 v1.14.0 34.7–35.5 MB、
   v1.14.10 35.8–36.8 MB(约 +1 MB)。**真机上的新装 / 升级 / 下发 / 重启 / 回滚还没做**(测试机的 Netcatty 会话没打开)
+* S2 多出口通用化 —— 已完成(协议能力表、`MultiEgressBlock`、按凭据种类派生、`ClientOutbound` 统一三处客户端出站、
+  能力矩阵加「共享入站多出口」列、前端读 `available_protocols` 的能力)。行为不变:能开多出口的仍是 VLESS 与 SS,
+  VLESS / SS 的派生凭据与链式出站逐字节不变;Go 全部测试、Playwright 232 个、本机真实二进制实测通过
 
 未完成当前阶段前,不要提前开发后续阶段的功能。

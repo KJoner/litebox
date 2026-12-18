@@ -1,9 +1,6 @@
 package singbox
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"reflect"
@@ -42,13 +39,9 @@ func ParseEgressMode(raw string) (EgressMode, error) {
 	return "", fmt.Errorf("未知的出口模式 %q(只有 FIXED 与 MULTI)", raw)
 }
 
-// MultiEgressSupported 表示这种协议的入口能不能开多出口。
-//
-// 本期只有 VLESS + REALITY 与 Shadowsocks(2022 与传统 AEAD):三者的多用户都由 sing-box 按凭据认出是谁,
-// 出口凭据可以从用户已有的那一份派生。Snell 的共享模式没有逐用户身份,Trojan 没有真机验证过,先不开。
-func (p Protocol) MultiEgressSupported() bool {
-	return p == ProtocolVLESSReality || p == ProtocolShadowsocks
-}
+// MultiEgressSupported 表示这种协议的入口能不能开多出口(协议这一层;入口那一层见 MultiEgressBlock)。
+// 判据在能力表里:sing-box 要能按逐用户凭据认出是谁(metadata.User),出口凭据才能从用户已有的那一份派生。
+func (p Protocol) MultiEgressSupported() bool { return p.Caps().MultiEgress }
 
 // EgressOutboundPrefix 是多出口出站 tag 的前缀。与链式的 chain-out- / mieru-out- 分开 ——
 // AssertChainRouted 靠前缀分辨"这个出站该被哪一种规则指向"。
@@ -106,31 +99,21 @@ func DeriveEgressUser(u User, protocol Protocol, inboundID int64, seed string) (
 	if strings.TrimSpace(seed) == "" {
 		return User{}, ErrEgressSeed
 	}
-	msg := []byte(egressCredentialLabel + seed + "|" + strconv.FormatInt(inboundID, 10))
-	out := User{Code: u.Code}
-	switch protocol {
-	case ProtocolShadowsocks:
-		if u.SSPassword == "" {
-			return User{}, fmt.Errorf("用户 %s 还没有 Shadowsocks 凭据", u.Code)
-		}
-		mac := hmac.New(sha256.New, []byte(u.SSPassword))
-		mac.Write(msg)
-		out.SSPassword = base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	case ProtocolVLESSReality, ProtocolTrojan:
-		if u.UUID == "" {
-			return User{}, fmt.Errorf("用户 %s 还没有 UUID", u.Code)
-		}
-		mac := hmac.New(sha256.New, []byte(strings.ToLower(u.UUID)))
-		mac.Write(msg)
-		b := mac.Sum(nil)[:16]
-		// 按 RFC 4122 第 4 版的形状写版本与变体位:有的客户端会校验它。
-		b[6] = (b[6] & 0x0f) | 0x40
-		b[8] = (b[8] & 0x3f) | 0x80
-		out.UUID = fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-	default:
+	if !protocol.Caps().MultiEgress {
 		return User{}, fmt.Errorf("%s 入口不支持多出口", protocol.Label())
 	}
-	return out, nil
+	kind := protocol.Caps().Credential
+	base := kind.Of(u)
+	if base == "" {
+		return User{}, fmt.Errorf("用户 %s 还没有%s", u.Code, kind.Label())
+	}
+	msg := []byte(egressCredentialLabel + seed + "|" + strconv.FormatInt(inboundID, 10))
+	v, err := kind.derive(base, msg)
+	if err != nil {
+		return User{}, err
+	}
+	// 只带这个协议要用的那一份:派生出来的用户不该碰巧带着基础的另外几份凭据,那会让下游误用。
+	return kind.with(User{Code: u.Code}, v), nil
 }
 
 // userEntry 是一个入站上实际渲染的一行用户:凭据、名字,多出口时还有它去哪个出口。
@@ -226,8 +209,8 @@ func validateEgresses(in InboundParams) error {
 		}
 		return nil
 	}
-	if !in.Protocol.MultiEgressSupported() {
-		return fmt.Errorf("%s 入口不支持多出口", in.Protocol.Label())
+	if reason := MultiEgressBlock(in.Protocol, in.SnellSharedPSK); reason != "" {
+		return errors.New(reason)
 	}
 	if in.ID <= 0 {
 		return errors.New("多出口入站没有入站 id —— 用户名里要带它,同步靠它找回倍率")
