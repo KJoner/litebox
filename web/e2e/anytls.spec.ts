@@ -110,3 +110,33 @@ test('编辑自签证书的 AnyTLS 入口:显示当前指纹,证书留空表示�
     tls_regenerate: false,
   })
 })
+
+test('自签证书勾「重新生成」:之前填进证书栏又被藏起来的内容不跟着发出去', async ({ page, api }) => {
+  adminOnly(api)
+  mockCanvas(api)
+  withAnyTLS(api)
+  api.patch('GET /api/nodes/1', (n: NodeFixture) => {
+    Object.assign(n.inbounds[0], {
+      protocol: 'ANYTLS', deployed_protocol: 'ANYTLS', tls_mode: 'SELF_SIGNED', deployed_tls_mode: 'SELF_SIGNED',
+      tls_server_name: 'cdn.example.com', reality_dest: '',
+      tls_cert_fingerprint: 'ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12',
+      tls_cert_not_after: '2036-12-18T00:00:00Z',
+    })
+  })
+  api.on('GET', '/api/nodes/1/addresses', { json: { items: [] } })
+  api.on('GET', '/api/inbound-endpoints/SINGBOX/1', { json: { items: [] } })
+  api.on('PUT', '/api/inbounds/1', (req) => ({ json: { inbound: { ...(req.body as object), id: 1 }, needs_deploy: true } }))
+  api.on('PUT', '/api/inbound-endpoints/SINGBOX/1', { json: { items: [] } })
+  await page.goto('/nodes/1/entries')
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click()
+  const dialog = page.getByRole('dialog').filter({ hasText: '编辑入口' })
+  await dialog.locator('textarea').first().fill('-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----')
+  await dialog.getByText(/重新生成/).first().click()
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect.poll(() => api.requests('PUT', '/api/inbounds/1').length).toBe(1)
+  expect(api.requests('PUT', '/api/inbounds/1')[0].body).toMatchObject({
+    tls_regenerate: true,
+    tls_cert_pem: '',
+    tls_key_pem: '',
+  })
+})

@@ -549,7 +549,9 @@ async function saveExisting(entryID: number) {
   const plan = panel?.plan()
   setBusy('正在保存入口')
   try {
-    await api.updateInbound(entryID, { ...form.value })
+    // 勾了「重新生成」时证书那两栏是藏起来的:之前填过的内容不能跟着发出去,否则后端用它、不重新生成。
+    const body = form.value.tls_regenerate ? { ...form.value, tls_cert_pem: '', tls_key_pem: '' } : { ...form.value }
+    await api.updateInbound(entryID, body)
     await api.saveInboundEndpoints('SINGBOX', entryID, endpoints.value)
   } catch (e) {
     setBusy('')

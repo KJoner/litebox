@@ -1,6 +1,7 @@
 package node
 
 import (
+	"encoding/pem"
 	"fmt"
 	"strings"
 
@@ -27,9 +28,67 @@ func normalizeTLSParams(p *InboundParams) error {
 	if err := singbox.ValidateServerName(p.TLSServerName); err != nil {
 		return err
 	}
-	p.TLSCertPEM = normalizePEM(p.TLSCertPEM)
-	p.TLSKeyPEM = normalizePEM(p.TLSKeyPEM)
+	cert, err := cleanCertPEM(p.TLSCertPEM)
+	if err != nil {
+		return err
+	}
+	key, err := cleanKeyPEM(p.TLSKeyPEM)
+	if err != nil {
+		return err
+	}
+	p.TLSCertPEM, p.TLSKeyPEM = cert, key
 	return nil
+}
+
+// cleanCertPEM 只留证书栏里的 CERTIFICATE 块并重新编码。
+//
+// 证书栏的内容会明文存库、写进节点配置,而管理员手边最常见的是 fullchain 与私钥合在一起的那个 .pem ——
+// 原样收下的话私钥就明文进了库、备份与节点配置(tls.X509KeyPair 会跳过不是证书的块,校验照样通过)。
+// 所以混进私钥直接拒绝并说清楚,不悄悄删掉:删掉之后私钥那一栏多半是空的,报错会变成一句让人摸不着头脑的话。
+func cleanCertPEM(s string) (string, error) {
+	s = normalizePEM(s)
+	if s == "" {
+		return "", nil
+	}
+	var out []byte
+	rest := []byte(s)
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		if strings.Contains(b.Type, "PRIVATE KEY") {
+			return "", fmt.Errorf("%w:证书栏里混进了私钥(%s),请把私钥单独填在私钥那一栏", singbox.ErrBadCert, b.Type)
+		}
+		if b.Type == "CERTIFICATE" {
+			out = append(out, pem.EncodeToMemory(&pem.Block{Type: b.Type, Bytes: b.Bytes})...)
+		}
+	}
+	if len(out) == 0 {
+		return "", fmt.Errorf("%w:证书栏里没有 PEM 格式的证书(-----BEGIN CERTIFICATE-----)", singbox.ErrBadCert)
+	}
+	return string(out), nil
+}
+
+// cleanKeyPEM 只留私钥栏里的第一个私钥块;证书误贴进来的部分丢掉(它们本来就是公开的)。
+func cleanKeyPEM(s string) (string, error) {
+	s = normalizePEM(s)
+	if s == "" {
+		return "", nil
+	}
+	rest := []byte(s)
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		if strings.Contains(b.Type, "PRIVATE KEY") {
+			return string(pem.EncodeToMemory(&pem.Block{Type: b.Type, Headers: b.Headers, Bytes: b.Bytes})), nil
+		}
+	}
+	return "", fmt.Errorf("%w:私钥栏里没有 PEM 格式的私钥(-----BEGIN … PRIVATE KEY-----)", singbox.ErrBadCert)
 }
 
 func normalizePEM(s string) string {

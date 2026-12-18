@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/litebox/litebox/internal/applyintent"
 	"github.com/litebox/litebox/internal/singbox"
 )
 
@@ -163,4 +164,106 @@ func mustCreateNode(t *testing.T, store *Store) *Node {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// 切到不用 REALITY 的模式时握手目标留在库里:下发之前节点上跑的还是 REALITY,订阅与链到它的发起方都还要用它。
+func TestAnyTLSModeSwitchKeepsRealityDestUntilDeployed(t *testing.T) {
+	store, _ := newTestStore(t)
+	n := mustCreateNode(t, store)
+	vless := only(t, n)
+	if vless.RealityDest == "" {
+		t.Fatal("夹具里的 VLESS 入口没有握手目标")
+	}
+	p := inboundParamsOf(vless)
+	p.Protocol, p.TLSMode, p.TLSServerName = "ANYTLS", "SELF_SIGNED", "cdn.example.com"
+	got, _, err := store.UpdateInbound(t.Context(), vless.ID, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RealityDest != vless.RealityDest || got.RealityDestPort != vless.RealityDestPort || got.TLSCertPEM == "" {
+		t.Fatalf("切到自签之后握手目标 %q:%d(原来 %q:%d),证书 %v", got.RealityDest, got.RealityDestPort,
+			vless.RealityDest, vless.RealityDestPort, got.TLSCertPEM != "")
+	}
+}
+
+// fullchain 与私钥合在一起的 .pem 贴进证书栏:拒绝并说清楚,私钥绝不明文进库;
+// 私钥栏里混着证书时只留私钥那一块。
+func TestAnyTLSCertFieldRejectsPrivateKey(t *testing.T) {
+	store, _ := newTestStore(t)
+	n := mustCreateNode(t, store)
+	cert, key, err := singbox.GenerateSelfSignedCert("cdn.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.CreateInbound(t.Context(), n.ID, InboundParams{
+		DisplayName: "AnyTLS", Protocol: "ANYTLS", ListenPort: 25443, TLSMode: "SELF_SIGNED", TLSServerName: "cdn.example.com",
+		TLSCertPEM: cert + key, TLSKeyPEM: key,
+	})
+	if !errors.Is(err, singbox.ErrBadCert) || !strings.Contains(err.Error(), "私钥") {
+		t.Fatalf("证书栏里混进私钥应当拒绝:%v", err)
+	}
+	in, err := store.CreateInbound(t.Context(), n.ID, InboundParams{
+		DisplayName: "AnyTLS", Protocol: "ANYTLS", ListenPort: 25443, TLSMode: "SELF_SIGNED", TLSServerName: "cdn.example.com",
+		TLSCertPEM: "这是我的证书\n" + cert, TLSKeyPEM: cert + key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(in.TLSCertPEM, "PRIVATE KEY") || strings.Contains(in.TLSCertPEM, "这是") ||
+		strings.Contains(in.TLSKeyPEM, "CERTIFICATE") || !strings.Contains(in.TLSKeyPEM, "PRIVATE KEY") {
+		t.Fatalf("存下来的证书 / 私钥没有清干净:\n%s\n%s", in.TLSCertPEM, in.TLSKeyPEM)
+	}
+}
+
+// 接口上传小写的协议名、不带 tls_mode:仍然保持原来的模式,不落回 REALITY。
+func TestAnyTLSLowercaseProtocolKeepsMode(t *testing.T) {
+	store, _ := newTestStore(t)
+	n := mustCreateNode(t, store)
+	in := newAnyTLSInbound(t, store, n.ID, "SELF_SIGNED", 25443)
+	p := inboundParamsOf(in)
+	p.Protocol, p.TLSMode = "anytls", ""
+	got, _, err := store.UpdateInbound(t.Context(), in.ID, p)
+	if err != nil || got.TLSMode != "SELF_SIGNED" || got.TLSCertFingerprint != in.TLSCertFingerprint {
+		t.Fatalf("小写协议名之后模式 = %q、指纹变了 %v(%v)", got.TLSMode, got.TLSCertFingerprint != in.TLSCertFingerprint, err)
+	}
+}
+
+// 落地下发成功之后,叫醒已经排在队列里的发起方(它们多半被「落地未同步」拦进了退避);
+// 没排着的不新排,回滚过(BLOCKED)的不碰。
+func TestDeploySuccessWakesQueuedChainSources(t *testing.T) {
+	svc, host, landing := chainPair(t)
+	ctx := t.Context()
+	lin, hin := only(t, landing), only(t, host)
+	if err := svc.store.SetChain(ctx, hin.ID, ChainTargetInbound, lin.ID); err != nil {
+		t.Fatal(err)
+	}
+	trig := &recordingNodeTrigger{}
+	svc.trigger = trig
+	deployed := []DeployedInbound{{ID: lin.ID}}
+
+	svc.wakeQueuedDependents(ctx, landing.ID, deployed)
+	if len(trig.dirty) != 0 {
+		t.Fatalf("发起方没排在队列里却被叫醒了:%v", trig.dirty)
+	}
+
+	if err := applyintent.Record(ctx, svc.store.db, applyintent.SingBox, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.store.db.ExecContext(ctx, `UPDATE apply_queue SET state = 'RETRY', next_attempt_at = '2099-01-01T00:00:00Z'
+		 WHERE node_id = ?`, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.wakeQueuedDependents(ctx, landing.ID, deployed)
+	if len(trig.dirty) != 1 || trig.dirty[0] != host.ID {
+		t.Fatalf("退避中的发起方应当被叫醒:%v", trig.dirty)
+	}
+
+	trig.dirty = nil
+	if _, err := svc.store.db.ExecContext(ctx, `UPDATE apply_queue SET state = 'BLOCKED' WHERE node_id = ?`, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.wakeQueuedDependents(ctx, landing.ID, deployed)
+	if len(trig.dirty) != 0 {
+		t.Fatalf("回滚过的(BLOCKED)不该自动叫醒:%v", trig.dirty)
+	}
 }

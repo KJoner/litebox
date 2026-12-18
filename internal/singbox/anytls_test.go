@@ -256,3 +256,31 @@ func TestParseTLSMode(t *testing.T) {
 		t.Error("UsesRealityWith 判错")
 	}
 }
+
+// 落地换了证书,发起方链式出站里固定的公钥跟着变 —— 配置哈希变了,比对也必须说出来
+// (与 TestEveryRenderedChangeShowsUpInDiff 同一条规矩)。
+func TestAnyTLSChainPinChangeShowsUpInDiff(t *testing.T) {
+	withPin := func(pin string) NodeParams {
+		p := chainedParams()
+		p.Inbounds[0].Chain = &ChainOutbound{
+			Protocol: ProtocolAnyTLS, Server: "203.0.113.9", ServerPort: 8443,
+			UUID: "11111111-2222-4333-8444-555555555555", TLSMode: TLSModeSelfSigned,
+			TLSServerName: "cdn.example.com", TLSPin: pin,
+		}
+		return p
+	}
+	a, err := RenderJSON(withPin("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := RenderJSON(withPin("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.SHA256 == b.SHA256 {
+		t.Fatal("换了固定的公钥却渲染出同一份配置 —— 用例本身写错了")
+	}
+	if d := Compare(a.Config, b.Config); !d.Changed || !strings.Contains(d.Summary, "证书") {
+		t.Errorf("配置哈希变了,比对却说「%s」", d.Summary)
+	}
+}

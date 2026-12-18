@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -413,6 +414,11 @@ func compareChainTLS(oldTLS, newTLS *OutboundTLS) []string {
 	if oldTLS.ServerName != newTLS.ServerName {
 		changes = append(changes, fmt.Sprintf("中转落地握手目标 %s → %s",
 			orDash(oldTLS.ServerName), orDash(newTLS.ServerName)))
+	}
+	// 落地换了证书(AnyTLS 自签 / 正式证书)时,发起方固定的公钥跟着变,配置哈希也变了;
+	// 不列出来的话「待部署」与「配置无变化」同时出现在同一个抽屉里。
+	if !slices.Equal(oldTLS.CertificatePublicKeySHA256, newTLS.CertificatePublicKeySHA256) {
+		changes = append(changes, "中转落地的证书已更换(固定的证书公钥随之更新)")
 	}
 	oldR, newR := oldTLS.Reality, newTLS.Reality
 	if oldR == nil || newR == nil {

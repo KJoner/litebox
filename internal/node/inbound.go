@@ -659,11 +659,20 @@ func (s *Store) UpdateInbound(
 	}
 	// TLS 模式同理:留空表示保持原值。归一化时空串按 REALITY —— 漏传的话一个自签证书的 AnyTLS 入口会被
 	// 悄悄改成 REALITY,而它的握手目标是空的、从没实测过。
-	if strings.TrimSpace(p.TLSMode) == "" && singbox.Protocol(p.Protocol) == cur.Protocol {
+	// 比较用归一化之后的协议:接口上传小写的 "anytls" 也是同一种协议,按原样比会把模式当成没传、落回 REALITY。
+	if parsed, perr := singbox.ParseProtocol(p.Protocol); perr == nil && strings.TrimSpace(p.TLSMode) == "" &&
+		parsed == cur.Protocol {
 		p.TLSMode = cur.TLSMode
 	}
 	if err := normalizeInboundParams(&p, cur.DisplayName); err != nil {
 		return nil, InboundEffect{}, err
+	}
+	// 切到不用 REALITY 的协议或模式时,库里的握手目标留着不清:下发成功之前节点上跑的仍是 REALITY,
+	// 订阅与链到它的发起方都还要用这个握手目标(它们按 deployed_* 判协议,握手目标却读库里的这一列)——
+	// 清掉的话,这段时间里拉到的订阅 server_name 是空的、发起方的配置渲染不出来。
+	// 渲染不用 REALITY 的入站时根本不读它,所以留着不改变配置哈希;切回来时也是一个实测过的值。
+	if !singbox.UsesRealityWith(singbox.Protocol(p.Protocol), p.TLSMode) && cur.RealityDest != "" {
+		p.RealityDest, p.RealityDestPort = cur.RealityDest, cur.RealityDestPort
 	}
 	if err := checkSingBoxSupportsProtocol(singBoxVersion, p.Protocol); err != nil {
 		return nil, InboundEffect{}, err

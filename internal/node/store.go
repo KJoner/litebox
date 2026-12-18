@@ -1350,3 +1350,22 @@ func markEgressesDeployed(ctx context.Context, tx *sql.Tx, in DeployedInbound, n
 	}
 	return nil
 }
+
+// queuedNodes 从 ids 里挑出这一种下发还排在队列里(PENDING 或 RETRY)的机器,跳过 self。
+func (s *Store) queuedNodes(ctx context.Context, kind string, self int64, ids []int64) ([]int64, error) {
+	out := make([]int64, 0)
+	for _, id := range ids {
+		if id == self {
+			continue
+		}
+		var n int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apply_queue
+			 WHERE node_id = ? AND kind = ? AND state IN ('PENDING', 'RETRY')`, id, kind).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/litebox/litebox/internal/applyintent"
 	"github.com/litebox/litebox/internal/billing"
+	"github.com/litebox/litebox/internal/chaingraph"
 	"github.com/litebox/litebox/internal/deployment"
 	"github.com/litebox/litebox/internal/externalproxy"
 	"github.com/litebox/litebox/internal/mieru"
@@ -944,7 +945,43 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 		s.logger.Error("记录部署成功状态出错", "node_id", nodeID, "error", err)
 	}
 	s.releaseChainHolds(done, nodeID, startedAt)
+	s.wakeQueuedDependents(done, nodeID, deployed)
 	return result, nil
+}
+
+// wakeQueuedDependents 在一台机器的 sing-box 成功下发之后,叫醒【已经排在下发队列里】的上游。
+//
+// 典型情形是落地换了证书(AnyTLS 自签重新生成、正式证书续期换了私钥):改证书时发起方已被标脏,但落地还没下发,
+// 发起方被「落地未同步」那道闸拦下、进了 RETRY 退避(最长 30 分钟)。落地这边一下发成功,新证书就生效了,
+// 而发起方还固定着旧公钥 —— 不叫醒的话,那条链要一直断到退避到期。
+// 只叫醒队列里本来就有的行(不新排任何下发):没排着的上游没有欠着的改动,下发它只会白连一次。
+// BLOCKED 的不碰:那是回滚过的,要管理员自己看。
+func (s *Service) wakeQueuedDependents(ctx context.Context, nodeID int64, deployed []DeployedInbound) {
+	if len(deployed) == 0 || s.trigger == nil {
+		return
+	}
+	refs := make([]chaingraph.Ref, 0, len(deployed))
+	for _, in := range deployed {
+		refs = append(refs, chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: in.ID})
+	}
+	im, err := s.store.collectImpact(ctx, s.store.db, refs)
+	if err != nil {
+		s.logger.Warn("查依赖这台机器的上游失败", "node_id", nodeID, "error", err)
+		return
+	}
+	for kind, ids := range map[string][]int64{
+		applyintent.SingBox: keys(im.singbox), applyintent.Relays: keys(im.relays), applyintent.Realm: keys(im.realm),
+	} {
+		queued, err := s.store.queuedNodes(ctx, kind, nodeID, ids)
+		if err != nil {
+			s.logger.Warn("读下发队列失败", "node_id", nodeID, "error", err)
+			continue
+		}
+		if len(queued) > 0 {
+			s.logger.Info("落地已下发,叫醒排在队列里的上游", "node_id", nodeID, "kind", kind, "nodes", queued)
+			s.wake(kind, queued...)
+		}
+	}
 }
 
 // releaseChainHolds 在这台机器的 sing-box 成功下发(或确认配置已一致)之后,放掉它上面的发起方在
