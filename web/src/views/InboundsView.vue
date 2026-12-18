@@ -15,7 +15,7 @@ import {
   type NodeInbound,
   type NodeRelay,
   type OrderScheme,
-  usesReality,
+  usesRealityWith,
 } from '@/api/client'
 import DeployStepList from '@/components/DeployStepList.vue'
 import { LbEmptyState, LbRowCard, LbStatusTag, configStatusMeta, lbDangerConfirm,
@@ -1261,7 +1261,7 @@ const columns = [
                   <a-menu-item
                     v-if="
                       (record as Row).kind === 'singbox' &&
-                      usesReality((record as SingBoxRow).inbound.protocol)
+                      usesRealityWith((record as SingBoxRow).inbound.protocol, (record as SingBoxRow).inbound.tls_mode)
                     "
                     @click="openDest(record as SingBoxRow)"
                   >

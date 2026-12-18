@@ -314,6 +314,8 @@ func stashSkip(f *ClientFacts) string {
 		return "LiteBox 的 Stash 适配器还没有 Mieru 的写法(未实现、未验证)"
 	case f.Protocol == "SNELL":
 		return "Snell 在 Stash 上没有验证过"
+	case f.Protocol == string(externalproxy.ProtocolAnyTLS):
+		return "LiteBox 的 Stash 适配器还没有 AnyTLS 的写法(未实现、未验证)"
 	case f.reality():
 		return "REALITY 在 Stash 上没有验证过"
 	case f.Protocol == string(externalproxy.ProtocolHysteria2) && f.Params.Obfs != "":
@@ -417,6 +419,20 @@ func SelfHostedFacts(cred Credentials, node Node) *ClientFacts {
 	case singbox.ProtocolTrojan:
 		f.Protocol = string(externalproxy.ProtocolTrojan)
 		f.Params = realityParams
+		f.Params.Password = cred.UUID
+	case singbox.ProtocolAnyTLS:
+		// P1 四种格式这一版都没有 AnyTLS 的写法,事实照填(兼容预览要据此写原因),序列化器会跳过它。
+		f.Protocol = string(externalproxy.ProtocolAnyTLS)
+		if node.TLSMode == singbox.TLSModeReality || node.TLSMode == "" {
+			f.Params = realityParams
+		} else {
+			f.Params = externalproxy.Params{TLS: true, SNI: node.TLSServerName, Fingerprint: "chrome"}
+			if node.TLSMode == singbox.TLSModeSelfSigned {
+				if pin, err := singbox.CertPublicKeySHA256(node.TLSCertPEM); err == nil {
+					f.Params.CertPublicKeySHA256 = []string{pin}
+				}
+			}
+		}
 		f.Params.Password = cred.UUID
 	case singbox.ProtocolSnell:
 		f.Protocol = "SNELL"

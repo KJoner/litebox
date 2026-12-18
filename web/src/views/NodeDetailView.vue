@@ -1788,6 +1788,24 @@ const needsPortForward = computed(() =>
                       </b>
                     </div>
                   </template>
+                  <template v-else-if="i.protocol === 'ANYTLS' && i.tls_mode && i.tls_mode !== 'REALITY'">
+                    <div>
+                      <span>TLS 模式</span>
+                      <b>{{ i.tls_mode === 'CERT' ? '正式证书(按 CA 校验)' : '自签证书(客户端固定指纹)' }}</b>
+                    </div>
+                    <div>
+                      <span>SNI</span>
+                      <b class="lb-mono">{{ i.tls_server_name || '未填' }}</b>
+                    </div>
+                    <div class="nd__kv-wide">
+                      <span>证书指纹</span>
+                      <b class="lb-mono">{{ i.tls_cert_fingerprint ? i.tls_cert_fingerprint.slice(0, 32) + '…' : '—' }}</b>
+                    </div>
+                    <div class="nd__kv-wide">
+                      <span>证书到期</span>
+                      <b><LbTimeText :value="i.tls_cert_not_after || null" empty="—" /></b>
+                    </div>
+                  </template>
                   <template v-else>
                     <div>
                       <span>握手目标</span>

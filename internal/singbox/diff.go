@@ -450,6 +450,22 @@ func compareRealityAttrs(oldIn, newIn Inbound) []string {
 	}
 	var changes []string
 	oldR, newR := oldIn.TLS.Reality, newIn.TLS.Reality
+	if (oldR == nil) != (newR == nil) {
+		// AnyTLS 在 REALITY 与证书之间切换:两套字段比不到一起,只报模式变了。
+		return []string{fmt.Sprintf("TLS 模式 %s → %s", tlsModeLabelOf(oldIn.TLS), tlsModeLabelOf(newIn.TLS))}
+	}
+	if oldR == nil {
+		// 证书模式:私钥与证书内容都不进 diff,只说换了。
+		if oldIn.TLS.ServerName != newIn.TLS.ServerName {
+			changes = append(changes, fmt.Sprintf("TLS 服务器名 %s → %s",
+				orDash(oldIn.TLS.ServerName), orDash(newIn.TLS.ServerName)))
+		}
+		if strings.Join(oldIn.TLS.Certificate, "\n") != strings.Join(newIn.TLS.Certificate, "\n") ||
+			strings.Join(oldIn.TLS.Key, "\n") != strings.Join(newIn.TLS.Key, "\n") {
+			changes = append(changes, "TLS 证书已更换(固定指纹的客户端需要更新订阅)")
+		}
+		return changes
+	}
 	if oldIn.TLS.ServerName != newIn.TLS.ServerName {
 		changes = append(changes, fmt.Sprintf("握手目标 %s → %s",
 			oldIn.TLS.ServerName, newIn.TLS.ServerName))
@@ -481,6 +497,8 @@ func protocolLabelOf(in Inbound) string {
 		return ProtocolVLESSReality.Label()
 	case "trojan":
 		return ProtocolTrojan.Label()
+	case "anytls":
+		return ProtocolAnyTLS.Label()
 	case "":
 		return "(无)"
 	default:

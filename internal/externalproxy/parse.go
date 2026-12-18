@@ -43,6 +43,8 @@ func ProtocolOf(uri string) Protocol {
 		return ProtocolHysteria2
 	case "tuic":
 		return ProtocolTUIC
+	case "anytls":
+		return ProtocolAnyTLS
 	default:
 		return ProtocolUnknown
 	}
@@ -72,6 +74,8 @@ func ParseURI(uri string) (Parsed, error) {
 		p, err = parseHysteria2(uri)
 	case ProtocolTUIC:
 		p, err = parseTUIC(uri)
+	case ProtocolAnyTLS:
+		p, err = parseAnyTLS(uri)
 	default:
 		return Parsed{Protocol: protocol, RawURI: uri},
 			fmt.Errorf("%w:%s", ErrUnsupported, protocol.Label())

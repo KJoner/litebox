@@ -66,6 +66,10 @@ type RelayNodeLanding struct {
 	RealityShortID   string
 	SSMethod         singbox.SSMethod
 	SSServerKey      string
+	// AnyTLS 落地的 TLS(已生效的那一份)。经中转时固定的仍是落地的证书 —— 中转只搬字节。
+	TLSMode       singbox.TLSMode
+	TLSServerName string
+	TLSCertPEM    string
 	// MultiEgress 为真时落地以多出口在跑:这条转发线路按落地已生效的出口展开,每个出口一条。
 	MultiEgress bool
 	Egresses    []EgressRef
@@ -187,6 +191,9 @@ func EntryForRelay(cred Credentials, r PhysicalRelay) (Entry, error) {
 			RealityShortID:   r.Node.RealityShortID,
 			SSMethod:         r.Node.SSMethod,
 			SSServerKey:      r.Node.SSServerKey,
+			TLSMode:          r.Node.TLSMode,
+			TLSServerName:    r.Node.TLSServerName,
+			TLSCertPEM:       r.Node.TLSCertPEM,
 			Egress:           r.Node.Egress,
 		})
 	case r.External != nil:

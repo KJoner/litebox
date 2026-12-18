@@ -95,6 +95,10 @@ type PhysicalNode struct {
 	SnellObfsHost  string
 	SnellV6Mode    string
 	SnellSharedPSK bool
+	// AnyTLS 专有,取【已经生效】的那一份(deployed_tls_*)。
+	TLSMode       singbox.TLSMode
+	TLSServerName string
+	TLSCertPEM    string
 
 	// Endpoints 是这个入口在订阅里下发的每一条地址(V16)。非空时它是
 	// 唯一依据 —— 上面那几栏 SubIPv4Address/IPv6* 只在 Endpoints 为空时
@@ -141,6 +145,9 @@ func (p PhysicalNode) Expand() []Node {
 		SnellObfsHost:    p.SnellObfsHost,
 		SnellV6Mode:      p.SnellV6Mode,
 		SnellSharedPSK:   p.SnellSharedPSK,
+		TLSMode:          p.TLSMode,
+		TLSServerName:    p.TLSServerName,
+		TLSCertPEM:       p.TLSCertPEM,
 	}
 	if len(p.Endpoints) > 0 {
 		out := make([]Node, 0, len(p.Endpoints))

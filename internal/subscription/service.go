@@ -369,7 +369,8 @@ func (s *Service) nodesFor(ctx context.Context, userID int64) ([]Node, error) {
 		       i.deployed_snell_version, i.snell_psk_encrypted,
 		       i.deployed_snell_obfs_mode, i.snell_obfs_host, i.deployed_snell_v6_mode,
 		       i.deployed_snell_shared_psk,
-		       i.reality_dest, i.reality_pubkey, i.reality_short_id, i.deployed_egress_mode
+		       i.reality_dest, i.reality_pubkey, i.reality_short_id, i.deployed_egress_mode,
+		       i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem
 		  FROM node_inbounds i
 		  JOIN nodes n ON n.id = i.node_id
 		  JOIN `+access.EffectiveInboundsView+` ei ON ei.inbound_id = i.id
@@ -393,7 +394,7 @@ func (s *Service) nodesFor(ctx context.Context, userID int64) ([]Node, error) {
 	listenFor := make(map[int64]int)
 	for rows.Next() {
 		var p PhysicalNode
-		var protocol, ssMethod, ssKeyEnc, snellPSKEnc, egressMode string
+		var protocol, ssMethod, ssKeyEnc, snellPSKEnc, egressMode, tlsMode string
 		var listenPort int
 		p.Order.Kind = OrderSingBox
 		if err := rows.Scan(&p.Order.NodeSort, &p.Order.NodeID, &p.Order.Sort, &p.Order.ID,
@@ -404,10 +405,12 @@ func (s *Service) nodesFor(ctx context.Context, userID int64) ([]Node, error) {
 			&p.SnellVersion, &snellPSKEnc,
 			&p.SnellObfsMode, &p.SnellObfsHost, &p.SnellV6Mode,
 			&p.SnellSharedPSK,
-			&p.RealityDest, &p.RealityPublicKey, &p.RealityShortID, &egressMode); err != nil {
+			&p.RealityDest, &p.RealityPublicKey, &p.RealityShortID, &egressMode,
+			&tlsMode, &p.TLSServerName, &p.TLSCertPEM); err != nil {
 			return nil, err
 		}
 		p.MultiEgress = singbox.EgressMode(egressMode) == singbox.EgressMulti
+		p.TLSMode = singbox.TLSMode(tlsMode)
 		// public_port 存 0 表示「跟随监听端口」,在这里解析而不是写库时固化 ——
 		// 固化之后管理员再改监听端口,订阅条目会继续停在旧端口上,
 		// 而他当初看到的是一个空输入框。

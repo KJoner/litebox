@@ -190,6 +190,27 @@ test.describe('@visual 状态', () => {
     await page.waitForTimeout(400)
     await expect(page.getByRole('dialog').filter({ hasText: '新增探测目标' })).toHaveScreenshot('public-target-http-light-1440.png')
   })
+
+  test('新增入口弹窗 · AnyTLS 自签证书', async ({ page, api }) => {
+    adminOnly(api)
+    mockCanvas(api)
+    api.patch('GET /api/nodes/1', (n: { available_protocols?: unknown[] }) => {
+      n.available_protocols = [
+        ...(n.available_protocols ?? []),
+        { value: 'ANYTLS', label: 'AnyTLS', multi_egress: true, chain_landable: true, reality: false, credential: 'UUID' },
+      ]
+    })
+    api.on('GET', '/api/nodes/1/addresses', { json: { items: [] } })
+    await page.goto('/nodes/1/entries')
+    await settle(page)
+    await page.locator('.ant-dropdown-button').first().getByRole('button').first().click()
+    const dialog = page.getByRole('dialog').filter({ hasText: '新增 sing-box 入口' })
+    await dialog.getByPlaceholder('例如:洛杉矶 01-SS').fill('东京 AnyTLS')
+    await dialog.getByRole('spinbutton').first().fill('32000')
+    await dialog.getByText('AnyTLS', { exact: true }).click()
+    await page.waitForTimeout(400)
+    await expect(dialog).toHaveScreenshot('inbound-anytls-light-1440.png')
+  })
 })
 
 // v23.3 链路画布:虚构拓扑(共享中继、多地址卡片、指定地址终点、待确认旧地址)在浅 / 深两种主题与手机宽度下。

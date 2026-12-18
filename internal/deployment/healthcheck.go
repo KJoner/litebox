@@ -121,6 +121,8 @@ func dialLabel(p singbox.Protocol) string {
 		return "Snell"
 	case singbox.ProtocolTrojan:
 		return "Trojan"
+	case singbox.ProtocolAnyTLS:
+		return "AnyTLS"
 	default:
 		return "VLESS"
 	}

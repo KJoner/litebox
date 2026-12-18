@@ -92,6 +92,12 @@ type Node struct {
 	// 而发不出 userkey 的客户端(1.19.35 之前的 mihomo)也因此能用它。
 	SnellSharedPSK bool
 
+	// AnyTLS 专有(v24)。三项都取节点上【已经生效】的那一份(deployed_tls_*):自签证书模式下订阅固定的
+	// 是节点上跑着的那张证书,改了证书还没下发时用户手上的指纹仍要对得上旧的那张。
+	TLSMode       singbox.TLSMode
+	TLSServerName string
+	TLSCertPEM    string
+
 	// Egress 非 nil 表示这是多出口入口(v23.5)上一个出口的条目:凭据由用户的基础凭据按
 	// (入口, 出口种子) 派生,不是用户手上那一份原样。派生只在 EntryFor 里做一次。
 	Egress *EgressCred
@@ -209,6 +215,8 @@ func entryFor(cred Credentials, node Node) (Entry, error) {
 			Outbound:    func(o OutboundOptions) any { return shadowsocksOutbound(o, password, node) },
 			Proxy:       func(name string) any { return shadowsocksProxy(name, password, node) },
 		}, nil
+	case singbox.ProtocolAnyTLS:
+		return anytlsEntry(cred.UUID, node)
 	case singbox.ProtocolTrojan:
 		// password 就是用户的 UUID —— 与节点配置渲染(users[].password = UUID)同一个来源。
 		return Entry{

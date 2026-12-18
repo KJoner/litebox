@@ -104,13 +104,24 @@ func CapabilityMatrix() []CapabilityRow {
 		{"SNELL", "Snell(逐用户凭据)", Node{DisplayName: "x", Host: "203.0.113.1", Port: 9000, Protocol: singbox.ProtocolSnell,
 			SnellVersion: 6, SnellPSK: "psk"}, yes("", true),
 			"要节点上的 sing-box ≥ 1.14;v6 进 Clash 那一份(version 6 + userkey)要 mihomo ≥ 1.19.35,旧版遇到 v6 拒绝整份配置;v5 进不了 Clash"},
+		{"ANYTLS_REALITY", "AnyTLS + REALITY", anytlsNode(reality, singbox.TLSModeReality), yes("", false),
+			"v24 新增。mihomo 的 anytls 没有 reality-opts,所以进不了 Clash;没有验证过的分享链接写法"},
+		{"ANYTLS_CERT", "AnyTLS(正式证书)", anytlsNode(reality, singbox.TLSModeCert), yes("", false),
+			"客户端按系统 CA 校验、SNI 是证书上的域名;保存时校验证书链与域名。没有在真机上验证过(测试机没有域名)"},
+		{"ANYTLS_SELF_SIGNED", "AnyTLS(自签证书)", anytlsNode(reality, singbox.TLSModeSelfSigned), yes("", false),
+			"不跳过校验:sing-box 固定证书公钥(要客户端 ≥ 1.13,旧版遇到这个字段整份配置解析失败),mihomo 固定整张证书的指纹;没有通用的分享链接写法"},
 		{"SNELL_SHARED", "Snell(共享凭据)", Node{DisplayName: "x", Host: "203.0.113.1", Port: 9000, Protocol: singbox.ProtocolSnell,
 			SnellVersion: 5, SnellPSK: "psk", SnellSharedPSK: true}, no("共享 psk:没有分用户流量,只有入口整体流量"),
 			"撤销一个人 = 换 psk = 所有人一起断;停用、过期、超额的用户照样连得上"},
 	}
 	// 真机验过的组合(证据,不是能力):能不能由能力表回答,验没验过只能登记。本机真实二进制实测不算真机。
-	realChain := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true}
-	realMulti := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true}
+	// v24 真机(djj-ph 入口 + shlii-NY 落地,sing-box 1.14.10):SS2022 入口链到 Trojan / AnyTLS 自签落地,
+	// Trojan、逐用户 Snell v5 / v6、AnyTLS REALITY / 自签的多出口,真实客户端逐条取回的出口 IP 与出口一一对上。
+	// AnyTLS 的 REALITY 当落地、正式证书两格没有在真机上验过(后者测试机没有域名)。
+	realChain := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true, "TROJAN": true,
+		"ANYTLS_SELF_SIGNED": true}
+	realMulti := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true, "TROJAN": true,
+		"SNELL": true, "ANYTLS_REALITY": true, "ANYTLS_SELF_SIGNED": true}
 	for _, s := range self {
 		cols := map[string]CapabilityCell{
 			"selfhost": yes("", true), "metering": s.metering,
@@ -166,6 +177,7 @@ func CapabilityMatrix() []CapabilityRow {
 		{externalproxy.ProtocolTrojan, externalproxy.Params{Password: "pw", TLS: true, SNI: "cdn.example.net"}},
 		{externalproxy.ProtocolHysteria2, externalproxy.Params{Password: "pw", TLS: true, SNI: "cdn.example.net"}},
 		{externalproxy.ProtocolTUIC, externalproxy.Params{UUID: cred.UUID, Password: "pw", TLS: true, SNI: "cdn.example.net"}},
+		{externalproxy.ProtocolAnyTLS, externalproxy.Params{Password: "pw", TLS: true, SNI: "cdn.example.net"}},
 	}
 	for _, x := range ext {
 		cols := map[string]CapabilityCell{
@@ -196,6 +208,20 @@ func CapabilityMatrix() []CapabilityRow {
 		rows = append(rows, CapabilityRow{Key: "EXT_" + string(x.p), Label: "外部 " + x.p.Label(), Kind: "EXTERNAL", Columns: cols})
 	}
 	return rows
+}
+
+// anytlsNode 是 AnyTLS 某一种 TLS 模式的代表性条目。自签那一种现生成一张证书:指纹由它算出来,
+// 不写死一份证书在代码里(写死的证书会被扫描器当成泄露的私钥)。
+func anytlsNode(reality Node, mode singbox.TLSMode) Node {
+	n := withProto(reality, singbox.ProtocolAnyTLS)
+	n.TLSMode = mode
+	if mode != singbox.TLSModeReality {
+		n.TLSServerName = "cdn.example.com"
+	}
+	if mode == singbox.TLSModeSelfSigned {
+		n.TLSCertPEM, _, _ = singbox.GenerateSelfSignedCert(n.TLSServerName)
+	}
+	return n
 }
 
 func withProto(n Node, p singbox.Protocol) Node {

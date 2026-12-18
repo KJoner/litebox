@@ -450,7 +450,19 @@ export type NodeBillingMode = 'EGRESS' | 'BOTH'
  * SHADOWSOCKS 用 2022 系列的加密方法与两级 PSK,不用 REALITY。
  * 一个节点只跑一种 —— 表单按它决定显示哪一组字段。
  */
-export type NodeProtocol = 'VLESS_REALITY' | 'SHADOWSOCKS' | 'SNELL' | 'TROJAN'
+export type NodeProtocol = 'VLESS_REALITY' | 'SHADOWSOCKS' | 'SNELL' | 'TROJAN' | 'ANYTLS'
+
+/**
+ * AnyTLS 入口的 TLS 模式(v24)。REALITY 与 VLESS 同一套握手目标与密钥对;CERT 是正式证书(客户端按 CA 校验);
+ * SELF_SIGNED 是面板生成的自签证书(客户端固定指纹,绝不跳过校验)。取值与后端 singbox.ParseTLSMode 一致。
+ */
+export type TLSMode = 'REALITY' | 'CERT' | 'SELF_SIGNED'
+
+export const TLS_MODE_LABEL: Record<TLSMode, string> = {
+  REALITY: 'REALITY —— 不需要证书与域名',
+  CERT: '正式证书 —— 客户端按 CA 校验',
+  SELF_SIGNED: '自签证书 —— 客户端固定指纹',
+}
 
 /** Snell 的服务端版本。5 走 HTTP/TLS 混淆,6 走流量整形。 */
 export type SnellVersion = 5 | 6
@@ -475,6 +487,7 @@ export const PROTOCOL_LABEL: Record<NodeProtocol, string> = {
   SHADOWSOCKS: 'Shadowsocks',
   SNELL: 'Snell',
   TROJAN: 'Trojan + REALITY',
+  ANYTLS: 'AnyTLS',
 }
 
 /**
@@ -537,6 +550,15 @@ export function usesReality(p: NodeProtocol | string | null | undefined): boolea
   return p === 'VLESS_REALITY' || p === 'TROJAN'
 }
 
+/**
+ * 这个入口的 TLS 是不是 REALITY:VLESS 与 Trojan 永远是,AnyTLS 看 TLS 模式(空串按 REALITY)。
+ * 与后端 singbox.UsesRealityWith / node.Inbound.RealityTLS 同一判据 —— 握手目标、扫描按钮都按它显示。
+ */
+export function usesRealityWith(p: NodeProtocol | string | null | undefined, tlsMode?: string | null): boolean {
+  if (p === 'ANYTLS') return !tlsMode || tlsMode === 'REALITY'
+  return usesReality(p)
+}
+
 /** Snell 版本的说明。只在这里写一遍。 */
 export const SNELL_VERSION_LABEL: Record<number, string> = {
   5: 'v5 —— HTTP/TLS 混淆',
@@ -585,6 +607,7 @@ export const PROTOCOL_SHORT: Record<NodeProtocol, string> = {
   SHADOWSOCKS: 'SS2022',
   SNELL: 'Snell',
   TROJAN: 'Trojan',
+  ANYTLS: 'AnyTLS',
 }
 
 /**
@@ -887,6 +910,14 @@ export interface NodeInbound {
   reality_short_id: string
   handshake_max_record_size: number
   handshake_checked_at: string | null
+  /** AnyTLS 的 TLS 模式与证书(v24);别的协议为空串。证书与私钥本身不下发,只给指纹与到期时间。 */
+  tls_mode?: TLSMode | ''
+  tls_server_name?: string
+  deployed_tls_mode?: TLSMode | ''
+  deployed_tls_server_name?: string
+  /** 当前证书的 SHA-256 指纹(小写十六进制)与到期时间(RFC3339);没有证书时为空串 */
+  tls_cert_fingerprint?: string
+  tls_cert_not_after?: string
   chain_target_kind: ChainTargetKind
   chain_target_inbound_id: number
   chain_target_external_id: number
@@ -943,6 +974,15 @@ export interface NodeInboundInput {
   tcp_fast_open: boolean
   reality_dest?: string
   reality_dest_port?: number
+  /**
+   * 以下五项只在 ANYTLS 下提交(v24)。tls_mode 留空:新增按 REALITY、编辑保持原值。
+   * 证书与私钥**留空表示保持原来的那一张**(私钥从不回显);自签模式下原来没有证书、或 tls_regenerate 为真时面板生成一张。
+   */
+  tls_mode?: TLSMode | ''
+  tls_server_name?: string
+  tls_cert_pem?: string
+  tls_key_pem?: string
+  tls_regenerate?: boolean
   access_tier_id?: number
   sort_order?: number
   subscription_enabled?: boolean
@@ -3608,6 +3648,7 @@ export type ExternalProtocol =
   | 'TROJAN'
   | 'HYSTERIA2'
   | 'TUIC'
+  | 'ANYTLS'
   | 'SOCKS'
   | 'UNKNOWN'
 
@@ -3619,6 +3660,7 @@ export const EXTERNAL_PROTOCOL_LABEL: Record<ExternalProtocol, string> = {
   TROJAN: 'Trojan',
   HYSTERIA2: 'Hysteria2',
   TUIC: 'TUIC',
+  ANYTLS: 'AnyTLS',
   SOCKS: 'SOCKS5',
   UNKNOWN: '未知协议',
 }

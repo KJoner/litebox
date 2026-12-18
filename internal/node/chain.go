@@ -85,6 +85,12 @@ type ChainInboundTarget struct {
 	SSMethod    singbox.SSMethod
 	SSServerKey string
 
+	// AnyTLS 落地的 TLS(v24),取节点上【正在生效】的那一份(deployed_tls_*),与 deployed_protocol 同一个口径:
+	// 证书模式下发起方固定的是落地此刻跑着的那张证书的公钥。
+	TLSMode       singbox.TLSMode
+	TLSServerName string
+	TLSCertPEM    string
+
 	// Multi 表示这个落地是多出口入口(v23.5)。那时链路凭据按发起方选的出口派生:EgressID / EgressSeed 是那个出口。
 	Multi      bool
 	EgressID   int64
@@ -98,6 +104,7 @@ func (t *ChainInboundTarget) inboundParams() singbox.InboundParams {
 		ID: t.ID, Protocol: t.Protocol,
 		RealityDest: t.RealityDest, ShortID: t.RealityShortID,
 		SSMethod: t.SSMethod, SSPassword: t.SSServerKey,
+		TLSMode: t.TLSMode, TLSServerName: t.TLSServerName, TLSCertPEM: t.TLSCertPEM,
 	}
 }
 
@@ -1124,20 +1131,23 @@ func (s *Store) resolveHop(ctx context.Context, hop *chaingraph.Hop) (*ChainTarg
 //     整份配置都下发不了 —— 而那条线路本来就还没进任何人的订阅。
 func (s *Store) chainInboundTarget(ctx context.Context, id int64) (*ChainInboundTarget, bool, error) {
 	var t ChainInboundTarget
-	var protocol, ssMethod, ssKeyEnc, egressMode string
+	var protocol, ssMethod, ssKeyEnc, egressMode, tlsMode string
 	var publicPort, listenPort int
 	err := s.db.QueryRowContext(ctx, `
 		SELECT i.id, i.node_id, i.display_name, n.display_name, n.host,
 		       n.ssh_port, i.public_port, i.listen_port,
 		       i.deployed_protocol, i.deployed_ss_method, i.deployed_tcp_fast_open,
-		       i.ss_password_encrypted, i.reality_dest, i.reality_pubkey, i.reality_short_id, i.egress_mode
+		       i.ss_password_encrypted, i.reality_dest, i.reality_pubkey, i.reality_short_id, i.egress_mode,
+		       i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem
 		  FROM node_inbounds i
 		  JOIN nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
 		 WHERE i.id = ? AND i.deleted_at IS NULL`, id).Scan(
 		&t.ID, &t.NodeID, &t.DisplayName, &t.NodeName, &t.Host,
 		&t.NodeSSHPort, &publicPort, &listenPort,
 		&protocol, &ssMethod, &t.TCPFastOpen,
-		&ssKeyEnc, &t.RealityDest, &t.RealityPublicKey, &t.RealityShortID, &egressMode)
+		&ssKeyEnc, &t.RealityDest, &t.RealityPublicKey, &t.RealityShortID, &egressMode,
+		&tlsMode, &t.TLSServerName, &t.TLSCertPEM)
+	t.TLSMode = singbox.TLSMode(tlsMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, fmt.Errorf("%w: 落地入站 id=%d", ErrInboundNotFound, id)
 	}

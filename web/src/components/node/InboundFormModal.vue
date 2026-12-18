@@ -23,7 +23,9 @@ import {
   type InboundEndpointInput,
   type ChainApplyResult,
   type LinearChainPlan,
-  usesReality,
+  usesRealityWith,
+  TLS_MODE_LABEL,
+  type TLSMode,
 } from '@/api/client'
 import EndpointsEditor from './EndpointsEditor.vue'
 import InboundExitPanel from './InboundExitPanel.vue'
@@ -132,6 +134,12 @@ const form = ref({
   // 只在新增时随表单一起提交。**编辑已有入口时它是只读的** ——
   // 写入必须经 ApplyHandshakeDest 实测通过,而那是一个独立的动作。
   reality_dest: '',
+  // AnyTLS 的 TLS(v24)。证书与私钥**留空表示保持原来的那一张**(私钥从不回显),所以编辑时这两栏永远是空的。
+  tls_mode: 'REALITY' as TLSMode,
+  tls_server_name: '',
+  tls_cert_pem: '',
+  tls_key_pem: '',
+  tls_regenerate: false,
   access_tier_id: 0,
   sort_order: 0,
   subscription_enabled: true,
@@ -192,6 +200,12 @@ watch(
           unmetered: i.unmetered,
           traffic_rate_pct: i.traffic_rate_pct ?? 100,
           reality_dest: i.reality_dest,
+          // tls_mode 必须回填:留空时后端保持原值,但表单上显示的与提交的就对不上了。
+          tls_mode: (i.tls_mode || 'REALITY') as TLSMode,
+          tls_server_name: i.tls_server_name ?? '',
+          tls_cert_pem: '',
+          tls_key_pem: '',
+          tls_regenerate: false,
           access_tier_id: i.access_tier_id,
           sort_order: i.sort_order,
           subscription_enabled: i.subscription_enabled,
@@ -208,6 +222,12 @@ watch(
           snell_v6_mode: 'default',
           snell_shared_psk: false,
           reality_dest: '',
+          // 新建 AnyTLS 默认自签证书:不需要握手目标实测,也不需要域名,面板生成证书、客户端固定指纹。
+          tls_mode: 'SELF_SIGNED',
+          tls_server_name: '',
+          tls_cert_pem: '',
+          tls_key_pem: '',
+          tls_regenerate: false,
           listen_port: 0,
           public_port: 0,
           ipv6_public_port: 0,
@@ -355,8 +375,8 @@ const snellUnavailable = computed(
  */
 const protocolSwitchBlocked = computed(() => {
   const cur = props.inbound
-  if (!cur || !usesReality(form.value.protocol)) return ''
-  if (usesReality(cur.protocol)) return ''
+  if (!cur || !usesRealityWith(form.value.protocol, form.value.tls_mode)) return ''
+  if (usesRealityWith(cur.protocol, cur.tls_mode)) return ''
   if (!cur.handshake_checked_at) {
     return '这个入口还没有实测过握手目标。REALITY 要求目标返回的每个 TLS 记录不超过 8192 字节,超限时握手会静默失败:客户端连不上,而节点上一切正常。请先跑一次「实测握手目标」。'
   }
@@ -384,8 +404,22 @@ const ipv6NameWillChange = computed(() => {
 function entryProblem(): string {
   if (!form.value.display_name.trim()) return '请填写入口名称'
   if (!form.value.listen_port) return '请填写主机监听端口'
+  if (form.value.protocol === 'ANYTLS' && form.value.tls_mode === 'CERT') {
+    if (!form.value.tls_server_name.trim()) return '正式证书要填 SNI 域名(证书上的那个域名)'
+    const hasCert = !!props.inbound?.tls_cert_fingerprint && props.inbound?.tls_mode === 'CERT'
+    if (!hasCert && (!form.value.tls_cert_pem.trim() || !form.value.tls_key_pem.trim())) {
+      return '正式证书要上传证书链与私钥'
+    }
+  }
   return ''
 }
+
+/** 当前这个 AnyTLS 入口已有的证书(模式没变时才算数 —— 换了模式,原来那张证书不再适用)。 */
+const currentCert = computed(() => {
+  const cur = props.inbound
+  if (!cur || cur.protocol !== 'ANYTLS' || cur.tls_mode !== form.value.tls_mode || !cur.tls_cert_fingerprint) return null
+  return { fingerprint: cur.tls_cert_fingerprint, notAfter: cur.tls_cert_not_after ?? '' }
+})
 
 function setBusy(label: string) {
   running.value = label
@@ -609,7 +643,61 @@ async function saveExisting(entryID: number) {
       </a-form-item>
       <!-- 握手目标只在 VLESS 下出现:Shadowsocks 根本不用 REALITY,
            摆一个用不上的输入框会让人以为它有意义。 -->
-      <a-form-item v-if="usesReality(form.protocol)" label="REALITY 握手目标">
+      <!-- AnyTLS 的 TLS 层有三种模式,REALITY 只是其中一种。 -->
+      <template v-if="form.protocol === 'ANYTLS'">
+        <a-form-item label="TLS 模式">
+          <a-radio-group v-model:value="form.tls_mode" size="small" button-style="solid">
+            <a-radio-button v-for="(label, m) in TLS_MODE_LABEL" :key="m" :value="m">{{ label.split(' —— ')[0] }}</a-radio-button>
+          </a-radio-group>
+          <div class="ifm__hint">{{ TLS_MODE_LABEL[form.tls_mode] }}。</div>
+          <div class="ifm__hint">
+            <template v-if="form.tls_mode === 'REALITY'">
+              <b>Clash / mihomo 用不了</b>:mihomo 的 anytls 没有 REALITY 选项,这一条不进 Clash 订阅;也没有通用的分享链接。
+              sing-box 客户端可用。
+            </template>
+            <template v-else-if="form.tls_mode === 'SELF_SIGNED'">
+              不跳过证书校验:sing-box 订阅里固定证书公钥(<b>要求客户端 sing-box ≥ 1.13</b>,旧版遇到这个字段整份配置解析失败),
+              Clash / mihomo 订阅里固定整张证书的指纹。没有通用的分享链接写法。换证书之后所有人要重新拉一次订阅。
+            </template>
+            <template v-else>
+              客户端按系统根证书校验、SNI 是下面填的域名;sing-box、Clash / mihomo 与 anytls:// 分享链接都可用。
+              保存时会校验证书链、域名与有效期,自签证书请选「自签证书」。证书到期前要回来换一张。
+            </template>
+            Surge / Loon / Quantumult X / Stash 这一版都没有 AnyTLS 的写法。
+          </div>
+        </a-form-item>
+        <template v-if="form.tls_mode !== 'REALITY'">
+          <a-form-item :label="form.tls_mode === 'CERT' ? 'SNI 域名(证书上的域名)' : 'SNI(可留空)'">
+            <a-input v-model:value="form.tls_server_name" placeholder="例如:cdn.example.com" />
+          </a-form-item>
+          <a-form-item label="证书">
+            <div v-if="currentCert" class="ifm__hint">
+              当前证书指纹 <span class="lb-mono">{{ currentCert.fingerprint.slice(0, 16) }}…</span>
+              <template v-if="currentCert.notAfter">,到期 {{ currentCert.notAfter.slice(0, 10) }}</template>。
+              下面两栏留空表示保持这一张。
+            </div>
+            <a-checkbox v-if="form.tls_mode === 'SELF_SIGNED' && currentCert" v-model:checked="form.tls_regenerate">
+              重新生成自签证书(所有人要重新拉一次订阅,旧订阅里固定的指纹会对不上)
+            </a-checkbox>
+            <template v-if="!form.tls_regenerate">
+              <a-textarea
+                v-model:value="form.tls_cert_pem"
+                :auto-size="{ minRows: 2, maxRows: 6 }"
+                class="lb-mono"
+                :placeholder="form.tls_mode === 'SELF_SIGNED' ? '留空由面板生成一张自签证书;也可以贴自己的证书(PEM)' : '证书链(PEM):叶子证书在前,中间证书在后'"
+              />
+              <a-textarea
+                v-model:value="form.tls_key_pem"
+                :auto-size="{ minRows: 2, maxRows: 6 }"
+                class="lb-mono"
+                style="margin-top: var(--sp-2)"
+                placeholder="私钥(PEM)。只存主密钥加密后的密文,从不回显"
+              />
+            </template>
+          </a-form-item>
+        </template>
+      </template>
+      <a-form-item v-if="usesRealityWith(form.protocol, form.tls_mode)" label="REALITY 握手目标">
         <div class="ifm__dest-cur">
           <span v-if="form.reality_dest" class="lb-mono">{{ form.reality_dest }}</span>
           <span v-else class="ifm__dim">尚未选择</span>

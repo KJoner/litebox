@@ -88,6 +88,10 @@ func SingBoxOutbound(
 		out.Type = "trojan"
 		out.Password = p.Password
 
+	case ProtocolAnyTLS:
+		out.Type = "anytls"
+		out.Password = p.Password
+
 	case ProtocolHysteria2:
 		out.Type = "hysteria2"
 		out.Password = p.Password
@@ -172,6 +176,8 @@ func tlsSection(p Params, server string) *singbox.OutboundTLS {
 		ServerName: p.SNI,
 		Insecure:   p.Insecure,
 		ALPN:       p.ALPN,
+		// 固定证书公钥与 insecure 同时存在时 sing-box 以固定为准(它把校验换成比对公钥),原样带上即可。
+		CertificatePublicKeySHA256: p.CertPublicKeySHA256,
 	}
 	if tls.ServerName == "" && !looksLikeIP(server) {
 		tls.ServerName = server

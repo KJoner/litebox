@@ -121,6 +121,17 @@ func ClashProxy(
 			GRPCOpts:  clashGRPC(p),
 		}, nil
 
+	case ProtocolAnyTLS:
+		// mihomo 的 anytls 没有 reality-opts(v1.19.35 的选项里没有),它的 fingerprint 固定的是整张证书的
+		// sha256 —— 公钥指纹翻不过去。两种都退出 Clash 订阅,不猜、不降级成跳过校验。
+		if p.RealityPublicKey != "" {
+			return nil, fmt.Errorf("%w:mihomo 的 anytls 不支持 REALITY", ErrUnsupported)
+		}
+		if len(p.CertPublicKeySHA256) > 0 {
+			return nil, fmt.Errorf("%w:这条线路固定的是证书公钥,mihomo 只能固定整张证书的指纹", ErrUnsupported)
+		}
+		return &clashAnyTLS{clashBase: base, Type: "anytls", Password: p.Password, UDP: true, SNI: sni, clashTLS: tls}, nil
+
 	case ProtocolHysteria2:
 		return &clashHysteria2{
 			clashBase: base,
@@ -243,6 +254,16 @@ type clashTrojan struct {
 	Network   string         `yaml:"network,omitempty"`
 	WSOpts    *clashWSOpts   `yaml:"ws-opts,omitempty"`
 	GRPCOpts  *clashGRPCOpts `yaml:"grpc-opts,omitempty"`
+}
+
+// clashAnyTLS 是 mihomo 的 anytls proxy(SNI 那一项叫 sni,与 trojan 一样)。
+type clashAnyTLS struct {
+	clashBase `yaml:",inline"`
+	Type      string `yaml:"type"`
+	Password  string `yaml:"password"`
+	UDP       bool   `yaml:"udp"`
+	SNI       string `yaml:"sni,omitempty"`
+	clashTLS  `yaml:",inline"`
 }
 
 type clashHysteria2 struct {

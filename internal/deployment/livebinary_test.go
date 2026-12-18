@@ -483,6 +483,24 @@ func (r *liveRig) realityInbound(id int64, proto singbox.Protocol, users []singb
 	}, pub
 }
 
+// anytlsInbound 是 AnyTLS 入站:REALITY 模式与 VLESS 同一套参数,证书模式用面板生成的自签证书
+// (探测客户端按部署时同一个函数固定它的公钥)。
+func (r *liveRig) anytlsInbound(id int64, mode singbox.TLSMode, users []singbox.User) (singbox.InboundParams, string) {
+	if mode == singbox.TLSModeReality {
+		in, pub := r.realityInbound(id, singbox.ProtocolAnyTLS, users)
+		in.TLSMode = mode
+		return in, pub
+	}
+	cert, key, err := singbox.GenerateSelfSignedCert("cdn.example.com")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return singbox.InboundParams{
+		ID: id, Tag: fmt.Sprintf("in-%d", id), Protocol: singbox.ProtocolAnyTLS, ListenPort: freePort(r.t),
+		TLSMode: mode, TLSServerName: "cdn.example.com", TLSCertPEM: cert, TLSKeyPEM: key, Users: users,
+	}, ""
+}
+
 func (r *liveRig) ssInbound(id int64, method singbox.SSMethod, users []singbox.User) singbox.InboundParams {
 	key, err := singbox.GenerateSSKey()
 	if err != nil {
@@ -651,6 +669,13 @@ func TestLiveBinaryProtocols(t *testing.T) {
 	snell5Multi := r.snellInbound(12, singbox.SnellVersion5, false, users)
 	snell5Multi.SnellObfsMode = singbox.SnellObfsHTTP
 	snell5Expect := r.withEgresses(&snell5Multi, 120, "hkt")
+	// AnyTLS(S5):REALITY 与自签证书两种 TLS 模式,各自单出口与多出口。
+	anyReality, anyRealityPub := r.anytlsInbound(13, singbox.TLSModeReality, users)
+	anySelf, _ := r.anytlsInbound(14, singbox.TLSModeSelfSigned, users)
+	anyRealityMulti, anyRealityMultiPub := r.anytlsInbound(15, singbox.TLSModeReality, users)
+	anyRealityExpect := r.withEgresses(&anyRealityMulti, 150, "hkt", "hinet")
+	anySelfMulti, _ := r.anytlsInbound(16, singbox.TLSModeSelfSigned, users)
+	anySelfExpect := r.withEgresses(&anySelfMulti, 160, "hkt", "hinet")
 
 	r.runLiveCases([]liveCase{
 		{in: vless, pub: vlessPub},
@@ -665,6 +690,10 @@ func TestLiveBinaryProtocols(t *testing.T) {
 		{in: trojanMulti, pub: trojanMultiPub, expect: trojanExpect},
 		{in: snell6Multi, expect: snell6Expect},
 		{in: snell5Multi, expect: snell5Expect},
+		{in: anyReality, pub: anyRealityPub},
+		{in: anySelf},
+		{in: anyRealityMulti, pub: anyRealityMultiPub, expect: anyRealityExpect},
+		{in: anySelfMulti, expect: anySelfExpect},
 	})
 }
 
@@ -693,9 +722,21 @@ func TestLiveBinaryChains(t *testing.T) {
 			hkt = id
 		}
 	}
+	// AnyTLS 落地(S5):自签证书单出口(发起方固定落地证书的公钥),REALITY 多出口(选定出口)。
+	anySelf, _ := r.anytlsInbound(43, singbox.TLSModeSelfSigned, nil)
+	anyMulti, anyMultiPub := r.anytlsInbound(44, singbox.TLSModeReality, nil)
+	anyExpect := r.withEgresses(&anyMulti, 440, "hinet")
+	var hinet int64
+	for id, want := range anyExpect {
+		if want == "exit:hinet" {
+			hinet = id
+		}
+	}
 	landings := []liveLanding{
 		{in: trojanSingle, pub: trojanSinglePub, want: "exit:direct"},
 		{in: trojanMulti, pub: trojanMultiPub, pinned: hkt, want: "exit:hkt"},
+		{in: anySelf, want: "exit:direct"},
+		{in: anyMulti, pub: anyMultiPub, pinned: hinet, want: "exit:hinet"},
 	}
 
 	landingAPI := freePort(t)
@@ -759,5 +800,36 @@ func TestLiveBinaryChains(t *testing.T) {
 	}
 	if t.Failed() {
 		t.Logf("落地计数器:%v", counters)
+	}
+}
+
+// TestLiveBinaryAnyTLSPinEnforced 证明自签证书模式真的在校验:客户端固定的是另一张证书的公钥时必须连不上 ——
+// 「固定一张证书」与「跳过校验」只差这一条,不验它的话,一份把 insecure 偷偷写进去的配置会照样全绿。
+func TestLiveBinaryAnyTLSPinEnforced(t *testing.T) {
+	r := newLiveRig(t)
+	users := liveUsers(t, 1)
+	in, _ := r.anytlsInbound(61, singbox.TLSModeSelfSigned, users)
+	r.startNamed("anytls-pin", singbox.NodeParams{APIPort: freePort(t), LogLevel: "info", Inbounds: []singbox.InboundParams{in}})
+	time.Sleep(2 * time.Second)
+
+	target := ProbeTarget{Tag: in.Tag}
+	if got, err := r.probeSingle(in, target, users[0]); err != nil || got != "exit:direct" {
+		t.Fatalf("固定正确的证书应当连得上:%q / %v", got, err)
+	}
+	other, _, err := singbox.GenerateSelfSignedCert("cdn.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := in
+	wrong.TLSCertPEM = other
+	got, err := r.probeSingle(wrong, target, users[0])
+	if err == nil {
+		t.Fatalf("固定另一张证书的公钥居然也连上了(取回 %q):证书根本没在校验", got)
+	}
+	// 失败必须出在证书那一步,不然这个用例证明不了任何事。客户端校验失败时会给服务端发一个 bad_certificate 告警,
+	// 服务端日志里记的正是这一句(探测客户端自己的日志在它退出时就没了)。
+	b, _ := os.ReadFile(filepath.Join(r.dir, "anytls-pin.log"))
+	if !strings.Contains(string(b), "bad certificate") {
+		t.Fatalf("失败原因不是证书校验(%v),服务端日志:%q", err, b)
 	}
 }

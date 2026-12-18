@@ -43,6 +43,9 @@ const (
 	ProtocolTrojan      Protocol = "TROJAN"
 	ProtocolHysteria2   Protocol = "HYSTERIA2"
 	ProtocolTUIC        Protocol = "TUIC"
+	// ProtocolAnyTLS 是 AnyTLS(v24)。TLS 是协议自带的(没有不开 TLS 这一说),走 TCP,
+	// 节点上的精简构建拨得动(sing-box 核心自带,不要构建标签),nginx 也透传得了。
+	ProtocolAnyTLS Protocol = "ANYTLS"
 	// ProtocolSOCKS 是 SOCKS5(v23.5)。**只能当出口**(多出口、链式落地、转发落地),不进任何订阅:
 	// 它的认证是明文的,发给用户等于把上游账号交出去;而它最常见的来源恰恰是只在某台主机内网才连得上的
 	// 家宽出口,发出去也连不上。见 SubscribableAsEntry。
@@ -65,6 +68,8 @@ func (p Protocol) Label() string {
 		return "Hysteria2"
 	case ProtocolTUIC:
 		return "TUIC"
+	case ProtocolAnyTLS:
+		return "AnyTLS"
 	case ProtocolSOCKS:
 		return "SOCKS5"
 	default:
@@ -89,7 +94,7 @@ func (p Protocol) Supported() bool { return p != ProtocolUnknown && p != "" }
 // 管理员不会想到那是节点二进制的构建选项。
 func (p Protocol) DialableByNode() bool {
 	switch p {
-	case ProtocolShadowsocks, ProtocolVMess, ProtocolVLESS, ProtocolTrojan, ProtocolSOCKS:
+	case ProtocolShadowsocks, ProtocolVMess, ProtocolVLESS, ProtocolTrojan, ProtocolAnyTLS, ProtocolSOCKS:
 		return true
 	}
 	return false
@@ -183,6 +188,10 @@ type Params struct {
 	ALPN        []string `json:"alpn,omitempty"`
 	Insecure    bool     `json:"insecure,omitempty"`
 	Fingerprint string   `json:"fingerprint,omitempty"` // uTLS
+	// CertPublicKeySHA256 是固定的服务端证书公钥指纹(sing-box 的 certificate_public_key_sha256,base64),
+	// 自签证书的线路靠它而不是跳过校验。只有 sing-box 那一侧说得出它:mihomo 的 fingerprint 固定的是
+	// 整张证书,这一项翻不过去,那条线路因此不进 Clash 订阅(不猜、不降级成跳过校验)。
+	CertPublicKeySHA256 []string `json:"cert_public_key_sha256,omitempty"`
 	// REALITY(机场也有卖 VLESS+REALITY 的)。
 	RealityPublicKey string `json:"reality_public_key,omitempty"`
 	RealityShortID   string `json:"reality_short_id,omitempty"`
@@ -234,6 +243,12 @@ func (p Params) Equal(other Params) bool {
 	if len(other.ALPN) == 0 {
 		other.ALPN = nil
 	}
+	if len(p.CertPublicKeySHA256) == 0 {
+		p.CertPublicKeySHA256 = nil
+	}
+	if len(other.CertPublicKeySHA256) == 0 {
+		other.CertPublicKeySHA256 = nil
+	}
 	return reflect.DeepEqual(p, other)
 }
 
@@ -259,9 +274,12 @@ func (p Params) Validate(protocol Protocol) error {
 		if strings.TrimSpace(p.UUID) == "" {
 			return errors.New("UUID 不能为空")
 		}
-	case ProtocolTrojan, ProtocolHysteria2:
+	case ProtocolTrojan, ProtocolHysteria2, ProtocolAnyTLS:
 		if p.Password == "" {
 			return errors.New("密码不能为空")
+		}
+		if protocol == ProtocolAnyTLS && !p.TLS {
+			return errors.New("AnyTLS 必须开 TLS")
 		}
 	case ProtocolTUIC:
 		if strings.TrimSpace(p.UUID) == "" {

@@ -53,7 +53,8 @@ func markDeployedWithCurrent(t *testing.T, svc *Service, id int64) {
 	deployed := make([]DeployedInbound, 0, len(n.Inbounds))
 	for _, in := range n.Inbounds {
 		deployed = append(deployed, DeployedInbound{
-			ID: in.ID, Protocol: in.Protocol, SSMethod: in.SSMethod, TCPFastOpen: in.TCPFastOpen})
+			ID: in.ID, Protocol: in.Protocol, SSMethod: in.SSMethod, TCPFastOpen: in.TCPFastOpen,
+			TLSMode: in.TLSMode, TLSServerName: in.TLSServerName, TLSCertPEM: in.TLSCertPEM})
 	}
 	if err := svc.store.MarkDeployed(t.Context(), id, desired.SHA256, deployed); err != nil {
 		t.Fatalf("记录已部署哈希: %v", err)

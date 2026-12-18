@@ -172,9 +172,15 @@ func (u InboundUser) Credential() string {
 }
 
 type InboundTLS struct {
-	Enabled    bool          `json:"enabled"`
-	ServerName string        `json:"server_name"`
-	Reality    RealityConfig `json:"reality"`
+	Enabled    bool   `json:"enabled"`
+	ServerName string `json:"server_name"`
+	// Certificate / Key 是证书模式的 AnyTLS(v24 S5)内联的 PEM,按行拆开(sing-box 收字符串数组)。
+	// 写在 server_name 之后、reality 之前:VLESS / Trojan 的这两项为空,omitempty 之后字节与原来相同。
+	Certificate []string `json:"certificate,omitempty"`
+	Key         []string `json:"key,omitempty"`
+	// Reality 是指针 + omitempty:证书模式的 AnyTLS 不该带一个 enabled=false 的 REALITY 空壳
+	// (与「Shadowsocks 入站不渲染 tls」同一条道理);REALITY 入站上它永远非 nil,序列化结果与原来逐字节相同。
+	Reality *RealityConfig `json:"reality,omitempty"`
 }
 
 type RealityConfig struct {
@@ -298,6 +304,9 @@ type OutboundTLS struct {
 	// 而同一条线路在用户自己的客户端里是好的。
 	Insecure bool     `json:"insecure,omitempty"`
 	ALPN     []string `json:"alpn,omitempty"`
+	// CertificatePublicKeySHA256 固定服务端叶子证书的公钥(base64(sha256(SPKI DER)),sing-box 1.12+)。
+	// 设了它就不再走 CA 校验、也不校验主机名 —— 自签证书的 AnyTLS 与节点之间的拨测、链式用它(v24 S5)。
+	CertificatePublicKeySHA256 []string `json:"certificate_public_key_sha256,omitempty"`
 	// UTLS 让链式这一跳的 ClientHello 与真实浏览器一致。
 	// REALITY 服务端会校验它,不带的话握手直接被拒。
 	UTLS    *OutboundUTLS    `json:"utls,omitempty"`

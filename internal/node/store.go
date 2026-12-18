@@ -1062,6 +1062,11 @@ type DeployedInbound struct {
 	SnellSharedPSK bool
 	// Unmetered 是这次下发时这个入口有没有计量(V15),采集按它判。
 	Unmetered bool
+	// TLSMode / TLSServerName / TLSCertPEM 是 AnyTLS 这次下发的 TLS 模式与证书(v24)。订阅按它们固定证书 ——
+	// 必须是节点上跑着的那一张,改了证书还没下发时用户手上的指纹仍要对得上旧的那张。
+	TLSMode       string
+	TLSServerName string
+	TLSCertPEM    string
 	// RateSeparated 是这次下发时这个入口的用户名是不是单独计数的写法(倍率不是 1×,或多出口)。
 	RateSeparated bool
 	// MultiEgress 与 EgressIDs 是这次下发时的出口模式与渲染进去的出口(v23.5)。订阅只下发这些出口。
@@ -1105,11 +1110,13 @@ func (s *Store) MarkDeployed(
 			       deployed_snell_version = ?, deployed_snell_obfs_mode = ?,
 			       deployed_snell_v6_mode = ?, deployed_snell_shared_psk = ?,
 			       deployed_unmetered = ?, deployed_rate_separated = ?,
+			       deployed_tls_mode = ?, deployed_tls_server_name = ?, deployed_tls_cert_pem = ?,
 			       updated_at = ?
 			 WHERE id = ? AND node_id = ?`,
 			string(in.Protocol), in.SSMethod, in.TCPFastOpen,
 			in.SnellVersion, in.SnellObfsMode, in.SnellV6Mode, in.SnellSharedPSK,
 			in.Unmetered, in.RateSeparated,
+			in.TLSMode, in.TLSServerName, in.TLSCertPEM,
 			now, in.ID, id); err != nil {
 			return err
 		}
@@ -1145,7 +1152,8 @@ func (s *Store) MarkDeployed(
 			       deployed_tcp_fast_open = 0, deployed_snell_version = 0,
 			       deployed_snell_obfs_mode = '', deployed_snell_v6_mode = '',
 			       deployed_snell_shared_psk = 0, deployed_unmetered = 0,
-			       deployed_rate_separated = 0, deployed_egress_mode = 'FIXED', updated_at = ?
+			       deployed_rate_separated = 0, deployed_egress_mode = 'FIXED',
+			       deployed_tls_mode = '', deployed_tls_server_name = '', deployed_tls_cert_pem = '', updated_at = ?
 			 WHERE id = ?`, now, inboundID); err != nil {
 			return err
 		}

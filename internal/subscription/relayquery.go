@@ -46,6 +46,8 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 		       COALESCE(b.reality_dest, ''), COALESCE(b.reality_pubkey, ''),
 		       COALESCE(b.reality_short_id, ''),
 		       COALESCE(b.id, 0), COALESCE(b.deployed_egress_mode, 'FIXED'),
+		       COALESCE(b.deployed_tls_mode, ''), COALESCE(b.deployed_tls_server_name, ''),
+		       COALESCE(b.deployed_tls_cert_pem, ''),
 		       COALESCE(p.protocol, ''), COALESCE(p.params_encrypted, ''),
 		       COALESCE(p.raw_uri_encrypted, ''), COALESCE(p.server, '')
 		  FROM node_relays r
@@ -81,6 +83,7 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 			extServer                          string
 			landingID                          int64
 			landingMode                        string
+			tlsMode, tlsServerName, tlsCert    string
 		)
 		if err := rows.Scan(&p.Order.NodeSort, &p.Order.NodeID, &p.Order.Sort, &p.Order.ID,
 			&p.DisplayName, &p.Host, &p.SubIPv4Address, &p.IPv6Address,
@@ -88,6 +91,7 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 			&engine, &kind, &protocol, &ssMethod, &tfo, &ssKeyEnc,
 			&realityDest, &realityPub, &realitySI,
 			&landingID, &landingMode,
+			&tlsMode, &tlsServerName, &tlsCert,
 			&extProtocol, &extParamsEnc, &extURI, &extServer); err != nil {
 			return nil, err
 		}
@@ -108,6 +112,9 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 				RealityDest:      realityDest,
 				RealityPublicKey: realityPub,
 				RealityShortID:   realitySI,
+				TLSMode:          singbox.TLSMode(tlsMode),
+				TLSServerName:    tlsServerName,
+				TLSCertPEM:       tlsCert,
 			}
 			// 解析失败回落到 VLESS:这一列只由 MarkDeployed 写入,
 			// 出现未知值说明库被人手工改过。回落而不是报错,

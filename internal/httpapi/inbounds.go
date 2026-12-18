@@ -108,6 +108,13 @@ type inboundRequest struct {
 	// RealityDest 为空时用默认候选目标的第一个(仅 VLESS)。
 	RealityDest     string `json:"reality_dest"`
 	RealityDestPort int    `json:"reality_dest_port"`
+	// 以下五项只在 ANYTLS 下有意义(v24)。tls_mode 留空按 REALITY;证书与私钥留空表示保持原来的
+	// (私钥从不回显),自签模式下原来没有证书或 tls_regenerate 为真时由面板生成。
+	TLSMode       string `json:"tls_mode"`
+	TLSServerName string `json:"tls_server_name"`
+	TLSCertPEM    string `json:"tls_cert_pem"`
+	TLSKeyPEM     string `json:"tls_key_pem"`
+	TLSRegenerate bool   `json:"tls_regenerate"`
 	// AccessTierID 为 0:新增落到普通组,编辑时**保持原值** ——
 	// 漏传把 VIP 入口降成普通组等于给全体用户开门,而且不报错。
 	AccessTierID int64 `json:"access_tier_id"`
@@ -139,6 +146,11 @@ func (req inboundRequest) params() node.InboundParams {
 		TCPFastOpen:         req.TCPFastOpen,
 		RealityDest:         strings.TrimSpace(req.RealityDest),
 		RealityDestPort:     req.RealityDestPort,
+		TLSMode:             strings.TrimSpace(req.TLSMode),
+		TLSServerName:       strings.TrimSpace(req.TLSServerName),
+		TLSCertPEM:          req.TLSCertPEM,
+		TLSKeyPEM:           req.TLSKeyPEM,
+		TLSRegenerate:       req.TLSRegenerate,
 		AccessTierID:        req.AccessTierID,
 		SortOrder:           req.SortOrder,
 		SubscriptionEnabled: req.SubscriptionEnabled,

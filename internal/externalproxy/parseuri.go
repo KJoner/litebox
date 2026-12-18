@@ -135,6 +135,30 @@ func parseTrojan(uri string) (Parsed, error) {
 	}, nil
 }
 
+// parseAnyTLS 解析 anytls://password@host:port/?sni=...&insecure=1#name(anytls-go 的 URI 格式)。
+// TLS 是协议自带的,永远为真;security=reality 的写法(pbk / sid)照 applyTLS 收下。
+func parseAnyTLS(uri string) (Parsed, error) {
+	u, name, err := parseStdURI(uri, "anytls")
+	if err != nil {
+		return Parsed{}, err
+	}
+	server, port, err := splitHostPort(u.Host)
+	if err != nil {
+		return Parsed{}, err
+	}
+	password := u.User.Username()
+	if password == "" {
+		return Parsed{}, errors.New("anytls 链接缺少密码")
+	}
+	params := Params{Password: password, TLS: true}
+	applyTLS(&params, u.Query())
+	params.TLS = true
+	return Parsed{
+		Protocol: ProtocolAnyTLS, Name: CleanName(name),
+		Server: server, Port: port, Params: params, RawURI: uri,
+	}, nil
+}
+
 // parseHysteria2 解析 hysteria2:// 与 hy2://。
 func parseHysteria2(uri string) (Parsed, error) {
 	u, name, err := parseStdURI(uri, "hysteria2", "hy2")

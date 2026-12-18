@@ -115,7 +115,7 @@ type Capabilities struct {
 }
 
 // inboundProtocols 是面板能在自建入口上跑的协议,顺序就是表单下拉里的顺序。
-var inboundProtocols = []Protocol{ProtocolVLESSReality, ProtocolTrojan, ProtocolShadowsocks, ProtocolSnell}
+var inboundProtocols = []Protocol{ProtocolVLESSReality, ProtocolTrojan, ProtocolAnyTLS, ProtocolShadowsocks, ProtocolSnell}
 
 var protocolCaps = map[Protocol]Capabilities{
 	ProtocolVLESSReality: {
@@ -133,6 +133,15 @@ var protocolCaps = map[Protocol]Capabilities{
 		// 拿 UUID 现编一个 userkey 等于给链路凭据加一种没人管的派生,需求里也没有。
 		Label: "Snell", Credential: CredentialSnellKey, MultiEgress: true, ChainLandable: false,
 		MinVersion: snellMinVersion,
+	},
+	ProtocolAnyTLS: {
+		// v24 S5:sing-box 核心自带,入站按 users[].name 设 metadata.User(能开多出口);凭据复用 UUID(当 password)。
+		// Reality 这一栏是 false:AnyTLS 用不用 REALITY 看入口的 TLS 模式(InboundParams.RealityTLS),
+		// 协议这一层答不了。链式落地:发起方的出站由 ClientOutbound 按落地的 TLS 模式拼(REALITY 或固定证书公钥)。
+		// MinVersion 1.13:anytls 入站 1.12 就有,但证书模式下部署拨测与链式出站固定证书公钥用的
+		// certificate_public_key_sha256 是 1.13 加的 —— 1.12 上那份配置 decode 就失败。
+		Label: "AnyTLS", Credential: CredentialUUID, MultiEgress: true, ChainLandable: true,
+		MinVersion: Version{Major: 1, Minor: 13},
 	},
 	ProtocolTrojan: {
 		// TLS 那一层直接复用 VLESS 的 REALITY,用户凭据复用 UUID(当作 Trojan 的 password)。

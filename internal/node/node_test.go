@@ -67,6 +67,8 @@ func inboundParamsOf(in *Inbound) InboundParams {
 		TCPFastOpen:     in.TCPFastOpen,
 		RealityDest:     in.RealityDest,
 		RealityDestPort: in.RealityDestPort,
+		TLSMode:         in.TLSMode,
+		TLSServerName:   in.TLSServerName,
 		AccessTierID:    in.AccessTierID,
 		SortOrder:       in.SortOrder,
 		PublicRemark:    in.PublicRemark,

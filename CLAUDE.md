@@ -33,7 +33,7 @@ V18 把管理后台与用户门户的**视觉层**换成 iOS 风格(纯白圆角
 浅 / 深两套主题),布局、路由、接口与文案一个字没动。
 **自建节点的落地协议到 V13 才第一次变长** —— 在此之前 V4~V12 一个字没加。
 现在是 VLESS + REALITY、Shadowsocks(2022 与 V22.8 起的传统 AEAD)、Mieru、Snell,
-以及 VNext 加的 Trojan + REALITY 五种:那是我们自己要运维的东西,与登记别人配好的线路是两件事
+VNext 加的 Trojan + REALITY,以及 v24 加的 AnyTLS(REALITY / 正式证书 / 自签证书三种 TLS)六种:那是我们自己要运维的东西,与登记别人配好的线路是两件事
 (外部导入已支持的协议不等于自建安装已支持,见「能力矩阵」)。
 
 ## 架构约束
@@ -4095,7 +4095,7 @@ TCP 三次握手在宿主机上就完成了,上游那条连接要到第一个请
   入口表单「哪些客户端用得上」与详情页把这条写出来,能力矩阵的备注同样写;
 * **共享凭据仍然强制 v5**:它现在照顾的是 1.19.35 之前的 mihomo 与别的发不出 userkey 的客户端,而那些客户端不认 v6;
   认得 v6 的 mihomo 也认得 userkey,直接用逐用户 + v6;
-* **没有在 mihomo 1.19.35 上真连过**:证据表里逐用户 v6 的 Clash 那一格仍是「写得出来」。字段名照 mihomo 的源码与文档写,
+* **v24 在 mihomo 1.19.35(Linux)上真连过**(证据表登记了):逐用户 v6 的 Clash 那一格是「已真连」。字段名照 mihomo 的源码与文档写,
   键的集合由 `TestMultiUserSnellV6ReachesClashWithUserKey` 钉着;共享 + v5 的输出由
   `TestSharedSnellClashProxyBytesUnchanged` 钉着逐字节不变。
 
@@ -4136,7 +4136,42 @@ TCP 三次握手在宿主机上就完成了,上游那条连接要到第一个请
   判据仍是 `snellInClash`),v5 的多出口条目整个不进 Clash。**Snell 仍不能当链式落地**:链路凭据(chain_xxxxxx)
   只有 UUID 与 SS 密钥两份,拿 UUID 现编一个 userkey 等于加一种没人管的派生;经转发的拨测也仍然跳过;
 * **能力矩阵里「能不能」与「验没验过」分开**:能不能由能力表现算,验没验过是登记的证据(`realChain` / `realMulti`)——
-  本机真实二进制实测不算真机,新打开的能力在真机验过之前显示「未实测」。
+  本机真实二进制实测不算真机,新打开的能力在真机验过之前显示「未实测」。客户端证据的 TLS 形态把「固定证书」
+  (`tls-pin`,自签)与「按 CA 校验」(`tls`,正式证书)分开:两者的证据不能互相顶替。
+
+关于 AnyTLS(S5,迁移 0063):
+
+| TLS 模式 | 服务端 | sing-box 客户端 | Clash / mihomo | 分享链接 |
+|---|---|---|---|---|
+| REALITY | 与 VLESS 同一套(握手目标实测、密钥对、short_id) | 能 | **不能**(mihomo 的 anytls 没有 reality-opts) | 没有 |
+| 正式证书(CERT) | 证书链与私钥内联进配置 | 按系统 CA 校验 | 能 | `anytls://`(按 CA 校验) |
+| 自签证书(SELF_SIGNED) | 面板生成或管理员上传 | **固定证书公钥**,要客户端 ≥ 1.13 | **固定整张证书的指纹**(`fingerprint`) | 没有 |
+
+* **AnyTLS 是 `node_inbounds` 的一种 protocol**,凭据复用 UUID(当 password),能开多出口、能当链式落地与多出口目标,
+  与 VLESS 对齐。默认模式是 REALITY(`ParseTLSMode("")`,存量行与旧请求都落到它);新建表单默认自签。
+  「用不用 REALITY」对 AnyTLS 由模式决定,一律问 `UsesRealityWith(protocol, mode)` / `InboundParams.RealityTLS()`,
+  前端 `usesRealityWith`;只按协议判的话,自签入口会被要求先测握手目标;
+* **绝不跳过证书校验,也绝不悄悄降级**:自签入口在 sing-box 那一份里写 `certificate_public_key_sha256`
+  (证书公钥 SPKI 的 sha256,base64),在 Clash 那一份里写 `fingerprint`(整张叶子证书 DER 的 sha256,十六进制)——
+  两边钉的对象不同,各自只有一处实现(`CertPublicKeySHA256` / `CertFingerprintSHA256`)。写不出就跳过并写原因:
+  REALITY 进不了 Clash、自签进不了 URI 与 P1 客户端(Surge / Loon / Quantumult X / Stash 这一版没有 AnyTLS 的写法);
+  外部线路带公钥固定的也进不了 Clash(mihomo 认的是另一种指纹,翻不过去)。**自签证书要客户端 sing-box ≥ 1.13**,
+  旧版遇到这个字段整份配置解析失败 —— 表单与能力矩阵上写明;
+* **证书内联进配置**(`certificate` / `key` 两个字符串数组),不另写文件 ——「配置不落盘」那一条因此对证书同样成立。
+  私钥主密钥加密存 `tls_key_encrypted`,接口与审计都不出现;证书只下发指纹与到期时间;
+* **证书检查分两档**(`CheckServerCert`):保存时严格(到期、未生效、正式证书按系统根证书验证链与域名),
+  渲染时宽松(只验配对、能解析、域名格式)—— 一张刚过期的证书不能让整台机器的配置渲染不出来、所有入口一起断;
+  正式证书的 SNI 不收 IP;
+* **订阅、链式落地与透明转发都只用 `deployed_tls_*`**(由部署成功写入),与 `deployed_protocol` 同一条道理:
+  换了证书到下发成功之间,订阅仍给旧的指纹 —— 真机验过:换证书后订阅不变、旧客户端照常连;下发后订阅换成新指纹、
+  拿旧指纹的客户端被拒(`unrecognized remote public key`)。**换自签证书 = 所有人要重新拉一次订阅**,表单上写明;
+* **编辑时 `tls_mode` 留空 = 保持原值**(与 SnellVersion 同约定);证书与私钥留空 = 保持当前那张;
+  自签模式没有证书或勾了「重新生成」时由面板生成(ECDSA P-256、10 年、SAN 是填的 SNI);正式证书没有证书拒绝保存。
+  模式、SNI、证书三者任何一个变了都置 `NeedsDeploy`,审计只写「证书已更换(新指纹 …)」;
+* **外部 AnyTLS**:链接 `anytls://password@host:port?sni=…`,sing-box 出站 JSON 收 `certificate_public_key_sha256`;
+  **自带 CA 的(`certificate` / `certificate_path`)这一版不收**,让人改用公钥固定 —— 面板不替别人的线路信任一个 CA;
+* SQLite 的 0063 重建 `node_inbounds`(第一行 `-- litebox:foreign-keys-off`:`inbound_egresses` 挂着 ON DELETE CASCADE,
+  外键开着时 DROP TABLE 会把出口列表级联删光);PG 只换约束、加列。`anytls_upgrade_test.go` 钉着出口行一条不少。
 
 ## 工程约束
 
@@ -5125,15 +5160,28 @@ v24 协议扩展与多出口通用化(分支 feat/protocol-expansion,需求是�
   逐入站逐用户逐出口核对取回的身份与计数器名。v1.14.0 与 v1.14.10 的 Windows 版各跑一遍全过。
   体积(本机 go1.26.3 同一工具链):amd64 36,647,038 → 37,474,430(+2.3%),arm64 34,078,846 → 34,930,814(+2.5%)。
   内存(Docker 里的 Linux/amd64,同一份配置与流量,各 3 轮):启动后都约 31.6 MB;跑完全部拨测后 v1.14.0 34.7–35.5 MB、
-  v1.14.10 35.8–36.8 MB(约 +1 MB)。**真机上的新装 / 升级 / 下发 / 重启 / 回滚还没做**(测试机的 Netcatty 会话没打开)
+  v1.14.10 35.8–36.8 MB(约 +1 MB)。真机(djj-ph:Alpine aarch64 / OpenRC / NAT;shlii-NY:Alpine x86_64 / OpenRC)上
+  新装、从 1.14.0 升级、下发、重启与回滚都跑过
 * S2 多出口通用化 —— 已完成(协议能力表、`MultiEgressBlock`、按凭据种类派生、`ClientOutbound` 统一三处客户端出站、
   能力矩阵加「共享入站多出口」列、前端读 `available_protocols` 的能力)。行为不变:能开多出口的仍是 VLESS 与 SS,
   VLESS / SS 的派生凭据与链式出站逐字节不变;Go 全部测试、Playwright 232 个、本机真实二进制实测通过
 * S3 Trojan + REALITY 补齐 —— 已完成(能力表打开多出口与链式落地;多出口渲染、订阅按出口展开、链到单出口 / 多出口
   Trojan 落地的单元测试;外部 Trojan + REALITY 的链接与 JSON 导入翻成节点出站与 Clash proxy;本机真实二进制:
   Trojan 多出口逐出口取回对应身份、基础凭据被拒,VLESS 入口链到 Trojan 单出口 / 多出口落地取回落地出口的身份、
-  落地链路计数器有流量)。**没有在真机上验过**
+  落地链路计数器有流量)。真机:SS2022 入口链到纽约的 Trojan 落地、Trojan 多出口(直连 + 经纽约),
+  出口 IP 逐条对上,基础 UUID 连多出口入口被拒
 * S4 Snell 多出口 —— 已完成(本机真实二进制先验 v5 / v6 逐用户 userkey 分到不同出口,再打开能力表;渲染派生一致、
-  共享 psk 被拦并写原因、订阅 sing-box 每出口一条、Clash 只收 v6)。mihomo 1.19.35 真连与真机出口 IP 见下面的真机记录
+  共享 psk 被拦并写原因、订阅 sing-box 每出口一条、Clash 只收 v6)。真机:v5 / v6 逐用户多出口用 sing-box 1.14.10
+  客户端逐条取回的出口 IP 对上;mihomo 1.19.35 用 `?format=clash` 那一份(v6 + userkey)连上、出口对上
+* S5 AnyTLS —— 已完成(迁移 0063 双库;三种 TLS 模式、证书生成与校验、内联证书、REALITY 复用;多出口、链式落地与目标、
+  订阅三种格式按客户端支持出条目、外部链接与 JSON 导入、能力矩阵与证据;表单的模式 / SNI / 证书 / 指纹,节点详情显示)。
+  本机真实二进制:REALITY 与自签各单出口 / 多出口、自签与 REALITY 当链式落地、错误的公钥固定被拒(服务端日志
+  `bad certificate`)。真机(djj-ph 入口、shlii-NY 落地,sing-box 1.14.10):从 0062 的测试库升级后两台仍「已同步」;
+  AnyTLS REALITY 多出口、自签多出口、SS2022 入口链到 AnyTLS 自签落地、外部导入的 AnyTLS(公钥固定)当出口,
+  部署逐出口拨测全绿,sing-box 客户端两个用户逐条取回的出口 IP 都对;mihomo 1.19.35 用自签指纹连上、指纹错误被拒;
+  错误口令被拒;换自签证书后订阅等到下发才换指纹;落地停服时强制下发入口机自动回滚并点名 AnyTLS 落地那一跳;
+  账本只有真实用户代码与链路代码。djj-ph 上 4 个入口(2 个 AnyTLS)的 sing-box 常驻约 40 MB。
+  Playwright 全部 236 个(+4:功能 3、截图基线 1 张)。**没有验证**:正式证书模式(测试机没有域名)、AnyTLS REALITY 当链式落地的
+  真机拨测(只有本机真实二进制)、P1 四种客户端(这一版不出 AnyTLS)
 
 未完成当前阶段前,不要提前开发后续阶段的功能。

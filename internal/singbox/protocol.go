@@ -47,6 +47,8 @@ func ParseProtocol(raw string) (Protocol, error) {
 		return ProtocolSnell, nil
 	case ProtocolTrojan:
 		return ProtocolTrojan, nil
+	case ProtocolAnyTLS:
+		return ProtocolAnyTLS, nil
 	}
 	return "", fmt.Errorf("未知的落地协议 %q", raw)
 }

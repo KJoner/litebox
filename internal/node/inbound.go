@@ -166,6 +166,23 @@ type Inbound struct {
 	HandshakeMaxRecordSize int     `json:"handshake_max_record_size"`
 	HandshakeCheckedAt     *string `json:"handshake_checked_at"`
 
+	// AnyTLS 的 TLS 模式与证书(v24,迁移 0063);别的协议为空串。AnyTLS 的 TLS 层有三种模式,
+	// REALITY 只是其中之一 —— 「这个入口用不用 REALITY」要问 RealityTLS(),不能只问协议。
+	// 私钥主密钥加密存、从不下发;证书是公开信息,但整段 PEM 也不下发(列表里每个入口多几 KB),
+	// 表单只要指纹与到期时间(派生字段)。
+	TLSMode       string `json:"tls_mode"`
+	TLSServerName string `json:"tls_server_name"`
+	TLSCertPEM    string `json:"-"`
+	TLSKeyPEM     string `json:"-"`
+	// Deployed* 是节点上【当前正在生效】的那一份。订阅只看它:自签证书固定的指纹必须是节点上跑着的那一张,
+	// 改了证书还没下发时订阅仍按旧证书固定。
+	DeployedTLSMode       string `json:"deployed_tls_mode"`
+	DeployedTLSServerName string `json:"deployed_tls_server_name"`
+	DeployedTLSCertPEM    string `json:"-"`
+	// TLSCertFingerprint / TLSCertNotAfter 是当前证书的 SHA-256 指纹(小写十六进制)与到期时间,派生,不落库。
+	TLSCertFingerprint string `json:"tls_cert_fingerprint"`
+	TLSCertNotAfter    string `json:"tls_cert_not_after"`
+
 	// ChainTargetKind 为空表示这个入站的流量走 direct。
 	// 落地指向的是【另一个入站】而不是一台机器:一台机器上有两个入站时,
 	// "转发到 B"是有歧义的,而歧义的表现是流量进了管理员没打算用的那个入口。
@@ -227,6 +244,10 @@ func (i Inbound) EffectiveIPv6PublicPort() int {
 // 一台部署过很多次的机器上,刚加的那个入站仍然还不存在。
 func (i Inbound) Deployed() bool { return i.DeployedProtocol != "" }
 
+// RealityTLS 回答「这个入口的 TLS 是不是 REALITY」:VLESS 与 Trojan 永远是,AnyTLS 看 TLS 模式。
+// 握手目标实测、切协议的闸门、订阅里的 reality 参数都以它为准。
+func (i Inbound) RealityTLS() bool { return singbox.UsesRealityWith(i.Protocol, i.TLSMode) }
+
 const inboundColumns = `i.id, i.node_id, n.name, n.display_name,
 	i.tag, i.display_name, i.protocol, i.ss_method, i.ss_password_encrypted,
 	i.deployed_protocol, i.deployed_ss_method,
@@ -236,6 +257,8 @@ const inboundColumns = `i.id, i.node_id, n.name, n.display_name,
 	i.deployed_snell_v6_mode, i.deployed_snell_shared_psk,
 	i.unmetered, i.deployed_unmetered, i.traffic_rate_pct,
 	i.egress_mode, i.deployed_egress_mode,
+	i.tls_mode, i.tls_server_name, i.tls_cert_pem, i.tls_key_encrypted,
+	i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem,
 	(SELECT COUNT(*) FROM inbound_egresses e WHERE e.inbound_id = i.id AND e.enabled = 1),
 	i.listen_port, i.public_port, i.ipv6_public_port,
 	i.ipv6_enabled, i.ipv6_display_name,
@@ -258,7 +281,7 @@ const inboundFrom = ` FROM node_inbounds i
 
 func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 	var in Inbound
-	var realityKeyEnc, ssKeyEnc, chainUUIDEnc, chainSSEnc, snellPSKEnc string
+	var realityKeyEnc, ssKeyEnc, chainUUIDEnc, chainSSEnc, snellPSKEnc, tlsKeyEnc string
 	// 目标列可空:直连的入站这两列是 NULL,扫进 int64 会报错。
 	var chainInboundID, chainExternalID, chainRelayID, chainEndpointID, chainEgressID sql.NullInt64
 	var chainAddrMode string
@@ -271,7 +294,10 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		&in.DeployedSnellVersion, &in.DeployedSnellObfsMode,
 		&in.DeployedSnellV6Mode, &in.DeployedSnellSharedPSK,
 		&in.Unmetered, &in.DeployedUnmetered, &in.TrafficRatePct,
-		&in.EgressMode, &in.DeployedEgressMode, &in.EgressCount,
+		&in.EgressMode, &in.DeployedEgressMode,
+		&in.TLSMode, &in.TLSServerName, &in.TLSCertPEM, &tlsKeyEnc,
+		&in.DeployedTLSMode, &in.DeployedTLSServerName, &in.DeployedTLSCertPEM,
+		&in.EgressCount,
 		&in.ListenPort, &in.PublicPort, &in.IPv6PublicPort,
 		&in.IPv6Enabled, &in.IPv6DisplayName,
 		&in.TCPFastOpen, &in.DeployedTCPFastOpen,
@@ -304,6 +330,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		{chainUUIDEnc, &in.ChainUUID, "链路 UUID"},
 		{chainSSEnc, &in.ChainSSPassword, "链路 Shadowsocks 密钥"},
 		{snellPSKEnc, &in.SnellPSK, "Snell psk"},
+		{tlsKeyEnc, &in.TLSKeyPEM, "TLS 私钥"},
 	} {
 		if f.enc == "" {
 			continue
@@ -315,6 +342,15 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 	// 派生字段在这里填,scanInbound 是 Inbound 唯一的构造入口 ——
 	// 各处自己算的话,漏掉一处的表现是「列表里有、点进详情就没了」。
 	in.IPv6EntryName = subscription.IPv6EntryName(in.DisplayName, in.IPv6DisplayName)
+	if in.TLSCertPEM != "" {
+		// 证书解析不出来不让整行读失败:那会让这台机器的入口列表整个打不开,而证书是可以在表单上重新上传的。
+		if fp, err := singbox.CertFingerprintSHA256(in.TLSCertPEM); err == nil {
+			in.TLSCertFingerprint = fp
+		}
+		if na, err := singbox.CertNotAfter(in.TLSCertPEM); err == nil {
+			in.TLSCertNotAfter = na.UTC().Format(time.RFC3339)
+		}
+	}
 	return &in, nil
 }
 
@@ -408,9 +444,17 @@ type InboundParams struct {
 	// 与外部代理「清空展示名覆盖值 = 跟随上游」是同一条道理。
 	IPv6DisplayName string
 	TCPFastOpen     bool
-	// RealityDest 为空时使用默认候选目标的第一个(仅 VLESS)。
+	// RealityDest 为空时使用默认候选目标的第一个(VLESS、Trojan 与 REALITY 模式的 AnyTLS)。
 	RealityDest     string
 	RealityDestPort int
+	// 以下五项只在 ANYTLS 下有意义(v24)。TLSMode 留空:新增时按 REALITY,编辑时保持原值(与 SnellVersion 同一个约定)。
+	// TLSCertPEM / TLSKeyPEM **留空表示保持原来的证书**(编辑时;模式没变才保持),不是清空 ——
+	// 私钥从不回显,表单上那一栏永远是空的。自签模式下两项都空且原来不是自签(或 TLSRegenerate)时由面板生成。
+	TLSMode       string
+	TLSServerName string
+	TLSCertPEM    string
+	TLSKeyPEM     string
+	TLSRegenerate bool
 	// AccessTierID 留 0:新增时落到普通组,编辑时**保持原值** ——
 	// 漏传把 VIP 入口降成普通组等于给全体用户开门,而且不报错。
 	AccessTierID int64
@@ -519,6 +563,14 @@ func (s *Store) createInboundTx(
 		return 0, fmt.Errorf("加密 Snell psk: %w", err)
 	}
 
+	if err := resolveTLSCert(&p, nil); err != nil {
+		return 0, err
+	}
+	tlsKeyEnc, err := s.encryptOptional(p.TLSKeyPEM, "TLS 私钥")
+	if err != nil {
+		return 0, err
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	// tag 先留空:它由 id 派生,而 id 要插入之后才知道。空串被
 	// idx_node_inbounds_tag 的部分索引放过,是插入过程中唯一合法的中间态。
@@ -531,8 +583,9 @@ func (s *Store) createInboundTx(
 			ipv6_enabled, ipv6_display_name, tcp_fast_open,
 			reality_dest, reality_dest_port, reality_privkey_encrypted, reality_pubkey,
 			reality_short_id, access_tier_id, sort_order, subscription_enabled,
-			public_remark, enabled, created_at, updated_at)
-		VALUES (?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			public_remark, enabled, tls_mode, tls_server_name, tls_cert_pem, tls_key_encrypted,
+			created_at, updated_at)
+		VALUES (?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		nodeID, p.DisplayName, p.Protocol, p.SSMethod, ssKeyEnc,
 		p.SnellVersion, snellPSKEnc, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
 		p.SnellSharedPSK, p.Unmetered, intOr(p.TrafficRatePct, billing.DefaultRate),
@@ -540,7 +593,8 @@ func (s *Store) createInboundTx(
 		boolOr(p.IPv6Enabled, true), p.IPv6DisplayName, p.TCPFastOpen,
 		p.RealityDest, p.RealityDestPort, realityKeyEnc, keys.PublicKey, shortID,
 		p.AccessTierID, p.SortOrder, boolOr(p.SubscriptionEnabled, true),
-		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, true), now, now)
+		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, true),
+		p.TLSMode, p.TLSServerName, p.TLSCertPEM, tlsKeyEnc, now, now)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return 0, fmt.Errorf("%w:该机器上已有入站监听 %d", ErrInboundPortConflict, p.ListenPort)
@@ -603,6 +657,11 @@ func (s *Store) UpdateInbound(
 	if p.SnellVersion == 0 {
 		p.SnellVersion = cur.SnellVersion
 	}
+	// TLS 模式同理:留空表示保持原值。归一化时空串按 REALITY —— 漏传的话一个自签证书的 AnyTLS 入口会被
+	// 悄悄改成 REALITY,而它的握手目标是空的、从没实测过。
+	if strings.TrimSpace(p.TLSMode) == "" && singbox.Protocol(p.Protocol) == cur.Protocol {
+		p.TLSMode = cur.TLSMode
+	}
 	if err := normalizeInboundParams(&p, cur.DisplayName); err != nil {
 		return nil, InboundEffect{}, err
 	}
@@ -625,9 +684,17 @@ func (s *Store) UpdateInbound(
 	// 切到 VLESS 之前必须已经实测过握手目标 —— 与 V4 那条一字不差:
 	// 不在切协议时顺带跑检测,那会让"切协议"变成一个可能中途失败的复合操作,
 	// 失败时入站停在半成品状态,而管理员看到的只是一句"检测失败"。
-	if err := checkInboundProtocolSwitch(cur, singbox.Protocol(p.Protocol), p.RealityDest); err != nil {
+	if err := checkInboundProtocolSwitch(cur, singbox.Protocol(p.Protocol), p.TLSMode, p.RealityDest); err != nil {
 		return nil, InboundEffect{}, err
 	}
+	if err := resolveTLSCert(&p, cur); err != nil {
+		return nil, InboundEffect{}, err
+	}
+	tlsKeyEnc, err := s.encryptOptional(p.TLSKeyPEM, "TLS 私钥")
+	if err != nil {
+		return nil, InboundEffect{}, err
+	}
+	tlsCertChanged := p.TLSCertPEM != cur.TLSCertPEM || p.TLSKeyPEM != cur.TLSKeyPEM
 
 	subEnabled := boolOr(p.SubscriptionEnabled, cur.SubscriptionEnabled)
 	enabled := boolOr(p.Enabled, cur.Enabled)
@@ -658,6 +725,9 @@ func (s *Store) UpdateInbound(
 			p.TCPFastOpen != cur.TCPFastOpen ||
 			p.RealityDest != cur.RealityDest ||
 			p.RealityDestPort != cur.RealityDestPort ||
+			p.TLSMode != cur.TLSMode ||
+			p.TLSServerName != cur.TLSServerName ||
+			tlsCertChanged ||
 			egressMode != cur.EgressMode ||
 			enabled != cur.Enabled,
 		TierChanged: tierID != cur.AccessTierID,
@@ -729,6 +799,15 @@ func (s *Store) UpdateInbound(
 		onOffLabel(cur.TCPFastOpen), onOffLabel(p.TCPFastOpen))
 	track("握手目标", p.RealityDest != cur.RealityDest,
 		orDash(cur.RealityDest), orDash(p.RealityDest))
+	isAnyTLS := singbox.Protocol(p.Protocol) == singbox.ProtocolAnyTLS
+	track("TLS 模式", isAnyTLS && p.TLSMode != cur.TLSMode, tlsModeAuditLabel(cur.TLSMode), tlsModeAuditLabel(p.TLSMode))
+	track("TLS 服务器名", isAnyTLS && p.TLSServerName != cur.TLSServerName,
+		orDash(cur.TLSServerName), orDash(p.TLSServerName))
+	// 证书与私钥只写「换了」,不写内容:证书是公开的,但审计里放一整段 PEM 谁也读不了。
+	if isAnyTLS && tlsCertChanged && p.TLSCertPEM != "" {
+		fp, _ := singbox.CertFingerprintSHA256(p.TLSCertPEM)
+		effect.Changes = append(effect.Changes, "TLS 证书已更换(新指纹 "+shortFingerprint(fp)+")")
+	}
 	track("访问等级", tierID != cur.AccessTierID, cur.AccessTierID, tierID)
 	track("排序", p.SortOrder != cur.SortOrder, cur.SortOrder, p.SortOrder)
 	track("下发订阅", subEnabled != cur.SubscriptionEnabled,
@@ -748,7 +827,8 @@ func (s *Store) UpdateInbound(
 		       ipv6_enabled = ?, ipv6_display_name = ?, tcp_fast_open = ?,
 		       reality_dest = ?, reality_dest_port = ?,
 		       access_tier_id = ?, sort_order = ?, subscription_enabled = ?,
-		       public_remark = ?, enabled = ?, egress_mode = ?, updated_at = ?
+		       public_remark = ?, enabled = ?, egress_mode = ?,
+		       tls_mode = ?, tls_server_name = ?, tls_cert_pem = ?, tls_key_encrypted = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		p.DisplayName, p.Protocol, p.SSMethod,
 		p.SnellVersion, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
@@ -758,6 +838,7 @@ func (s *Store) UpdateInbound(
 		p.RealityDest, p.RealityDestPort,
 		tierID, p.SortOrder, boolOr(p.SubscriptionEnabled, cur.SubscriptionEnabled),
 		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, cur.Enabled), string(egressMode),
+		p.TLSMode, p.TLSServerName, p.TLSCertPEM, tlsKeyEnc,
 		time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -912,11 +993,14 @@ func normalizeInboundParams(p *InboundParams, fallbackName string) error {
 	if err := normalizeSnellParams(p); err != nil {
 		return err
 	}
-	// Shadowsocks 与 Snell 都不用 REALITY,握手目标一并留空。
+	if err := normalizeTLSParams(p); err != nil {
+		return err
+	}
+	// Shadowsocks、Snell 与证书模式的 AnyTLS 都不用 REALITY,握手目标一并留空。
 	//
 	// 不给它们填一个默认候选:那个域名从来没在这台机器上实测过,
 	// 而详情里显示一个未经检测的握手目标,会让人以为这一步已经做过了。
-	if !singbox.Protocol(p.Protocol).UsesReality() {
+	if !singbox.UsesRealityWith(singbox.Protocol(p.Protocol), p.TLSMode) {
 		p.RealityDest = ""
 		p.RealityDestPort = 0
 		return nil
@@ -1010,12 +1094,13 @@ func clearIPv6PortWithoutAddress(ipv6Address string, port *int) {
 	}
 }
 
-// checkInboundProtocolSwitch 拦住"没实测过握手目标就切到用 REALITY 的协议"(VLESS / Trojan)。
-func checkInboundProtocolSwitch(cur *Inbound, next singbox.Protocol, nextDest string) error {
+// checkInboundProtocolSwitch 拦住"没实测过握手目标就切到用 REALITY 的协议"(VLESS / Trojan / REALITY 模式的 AnyTLS)。
+func checkInboundProtocolSwitch(cur *Inbound, next singbox.Protocol, nextTLSMode, nextDest string) error {
 	// 判据是"切【到】VLESS 而它原来不是 VLESS" —— 从 Snell 切过来
 	// 与从 Shadowsocks 切过来是同一件事,所以这里不列举来源协议。
 	// Trojan + REALITY 用的是同一套握手目标:从 VLESS 切过来不必重测,从 Snell / Shadowsocks 切过来要测。
-	if !next.UsesReality() || cur.Protocol.UsesReality() {
+	// AnyTLS 在证书与 REALITY 之间切换也算:证书模式下握手目标是空的,从没实测过。
+	if !singbox.UsesRealityWith(next, nextTLSMode) || cur.RealityTLS() {
 		return nil
 	}
 	if nextDest == "" || cur.HandshakeCheckedAt == nil {

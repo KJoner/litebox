@@ -14,7 +14,7 @@ import {
   type NodeRelay,
   type NodeServiceFacts,
   type ServiceStatus,
-  usesReality,
+  usesRealityWith,
 } from '@/api/client'
 import {
   LbNameConfirm,
@@ -1581,7 +1581,7 @@ onMounted(async () => {
           <template v-if="row.kind === 'singbox'">
             <a-button size="small" type="link" @click="openEditInbound(row.inbound)">编辑</a-button>
             <a-button
-              v-if="usesReality(row.inbound.protocol)"
+              v-if="usesRealityWith(row.inbound.protocol, row.inbound.tls_mode)"
               size="small"
               type="link"
               @click="openDest(row.inbound)"
@@ -1706,7 +1706,7 @@ onMounted(async () => {
               编辑
             </a-button>
             <a-button
-              v-if="usesReality(record.inbound.protocol)"
+              v-if="usesRealityWith(record.inbound.protocol, record.inbound.tls_mode)"
               size="small"
               type="link"
               @click="openDest(record.inbound)"

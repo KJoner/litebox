@@ -155,6 +155,9 @@ type sbOutbound struct {
 			PublicKey string `json:"public_key"`
 			ShortID   string `json:"short_id"`
 		} `json:"reality"`
+		CertificatePublicKeySHA256 []string        `json:"certificate_public_key_sha256"`
+		Certificate                json.RawMessage `json:"certificate"`
+		CertificatePath            string          `json:"certificate_path"`
 	} `json:"tls"`
 	Transport *struct {
 		Type        string            `json:"type"`
@@ -190,6 +193,9 @@ func parseOutbound(index int, raw json.RawMessage) JSONCandidate {
 		c.Params = Params{UUID: o.UUID, Flow: o.Flow}
 	case "trojan":
 		c.Protocol = ProtocolTrojan
+		c.Params = Params{Password: o.Password}
+	case "anytls":
+		c.Protocol = ProtocolAnyTLS
 		c.Params = Params{Password: o.Password}
 	case "hysteria2":
 		c.Protocol = ProtocolHysteria2
@@ -230,6 +236,13 @@ func parseOutbound(index int, raw json.RawMessage) JSONCandidate {
 		if o.TLS.Reality != nil && o.TLS.Reality.Enabled {
 			c.Params.RealityPublicKey, c.Params.RealityShortID = o.TLS.Reality.PublicKey, o.TLS.Reality.ShortID
 		}
+		// 自带 CA 证书的线路不收:那份证书要跟着出口下发到节点上,这一版没有那一层。悄悄丢掉的话节点按系统根证书校验,
+		// 下发之后的拨测才失败,而报错落在另一台机器的部署记录里。固定公钥的照收(它只是一串指纹)。
+		if len(o.TLS.Certificate) > 0 && string(o.TLS.Certificate) != "null" || o.TLS.CertificatePath != "" {
+			c.Reason = "自带 CA 证书(certificate / certificate_path)的线路这一版不收;自签证书请改用 certificate_public_key_sha256"
+			return c
+		}
+		c.Params.CertPublicKeySHA256 = o.TLS.CertificatePublicKeySHA256
 	}
 	if t := o.Transport; t != nil {
 		c.Params.Network = strings.ToLower(t.Type)

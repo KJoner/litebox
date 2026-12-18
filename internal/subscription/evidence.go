@@ -54,6 +54,12 @@ var evidenceTable = map[string]EvidenceRecord{
 	"sing-box|TROJAN|reality|tcp": {EvidenceConnected, "sing-box 1.13.8(Windows)", "2026-11-07"},
 	"clash|TROJAN|reality|tcp":    {EvidenceConnected, "mihomo 1.19.10(Windows)", "2026-11-07"},
 	// S7:Stash 的输出是 Clash 写法,只用本机 mihomo 解析过 —— 那不是 Stash 的解析器,不算 Stash 的证据。
+	// v24 真机(djj-ph / shlii-NY):订阅生成的那一份,逐条取回的出口 IP 与出口对上;错的指纹 / 凭据被拒。
+	"clash|SNELL|user-v6|tcp":     {EvidenceConnected, "mihomo 1.19.35(Linux)", "2026-12-18"},
+	"sing-box|SNELL|user-v5|tcp":  {EvidenceConnected, "sing-box 1.14.10(Linux)", "2026-12-18"},
+	"sing-box|ANYTLS|reality|tcp": {EvidenceConnected, "sing-box 1.14.10(Linux)", "2026-12-18"},
+	"sing-box|ANYTLS|tls-pin|tcp": {EvidenceConnected, "sing-box 1.14.10(Linux)", "2026-12-18"},
+	"clash|ANYTLS|tls-pin|tcp":    {EvidenceConnected, "mihomo 1.19.35(Linux)", "2026-12-18"},
 }
 
 // evidenceKey 是「客户端 × 协议 × TLS 形态 × 传输层」。
@@ -76,6 +82,9 @@ func evidenceKey(kind ClientKind, f *ClientFacts) string {
 		if strings.HasPrefix(f.Params.Method, "2022-") {
 			variant = "ss2022"
 		}
+	case len(f.Params.CertPublicKeySHA256) > 0:
+		// 固定证书(自签)与按 CA 校验(正式证书)是两种 TLS 形态,证据不能互相顶替。
+		variant = "tls-pin"
 	case f.Params.TLS:
 		variant = "tls"
 	}

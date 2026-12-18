@@ -120,7 +120,14 @@ type InboundParams struct {
 	// TCPFastOpen 由管理员按入站决定,默认关。见迁移 0017 的说明。
 	TCPFastOpen bool
 
-	// 以下只有 VLESS_REALITY 用。
+	// TLS 模式只有 AnyTLS 用(v24 S5):REALITY 时用下面那一组,证书模式时用 TLSServerName / TLSCertPEM / TLSKeyPEM。
+	// VLESS 与 Trojan 永远是 REALITY,不看这一列。
+	TLSMode       TLSMode
+	TLSServerName string
+	TLSCertPEM    string
+	TLSKeyPEM     string
+
+	// 以下 VLESS_REALITY、Trojan 与 REALITY 模式的 AnyTLS 用。
 	RealityDest       string
 	RealityPort       int
 	RealityPrivateKey string
@@ -286,6 +293,13 @@ type ChainOutbound struct {
 	SnellObfsHost string
 	SnellV6Mode   SnellV6Mode
 	SnellShared   bool
+
+	// AnyTLS 专有(v24 S5)。TLSMode 为 REALITY 时用上面 REALITY 那一组;证书模式时 TLSPin 是落地叶子证书的
+	// 公钥指纹(CertPublicKeySHA256):节点之间与部署拨测一律固定落地部署的那张证书,不依赖节点上有没有 CA 包,
+	// 也绝不跳过校验。用户客户端怎么校验由订阅决定(正式证书走 CA,自签证书固定指纹)。
+	TLSMode       TLSMode
+	TLSServerName string
+	TLSPin        string
 }
 
 // Render 生成节点配置。
@@ -583,17 +597,41 @@ func ClientOutbound(c ChainOutbound, tag string) (Outbound, error) {
 	if err := ValidateUUID(c.UUID); err != nil {
 		return Outbound{}, fmt.Errorf("链式落地的 %w", err)
 	}
+	if c.Protocol == ProtocolAnyTLS {
+		mode, err := ParseTLSMode(string(c.TLSMode))
+		if err != nil {
+			return Outbound{}, err
+		}
+		if mode != TLSModeReality {
+			if c.TLSPin == "" {
+				return Outbound{}, errors.New("AnyTLS 落地缺少证书指纹")
+			}
+			out.Type = "anytls"
+			out.Password = c.UUID
+			out.TLS = &OutboundTLS{
+				Enabled:                    true,
+				ServerName:                 c.TLSServerName,
+				UTLS:                       &OutboundUTLS{Enabled: true, Fingerprint: "chrome"},
+				CertificatePublicKeySHA256: []string{c.TLSPin},
+			}
+			return out, nil
+		}
+	}
 	if err := ValidateHandshakeServer(c.RealityDest); err != nil {
 		return Outbound{}, fmt.Errorf("链式落地的握手目标: %w", err)
 	}
 	if c.RealityPublicKey == "" || c.RealityShortID == "" {
 		return Outbound{}, errors.New("链式落地缺少 REALITY 公钥或 short_id")
 	}
-	if c.Protocol == ProtocolTrojan {
+	switch c.Protocol {
+	case ProtocolTrojan:
 		// TLS 那一段与 VLESS 一字不差(REALITY),只是出站类型与凭据不同:password 就是用户的 UUID,没有 flow。
 		out.Type = "trojan"
 		out.Password = c.UUID
-	} else {
+	case ProtocolAnyTLS:
+		out.Type = "anytls"
+		out.Password = c.UUID
+	default:
 		out.Type = "vless"
 		out.UUID = c.UUID
 		out.Flow = FlowVision
@@ -629,6 +667,22 @@ func SelfClient(in InboundParams, realityPublicKey string, u User, server string
 		c.SnellObfsMode, c.SnellV6Mode = in.SnellObfsMode, in.SnellV6Mode
 		c.SnellShared = in.SharedCredential()
 		c.SnellUserKey = u.SnellUserKey
+	case ProtocolAnyTLS:
+		c.UUID = u.UUID
+		mode, err := ParseTLSMode(string(in.TLSMode))
+		if err != nil {
+			return ChainOutbound{}, err
+		}
+		c.TLSMode = mode
+		if mode == TLSModeReality {
+			c.RealityDest, c.RealityPublicKey, c.RealityShortID = in.RealityDest, realityPublicKey, in.ShortID
+			break
+		}
+		pin, err := CertPublicKeySHA256(in.TLSCertPEM)
+		if err != nil {
+			return ChainOutbound{}, fmt.Errorf("AnyTLS 落地的证书:%w", err)
+		}
+		c.TLSServerName, c.TLSPin = in.TLSServerName, pin
 	default:
 		c.UUID = u.UUID
 		c.RealityDest, c.RealityPublicKey, c.RealityShortID = in.RealityDest, realityPublicKey, in.ShortID
@@ -948,6 +1002,16 @@ func buildInbound(params InboundParams, plan []userEntry, memTotalMB int) (Inbou
 			}
 		}
 
+	case ProtocolAnyTLS:
+		// TLS 按入口的 TLS 模式:REALITY 与 VLESS 相同;证书模式内联证书与私钥。
+		// 用户凭据复用 UUID(当 password),与 Trojan 一样。
+		base.Type = "anytls"
+		base.TLS = anytlsTLS(params)
+		base.Users = make([]InboundUser, 0, len(plan))
+		for _, ue := range plan {
+			base.Users = append(base.Users, InboundUser{Name: ue.Name, Password: ue.User.UUID})
+		}
+
 	case ProtocolTrojan:
 		// TLS 与 VLESS 完全相同(REALITY),区别只在入站类型与用户凭据:
 		// Trojan 的 password 就是用户的 UUID,没有 flow。
@@ -1020,7 +1084,7 @@ func realityTLS(params InboundParams) *InboundTLS {
 	return &InboundTLS{
 		Enabled:    true,
 		ServerName: params.RealityDest,
-		Reality: RealityConfig{
+		Reality: &RealityConfig{
 			Enabled: true,
 			Handshake: RealityHandshake{
 				Server:     params.RealityDest,
@@ -1198,6 +1262,10 @@ func validateInbound(in InboundParams) error {
 		if err := validateShadowsocksParams(in); err != nil {
 			return err
 		}
+	case ProtocolAnyTLS:
+		if err := validateAnyTLSParams(in); err != nil {
+			return err
+		}
 	default:
 		if err := validateVLESSParams(in); err != nil {
 			return err
@@ -1218,6 +1286,14 @@ func validateInbound(in InboundParams) error {
 }
 
 func validateVLESSParams(in InboundParams) error {
+	if err := validateRealityParams(in); err != nil {
+		return err
+	}
+	return validateUUIDUsers(in)
+}
+
+// validateRealityParams 校验 REALITY 那一组(VLESS、Trojan,以及 REALITY 模式的 AnyTLS)。
+func validateRealityParams(in InboundParams) error {
 	if err := ValidatePort(in.RealityPort, "握手目标"); err != nil {
 		return err
 	}
@@ -1227,10 +1303,11 @@ func validateVLESSParams(in InboundParams) error {
 	if err := ValidateRealityPrivateKey(in.RealityPrivateKey); err != nil {
 		return err
 	}
-	if err := ValidateShortID(in.ShortID); err != nil {
-		return err
-	}
+	return ValidateShortID(in.ShortID)
+}
 
+// validateUUIDUsers 校验以 UUID 为凭据的入站上的用户(VLESS、Trojan、AnyTLS)。
+func validateUUIDUsers(in InboundParams) error {
 	seenUUID := make(map[string]bool, len(in.Users))
 	for _, u := range in.Users {
 		if err := ValidateUUID(u.UUID); err != nil {
