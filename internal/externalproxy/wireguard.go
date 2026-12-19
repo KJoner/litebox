@@ -102,10 +102,16 @@ func (w *WireGuardParams) ConfText(server string, port int) (string, error) {
 	if err := w.validate(); err != nil {
 		return "", err
 	}
-	return singbox.WGConfText(singbox.WGClient{
+	text, err := singbox.WGConfText(singbox.WGClient{
 		PrivateKey: w.PrivateKey, PeerPublicKey: w.PeerPublicKey, PSK: w.PSK, Addresses: w.Addresses,
 		MTU: w.MTU, Keepalive: w.Keepalive,
 	}, server, port, "")
+	if err == nil && len(w.Reserved) == 3 {
+		// [Peer] 是最后一段,直接接在后面。标准客户端不认这个键,但带它的线路本来就不是给标准客户端用的;
+		// 丢掉它的话,照着这份重新登记出来的线路握不了手,而看起来一个字都没错。
+		text += fmt.Sprintf("Reserved = %d, %d, %d\n", w.Reserved[0], w.Reserved[1], w.Reserved[2])
+	}
+	return text, err
 }
 
 // ErrCheckNotApplicable 表示连通性检查对这种协议没有意义。

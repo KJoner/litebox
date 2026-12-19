@@ -153,3 +153,24 @@ func TestWireGuardIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// 「查看凭据」给回的 .conf 重新粘进来必须是同一条线路 —— 包括 Reserved 这种标准之外的项。
+func TestWireGuardConfTextRoundTrip(t *testing.T) {
+	for _, extra := range [][]string{nil, {"Reserved = 1, 2, 255"}} {
+		a, err := ParseWireGuardConf(wgConfText(extra...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text, err := a.Params.WireGuard.ConfText(a.Server, a.Port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := ParseWireGuardConf(text)
+		if err != nil {
+			t.Fatalf("自己写出来的 .conf 解析不回去:%v\n%s", err, text)
+		}
+		if a.Server != b.Server || a.Port != b.Port || !a.Params.Equal(b.Params) {
+			t.Errorf("往返之后不一样:\n%+v\n%+v", a.Params.WireGuard, b.Params.WireGuard)
+		}
+	}
+}
