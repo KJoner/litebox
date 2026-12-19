@@ -28,7 +28,12 @@ WORK_DIR="${WORK_DIR:-.build/sing-box}"
 # with_utls    —— REALITY 服务端实现已并入该标签(with_reality_server 在 1.13 已移除)
 # with_v2ray_api —— 用户级流量统计,缺少它整套统计无从谈起
 # badlinkname,tfogo_checklinkname0 —— 上游默认标签的一部分,与 -checklinkname=0 配套
-BUILD_TAGS="with_utls,with_v2ray_api,badlinkname,tfogo_checklinkname0"
+# with_wireguard,with_gvisor —— WireGuard 端点(v25)。两个缺一不可:system=false 走的是 gVisor 用户态网络栈,
+#   只带 with_wireguard 编得出来,启动时才报「gVisor is not included in this build」。
+#   不需要 TUN 设备与额外权限,也不为 WireGuard 另外维护一支核心。实测(v1.14.10,同一工具链):
+#   amd64 37.5 → 42.4 MB,arm64 34.9 → 39.6 MB;没有配置 WireGuard 时不创建任何设备、队列与协程。
+# scripts/litebox-install.sh 从这一行读标签,判断已有的构建要不要重来 —— 改写法时两处一起改。
+BUILD_TAGS="with_utls,with_v2ray_api,with_wireguard,with_gvisor,badlinkname,tfogo_checklinkname0"
 
 VERSION_STRING="${SINGBOX_VERSION}-litebox"
 
@@ -49,6 +54,49 @@ fi
 UPSTREAM_LDFLAGS="$(cat "$WORK_DIR/release/LDFLAGS")"
 LDFLAGS="-X 'github.com/sagernet/sing-box/constant.Version=${VERSION_STRING}' ${UPSTREAM_LDFLAGS} -s -w -buildid="
 
+# 给小内存机器上的 WireGuard 收紧两处缓冲(理由与实测数据见 singbox-overlay/ 里两个文件开头)。
+# 用 -overlay 在编译时替换,不动源码目录:那里始终是上游标签的原样检出。
+# 上游改了被插入的那一行时必须【停下来】而不是照常构建 —— 少了它的二进制版本号、标签都一样,
+# 只有小内存机器在高并发下卡死或被 OOM 杀掉时才看得出来。
+OVERLAY_SRC="$(cd "$(dirname "$0")/singbox-overlay" && pwd)"
+OVERLAY_DIR="$(dirname "$WORK_DIR")/singbox-overlay"
+# 相对路径以 go 命令的当前目录($WORK_DIR)为准。
+OVERLAY_REL="../$(basename "$OVERLAY_DIR")"
+mkdir -p "$OVERLAY_DIR"
+OVERLAY_ENTRIES=""
+
+# overlay_hook <上游文件> <锚点行> <插在锚点之前还是之后> <插入的代码> <新增文件的源> <新增文件在上游里的路径>
+overlay_hook() {
+    local upstream="$1" anchor="$2" where="$3" code="$4" extra="$5" target="$6"
+    local patched
+    patched="$(echo "$upstream" | tr '/' '_')"
+    if [ "$(tr -d '\r' < "$WORK_DIR/$upstream" | grep -cxF "$anchor")" != 1 ]; then
+        echo "错误:上游的 $upstream 变了,找不到(或不止一处)要插入的位置:" >&2
+        echo "      $anchor" >&2
+        echo "      先核对 scripts/singbox-overlay/$extra 该接在哪里,再改 scripts/build-singbox.sh。" >&2
+        exit 1
+    fi
+    ANCHOR="$anchor" WHERE="$where" CODE="$code" awk '
+        { sub(/\r$/, "") }
+        $0 == ENVIRON["ANCHOR"] && ENVIRON["WHERE"] == "before" { print ENVIRON["CODE"] }
+        { print }
+        $0 == ENVIRON["ANCHOR"] && ENVIRON["WHERE"] == "after" { print ENVIRON["CODE"] }
+    ' "$WORK_DIR/$upstream" > "$OVERLAY_DIR/$patched"
+    tr -d '\r' < "$OVERLAY_SRC/$extra" > "$OVERLAY_DIR/extra_$(basename "$extra" .txt)"
+    OVERLAY_ENTRIES="${OVERLAY_ENTRIES:+$OVERLAY_ENTRIES,}
+  \"$upstream\": \"$OVERLAY_REL/$patched\",
+  \"$target\": \"$OVERLAY_REL/extra_$(basename "$extra" .txt)\""
+}
+
+TAB="$(printf '\t')"
+overlay_hook transport/wireguard/device_stack.go "${TAB}tunDevice.stack = ipStack" after \
+    "${TAB}if err = limitInitialBuffers(ipStack); err != nil {
+${TAB}${TAB}return nil, err
+${TAB}}" transport_wireguard.go.txt transport/wireguard/litebox_buffers.go
+overlay_hook route/conn.go "${TAB}if metadata.TLSFragment || metadata.TLSRecordFragment {" before \
+    "${TAB}limitReceiveBuffer(metadata.InboundType, remoteConn)" route.go.txt route/litebox_buffers.go
+printf '{"Replace": {%s\n}}\n' "$OVERLAY_ENTRIES" > "$OVERLAY_DIR/overlay.json"
+
 mkdir -p "$OUTPUT_DIR"
 
 for arch in amd64 arm64; do
@@ -57,7 +105,7 @@ for arch in amd64 arm64; do
     (
         cd "$WORK_DIR"
         CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOTOOLCHAIN=local \
-            go build -trimpath -tags "$BUILD_TAGS" -ldflags "$LDFLAGS" \
+            go build -overlay "$OVERLAY_REL/overlay.json" -trimpath -tags "$BUILD_TAGS" -ldflags "$LDFLAGS" \
             -o "$OLDPWD/$out" ./cmd/sing-box
     )
     sha256sum "$out" | tee "$out.sha256"
@@ -74,10 +122,12 @@ if [ "$(uname -s)" = "Linux" ] && [ -x "$OUTPUT_DIR/sing-box-linux-$HOST_ARCH" ]
     echo "验证构建标签:"
     tags_line="$("$OUTPUT_DIR/sing-box-linux-$HOST_ARCH" version | grep '^Tags:')"
     echo "  $tags_line"
-    if ! echo "$tags_line" | grep -q 'with_v2ray_api'; then
-        echo "错误:构建标签中缺少 with_v2ray_api" >&2
-        exit 1
-    fi
+    for tag in with_v2ray_api with_wireguard with_gvisor; do
+        if ! echo "$tags_line" | grep -q "$tag"; then
+            echo "错误:构建标签中缺少 $tag" >&2
+            exit 1
+        fi
+    done
 fi
 
 # 这个文件是排查"节点上跑的到底是哪一份"的起点,也是 litebox-install.sh
@@ -87,6 +137,7 @@ cat > "$OUTPUT_DIR/build-metadata.json" <<EOF
   "singbox_version": "${SINGBOX_VERSION}",
   "version_string": "${VERSION_STRING}",
   "build_tags": "${BUILD_TAGS}",
+  "overlay_sha256": "$(cat "$OVERLAY_SRC"/*.go.txt | tr -d '\r' | sha256sum | cut -d' ' -f1)",
   "go_version": "$(GOTOOLCHAIN=local go env GOVERSION)",
   "revision": "$(git -C "$WORK_DIR" rev-parse HEAD)",
   "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"

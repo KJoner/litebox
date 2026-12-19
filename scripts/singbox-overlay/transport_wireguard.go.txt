@@ -1,0 +1,39 @@
+//go:build with_gvisor
+
+package wireguard
+
+// 这个文件不在上游:scripts/build-singbox.sh 用 go build -overlay 把它加进 sing-box 的 transport/wireguard,
+// 并在创建网络栈的那一行后面调用一次。sing-box 的源码目录本身一个字节都不改。没有 WireGuard 端点时这里不会执行。
+//
+// 上游给用户态网络栈里【每一条】TCP 连接的初始缓冲是 1 MiB(收、发各一份)。小内存机器上几十条同时跑满的连接
+// 就把内存占光,而那是活着的数据,Go 的内存上限(experimental.debug.memory_limit)收不回来:进程还在、端口还在听,
+// 但整个 sing-box 停住,同机的别的协议一起断。实测数据见 CLAUDE.md「WireGuard 约束(v25)」。
+//
+// 这里只改【起点】,不改上限:发送缓冲随拥塞窗口自动放大,接收窗口随吞吐自动放大,高带宽时延积的单条连接照样涨得上去。
+
+import (
+	"errors"
+
+	"github.com/sagernet/gvisor/pkg/tcpip"
+	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
+)
+
+const (
+	liteboxSendDefault    = 128 << 10
+	liteboxSendMax        = 6 << 20 // 与上游相同
+	liteboxReceiveDefault = 256 << 10
+	liteboxReceiveMax     = 8 << 20 // 与上游相同
+)
+
+func limitInitialBuffers(s *stack.Stack) error {
+	send := tcpip.TCPSendBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: liteboxSendDefault, Max: liteboxSendMax}
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &send); err != nil {
+		return errors.New(err.String())
+	}
+	receive := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: liteboxReceiveDefault, Max: liteboxReceiveMax}
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &receive); err != nil {
+		return errors.New(err.String())
+	}
+	return nil
+}

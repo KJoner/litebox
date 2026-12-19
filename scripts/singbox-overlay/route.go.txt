@@ -1,0 +1,36 @@
+package route
+
+// 这个文件不在上游:scripts/build-singbox.sh 用 go build -overlay 把它加进 sing-box 的 route,
+// 并在 ConnectionManager.NewConnection 拨通之后调用一次。sing-box 的源码目录本身一个字节都不改。
+//
+// 从 WireGuard 进来的下行流量要在用户态加密,1 核机器上约 130 Mbps 就到顶。源站比它快得多时,来不及搬走的数据
+// 停在【内核】的接收缓冲里:每条连接默认最多 6 MiB,容器里没有别的东西拦它,Go 的内存上限也管不到。
+// 实测 128 MiB 的容器上 48 条同时跑满的连接就让 sing-box 被 OOM 杀掉,同机的别的协议一起断;
+// 把它收到约 0.5 MiB 之后同样的负载还剩三成内存。
+//
+// 只动两个条件都成立的连接:从 WireGuard 进来的,而且这个进程设了很小的 Go 内存上限 —— 那是面板只在有效内存
+// 不足 512 MiB、又有 WireGuard 的机器上才写的(internal/singbox.WGTuneFor)。别的协议与大内存机器一个字节都不受影响。
+// 代价是这些机器上经 WireGuard 访问很远的源站时,单条连接的速度会被窗口限制。
+
+import (
+	"net"
+	"runtime/debug"
+
+	C "github.com/sagernet/sing-box/constant"
+	"github.com/sagernet/sing/common"
+)
+
+const (
+	liteboxSmallMemoryLimit = 128 << 20
+	// 内核会把设进去的值翻倍,并受 net.core.rmem_max 限制。
+	liteboxReceiveBuffer = 256 << 10
+)
+
+func limitReceiveBuffer(inboundType string, remoteConn net.Conn) {
+	if inboundType != C.TypeWireGuard || debug.SetMemoryLimit(-1) > liteboxSmallMemoryLimit {
+		return
+	}
+	if tcpConn, isTCP := common.Cast[*net.TCPConn](remoteConn); isTCP {
+		_ = tcpConn.SetReadBuffer(liteboxReceiveBuffer)
+	}
+}

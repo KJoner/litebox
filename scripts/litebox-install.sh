@@ -319,13 +319,19 @@ BIN="bin/litebox-linux-$ARCH"
 [ -f "$BIN" ] || die "未生成 $BIN"
 ok "$BIN($(du -h "$BIN" | cut -f1),$GO_BUILD_VERSION 构建)"
 
-# 已有的构建只在【sing-box 版本与构建它的 Go 都对得上】时才跳过。只看文件在不在的话,
+# 已有的构建只在【sing-box 版本、构建标签与构建它的 Go 都对得上】时才跳过。只看文件在不在的话,
 # 升级面板的人会一直分发上一次构建的那一版 —— 节点上装的仍是旧版,而 Snell 这类要新版本的
 # 入站在那些机器上建不了。只看 sing-box 版本也不够:上面已经换了打过补丁的 Go,
 # 而节点用的 sing-box 仍带着旧标准库的漏洞 —— 它是节点上直接对着公网的那个进程。
-# 版本号从 build-singbox.sh 里那一行读,不在这里再写一遍;构建它的 Go 记在 build-metadata.json。
+# 标签同理:版本没变、标签变了(v25 加了 WireGuard)时不重建的话,面板会一直分发认不得 WireGuard 的那一份,
+# 而两份的版本号一模一样。构建时加进去的那两个文件(singbox-overlay)也一样:改了它,版本与标签都看不出来。
+# 版本号与标签从 build-singbox.sh 里那一行读,不在这里再写一遍;构建它的 Go 记在 build-metadata.json。
 WANT_SINGBOX="$(sed -n 's/^SINGBOX_VERSION="\${SINGBOX_VERSION:-\([^}]*\)}"$/\1/p' scripts/build-singbox.sh)"
 HAVE_SINGBOX="$(sed -n 's/.*"singbox_version": *"\([^"]*\)".*/\1/p' assets/singbox/build-metadata.json 2>/dev/null || true)"
+WANT_SINGBOX_TAGS="$(sed -n 's/^BUILD_TAGS="\([^"]*\)"$/\1/p' scripts/build-singbox.sh)"
+HAVE_SINGBOX_TAGS="$(sed -n 's/.*"build_tags": *"\([^"]*\)".*/\1/p' assets/singbox/build-metadata.json 2>/dev/null || true)"
+WANT_SINGBOX_OVERLAY="$(cat scripts/singbox-overlay/*.go.txt | tr -d '\r' | sha256sum | cut -d' ' -f1)"
+HAVE_SINGBOX_OVERLAY="$(sed -n 's/.*"overlay_sha256": *"\([^"]*\)".*/\1/p' assets/singbox/build-metadata.json 2>/dev/null || true)"
 HAVE_SINGBOX_GO="$(sed -n 's/.*"go_version": *"\([^"]*\)".*/\1/p' assets/singbox/build-metadata.json 2>/dev/null || true)"
 SINGBOX_UPGRADED=0
 SINGBOX_REBUILD_REASON=""
@@ -333,12 +339,18 @@ if [ "${SKIP_SINGBOX:-0}" = "1" ]; then
     warn "已跳过 sing-box 构建。节点安装前需要自行执行 bash scripts/build-singbox.sh"
 elif ls assets/singbox/sing-box-linux-* >/dev/null 2>&1 &&
     [ -n "$WANT_SINGBOX" ] && [ "$HAVE_SINGBOX" = "$WANT_SINGBOX" ] &&
+    [ "$HAVE_SINGBOX_TAGS" = "$WANT_SINGBOX_TAGS" ] &&
+    [ "$HAVE_SINGBOX_OVERLAY" = "$WANT_SINGBOX_OVERLAY" ] &&
     [ "$HAVE_SINGBOX_GO" = "$GO_BUILD_VERSION" ]; then
     ok "已有节点用 sing-box $HAVE_SINGBOX($HAVE_SINGBOX_GO 构建),跳过构建(要重建请删掉 assets/singbox/ 后重跑)"
 else
     if ls assets/singbox/sing-box-linux-* >/dev/null 2>&1; then
         if [ "$HAVE_SINGBOX" != "$WANT_SINGBOX" ]; then
             SINGBOX_REBUILD_REASON="版本 ${HAVE_SINGBOX:-未知} → ${WANT_SINGBOX}"
+        elif [ "$HAVE_SINGBOX_TAGS" != "$WANT_SINGBOX_TAGS" ]; then
+            SINGBOX_REBUILD_REASON="构建标签变了(加了 WireGuard 等能力)"
+        elif [ "$HAVE_SINGBOX_OVERLAY" != "$WANT_SINGBOX_OVERLAY" ]; then
+            SINGBOX_REBUILD_REASON="给 WireGuard 收紧缓冲的那两处变了"
         else
             SINGBOX_REBUILD_REASON="构建它的 Go ${HAVE_SINGBOX_GO:-未知} → ${GO_BUILD_VERSION}"
         fi
