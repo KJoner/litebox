@@ -13,7 +13,10 @@ import (
 // 配置一律由结构体序列化产生,不使用字符串模板拼接。
 
 type Config struct {
-	Log       LogConfig  `json:"log"`
+	Log LogConfig `json:"log"`
+	// Endpoints 是 WireGuard 端点(v25):有监听端口的是入口,没有的是出站。没有 WireGuard 时整项不出现 ——
+	// 存量节点的配置因此逐字节不变,sing-box 也不会为它创建任何设备、队列或协程。
+	Endpoints []Endpoint `json:"endpoints,omitempty"`
 	Inbounds  []Inbound  `json:"inbounds"`
 	Outbounds []Outbound `json:"outbounds"`
 	// Route 只在链式出站启用时出现,必须是指针 + omitempty:
@@ -55,11 +58,16 @@ type RouteConfig struct {
 // AuthUser 只在多出口入口上出现(v23.5):同一个入站上的用户按认证身份分到各自的出口。
 // Action 只有一个取值 reject —— 多出口入口最后那条「谁都没匹配上就拒绝」,那时没有 outbound。
 // 两项都 omitempty,而且排在 inbound 与 outbound 之间:存量规则渲染出来逐字节不变。
+//
+// SourceIPCIDR 与 IPCIDR 只在 WireGuard 入口上出现(v25):那里没有认证身份,只能按隧道内的源地址认人
+// (allowed_ips 保证了它伪造不了),而目的地址那一项只用来拦住节点本机。**别的入口上仍然永远不按地址匹配。**
 type RouteRule struct {
-	Inbound  []string `json:"inbound"`
-	AuthUser []string `json:"auth_user,omitempty"`
-	Outbound string   `json:"outbound,omitempty"`
-	Action   string   `json:"action,omitempty"`
+	Inbound      []string `json:"inbound"`
+	AuthUser     []string `json:"auth_user,omitempty"`
+	SourceIPCIDR []string `json:"source_ip_cidr,omitempty"`
+	IPCIDR       []string `json:"ip_cidr,omitempty"`
+	Outbound     string   `json:"outbound,omitempty"`
+	Action       string   `json:"action,omitempty"`
 }
 
 // RouteActionReject 是多出口入口兜底那条规则的动作。
@@ -128,6 +136,10 @@ type Inbound struct {
 	ObfsMode string `json:"obfs_mode,omitempty"`
 	// Mode 仅版本 6。同上,取 default 时不渲染。
 	Mode string `json:"mode,omitempty"`
+
+	// wg 非空时这不是一个真的 inbound,而是配置比对用的 WireGuard 入口的视图(见 inboundViews)。
+	// 不导出,永远不进 JSON。
+	wg *Endpoint
 }
 
 // InboundUser 是入站里的一个用户。两种协议共用一个结构体,
@@ -267,6 +279,15 @@ type Outbound struct {
 
 	TLS       *OutboundTLS       `json:"tls,omitempty"`
 	Transport *OutboundTransport `json:"transport,omitempty"`
+
+	// Outbounds 是 selector 的成员。只有 WireGuard 入口的逐 peer 出站用,而且永远只有一个成员 ——
+	// 它存在的意义不是选择,是给这个人一个单独的计数器(见 wireguard.go)。
+	Outbounds []string `json:"outbounds,omitempty"`
+
+	// WG 非空时这个「出站」其实是一个 WireGuard 端点:渲染时放进顶层 endpoints 而不是 outbounds
+	// (sing-box 1.11 起 WireGuard 不再是出站),路由规则照样用 tag 指向它。
+	// 挂在 Outbound 上是为了让链式、多出口、拨测、比对那几条路不必各自再分一次岔。
+	WG *Endpoint `json:"-"`
 }
 
 // UDPOverTCP 只有外部 Shadowsocks 会用到。
@@ -328,6 +349,16 @@ type OutboundReality struct {
 
 type ExperimentalConfig struct {
 	V2RayAPI V2RayAPIConfig `json:"v2ray_api"`
+	// Debug 只在有 WireGuard 端点(入口或出站)时出现,给 Go 运行时设内存上限,见 WGTuneFor。
+	Debug *DebugConfig `json:"debug,omitempty"`
+}
+
+// DebugConfig 是 sing-box 的 experimental.debug 里用到的那一项。
+//
+// MemoryLimit 会被 sing-box 除以 1.5 再交给 Go 的 SetMemoryLimit(上游 debug.go)——
+// 写 "48MB" 实际限的是约 32 MB 的 Go 堆,剩下的留给栈、套接字缓冲与二进制自己的映射。
+type DebugConfig struct {
+	MemoryLimit string `json:"memory_limit,omitempty"`
 }
 
 type V2RayAPIConfig struct {
@@ -342,6 +373,9 @@ type StatsConfig struct {
 	// Users 是统计白名单。用户必须同时出现在这里才会被计数,
 	// 缺项会导致该用户能正常上网但零流量记录且无任何报错。
 	Users []string `json:"users"`
+	// Outbounds 是 WireGuard 入口的逐 peer 出站(v25)。WireGuard 没有 user>>> 计数器,
+	// 这些人的流量只能从 outbound>>> 那一族里读;漏掉一个的表现同样是「能上网、流量恒为零、不报错」。
+	Outbounds []string `json:"outbounds,omitempty"`
 }
 
 // AsMap 把出站转成 map,供部署时那份临时的探测客户端配置用。
@@ -349,8 +383,14 @@ type StatsConfig struct {
 // 走 JSON 往返而不是手工搬字段:拨测的意义是"用与真实配置【相同】的参数
 // 去连一次"。手工搬的话,某天加一个字段忘了搬,拨测会对着一份自己拼的、
 // 与节点上真正跑的不一样的配置发绿灯 —— 那比不拨测更坏。
+//
+// WireGuard 的「出站」实际是端点:给出来的是端点那一份,type 为 wireguard,调用方要放进 endpoints 而不是 outbounds。
 func (o Outbound) AsMap() (map[string]any, error) {
-	raw, err := json.Marshal(o)
+	var v any = o
+	if o.WG != nil {
+		v = o.WG
+	}
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}

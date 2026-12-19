@@ -10,6 +10,7 @@ import (
 
 	"github.com/litebox/litebox/internal/audit"
 	"github.com/litebox/litebox/internal/portal"
+	"github.com/litebox/litebox/internal/subscription"
 	"github.com/litebox/litebox/internal/user"
 )
 
@@ -53,6 +54,8 @@ type userResponse struct {
 	UUID            string `json:"uuid,omitempty"`
 	SubToken        string `json:"sub_token,omitempty"`
 	SubscriptionURL string `json:"subscription_url,omitempty"`
+	// WireGuard 是这个用户每条 WireGuard 线路的 .conf 下载地址(v25),与门户上给他看的是同一份;没有时不出现。
+	WireGuard []subscription.WGConfLink `json:"wireguard,omitempty"`
 }
 
 func toResponse(u *user.User) userResponse {
@@ -99,6 +102,14 @@ func (s *Server) toDetailResponse(ctx context.Context, u *user.User) userRespons
 	resp.SubToken = u.SubToken
 	if u.SubToken != "" {
 		resp.SubscriptionURL = s.baseURL(ctx) + "/sub/" + u.SubToken
+	}
+	if s.subs != nil {
+		// 读不出来不影响用户详情:这一块只是少了几个下载地址,订阅那边照常。
+		if links, err := s.subs.WGConfLinks(ctx, u.ID, s.baseURL(ctx)); err != nil {
+			s.logger.Error("查询用户的 WireGuard 线路失败", "user_id", u.ID, "error", err)
+		} else {
+			resp.WireGuard = links
+		}
 	}
 	return resp
 }

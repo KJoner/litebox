@@ -120,6 +120,9 @@ type protocolOption struct {
 	ChainLandable bool   `json:"chain_landable"`
 	Reality       bool   `json:"reality"`
 	Credential    string `json:"credential"`
+	// Blocked 非空表示这台机器现在建不了这种入口,内容就是给人看的原因(v25,目前只有 WireGuard 会给)。
+	// 前端把这一项置灰并把原因写在协议栏下面;保存时后端照样会再判一次。
+	Blocked string `json:"blocked,omitempty"`
 }
 
 // availableProtocols 按这台机器上装的 sing-box 版本给出可选协议。
@@ -128,17 +131,22 @@ type protocolOption struct {
 // 而那句解释在下拉框里没有地方放;管理员看到一个灰的 Snell,
 // 只会去猜是不是自己权限不够。真正需要说明的是"怎么才能用上它",
 // 那句话放在协议这一栏的下面(表单里),而不是塞进选项本身。
-func availableProtocols(installedVersion string) []protocolOption {
+//
+// **WireGuard 例外:它始终列出来,不能选时带着原因**(v25)。它有两种建不了的原因(内存低于门槛、这份 sing-box
+// 没编进 WireGuard),其中内存那一种是这台机器永远做不到的事 —— 只是不列出来的话,管理员会以为面板没有这个功能。
+func availableProtocols(n *node.Node) []protocolOption {
 	list := []protocolOption{}
 	for _, p := range singbox.InboundProtocols() {
-		if node.ProtocolSupported(installedVersion, p) {
-			c := p.Caps()
-			list = append(list, protocolOption{
-				Value: string(p), Label: c.Label,
-				MultiEgress: c.MultiEgress, ChainLandable: c.ChainLandable, Reality: c.Reality,
-				Credential: string(c.Credential),
-			})
+		blocked := node.ProtocolBlock(n, p)
+		if blocked != "" && p != singbox.ProtocolWireGuard {
+			continue
 		}
+		c := p.Caps()
+		list = append(list, protocolOption{
+			Value: string(p), Label: c.Label,
+			MultiEgress: c.MultiEgress, ChainLandable: c.ChainLandable, Reality: c.Reality,
+			Credential: string(c.Credential), Blocked: blocked,
+		})
 	}
 	return list
 }
@@ -151,7 +159,7 @@ func newNodeView(n *node.Node, status node.NodeConfigStatus) nodeView {
 		NodeConfigStatus:   status,
 		UDPTimeout:         singbox.UDPTimeoutFor(n.MemTotalMB),
 		SubscriptionHost:   subscription.SubscriptionIPv4(n.Host, n.SubIPv4Address),
-		AvailableProtocols: availableProtocols(n.SingBoxVersion),
+		AvailableProtocols: availableProtocols(n),
 		UsesCustomKey:      n.SSHKey != "",
 		PendingApplies:     []deployment.QueuedApply{},
 	}

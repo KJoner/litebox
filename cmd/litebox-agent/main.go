@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/litebox/litebox/internal/agentproto"
+	"github.com/litebox/litebox/internal/nodemem"
 )
 
 // Version 由构建时 -ldflags 注入。
@@ -209,8 +210,10 @@ func (a *agent) flush(ctx context.Context) error {
 		batch = batch[:120]
 	}
 	cum := a.droppedCum
+	limit := nodemem.Parse(nodemem.Collect(os.ReadFile, agentproto.SingBoxService))
 	rep := agentproto.Report{Protocol: agentproto.ProtocolVersion, NodeID: a.cfg.NodeID, Version: Version,
-		BootID: a.bootID, Samples: batch, Dropped: a.dropped, DroppedCum: &cum, RSSKB: selfRSSKB()}
+		BootID: a.bootID, Samples: batch, Dropped: a.dropped, DroppedCum: &cum, RSSKB: selfRSSKB(),
+		MemLimitMB: limit.MB, MemLimitSource: limit.Source}
 	body, _ := json.Marshal(rep)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.cfg.Server, "/")+agentproto.ReportPath, bytes.NewReader(body))
 	if err != nil {

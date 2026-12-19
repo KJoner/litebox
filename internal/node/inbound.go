@@ -14,6 +14,7 @@ import (
 	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/chaingraph"
 	"github.com/litebox/litebox/internal/mieru"
+	"github.com/litebox/litebox/internal/nodemem"
 	"github.com/litebox/litebox/internal/nodeport"
 	"github.com/litebox/litebox/internal/singbox"
 
@@ -183,6 +184,24 @@ type Inbound struct {
 	TLSCertFingerprint string `json:"tls_cert_fingerprint"`
 	TLSCertNotAfter    string `json:"tls_cert_not_after"`
 
+	// WireGuard 专有(v25,迁移 0064)。服务端私钥加密存、从不下发;公钥发给客户端。每个用户的密钥、预共享密钥与
+	// 隧道地址都由他的 UUID 派生(singbox.WGPeerFor),库里没有逐 peer 的行。
+	//
+	// WGDNS 与 WGIPv6 只影响客户端配置,不进节点配置,所以没有 deployed_ 镜像、改了也不用下发。
+	WGPrivateKey string `json:"-"`
+	WGPublicKey  string `json:"wg_public_key"`
+	WGPSK        bool   `json:"wg_psk"`
+	WGMTU        int    `json:"wg_mtu"`
+	WGDNS        string `json:"wg_dns"`
+	WGIPv6       bool   `json:"wg_ipv6"`
+	// Deployed* 是节点上【当前正在生效】的那一份,客户端配置与订阅只看它。
+	DeployedWGPublicKey string `json:"deployed_wg_public_key"`
+	DeployedWGPSK       bool   `json:"deployed_wg_psk"`
+	DeployedWGMTU       int    `json:"deployed_wg_mtu"`
+	// BlockedReason 非空表示这个入口现在不会被下发到节点上(目前只有一种:有效内存低于 WireGuard 入站的门槛),
+	// 写的是原因。派生,不落库;别的入口不受影响。
+	BlockedReason string `json:"blocked_reason"`
+
 	// ChainTargetKind 为空表示这个入站的流量走 direct。
 	// 落地指向的是【另一个入站】而不是一台机器:一台机器上有两个入站时,
 	// "转发到 B"是有歧义的,而歧义的表现是流量进了管理员没打算用的那个入口。
@@ -259,6 +278,8 @@ const inboundColumns = `i.id, i.node_id, n.name, n.display_name,
 	i.egress_mode, i.deployed_egress_mode,
 	i.tls_mode, i.tls_server_name, i.tls_cert_pem, i.tls_key_encrypted,
 	i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem,
+	i.wg_private_key_encrypted, i.wg_public_key, i.wg_psk, i.wg_mtu, i.wg_dns, i.wg_ipv6,
+	i.deployed_wg_public_key, i.deployed_wg_psk, i.deployed_wg_mtu, n.mem_limit_mb,
 	(SELECT COUNT(*) FROM inbound_egresses e WHERE e.inbound_id = i.id AND e.enabled = 1),
 	i.listen_port, i.public_port, i.ipv6_public_port,
 	i.ipv6_enabled, i.ipv6_display_name,
@@ -281,7 +302,8 @@ const inboundFrom = ` FROM node_inbounds i
 
 func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 	var in Inbound
-	var realityKeyEnc, ssKeyEnc, chainUUIDEnc, chainSSEnc, snellPSKEnc, tlsKeyEnc string
+	var realityKeyEnc, ssKeyEnc, chainUUIDEnc, chainSSEnc, snellPSKEnc, tlsKeyEnc, wgKeyEnc string
+	var memLimitMB int
 	// 目标列可空:直连的入站这两列是 NULL,扫进 int64 会报错。
 	var chainInboundID, chainExternalID, chainRelayID, chainEndpointID, chainEgressID sql.NullInt64
 	var chainAddrMode string
@@ -297,6 +319,8 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		&in.EgressMode, &in.DeployedEgressMode,
 		&in.TLSMode, &in.TLSServerName, &in.TLSCertPEM, &tlsKeyEnc,
 		&in.DeployedTLSMode, &in.DeployedTLSServerName, &in.DeployedTLSCertPEM,
+		&wgKeyEnc, &in.WGPublicKey, &in.WGPSK, &in.WGMTU, &in.WGDNS, &in.WGIPv6,
+		&in.DeployedWGPublicKey, &in.DeployedWGPSK, &in.DeployedWGMTU, &memLimitMB,
 		&in.EgressCount,
 		&in.ListenPort, &in.PublicPort, &in.IPv6PublicPort,
 		&in.IPv6Enabled, &in.IPv6DisplayName,
@@ -331,6 +355,7 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 		{chainSSEnc, &in.ChainSSPassword, "链路 Shadowsocks 密钥"},
 		{snellPSKEnc, &in.SnellPSK, "Snell psk"},
 		{tlsKeyEnc, &in.TLSKeyPEM, "TLS 私钥"},
+		{wgKeyEnc, &in.WGPrivateKey, "WireGuard 私钥"},
 	} {
 		if f.enc == "" {
 			continue
@@ -342,6 +367,9 @@ func (s *Store) scanInbound(scan func(dest ...any) error) (*Inbound, error) {
 	// 派生字段在这里填,scanInbound 是 Inbound 唯一的构造入口 ——
 	// 各处自己算的话,漏掉一处的表现是「列表里有、点进详情就没了」。
 	in.IPv6EntryName = subscription.IPv6EntryName(in.DisplayName, in.IPv6DisplayName)
+	if in.Protocol == singbox.ProtocolWireGuard {
+		in.BlockedReason = nodemem.WireGuardInboundBlock(memLimitMB)
+	}
 	if in.TLSCertPEM != "" {
 		// 证书解析不出来不让整行读失败:那会让这台机器的入口列表整个打不开,而证书是可以在表单上重新上传的。
 		if fp, err := singbox.CertFingerprintSHA256(in.TLSCertPEM); err == nil {
@@ -455,6 +483,12 @@ type InboundParams struct {
 	TLSCertPEM    string
 	TLSKeyPEM     string
 	TLSRegenerate bool
+	// 以下四项只在 WIREGUARD 下有意义(v25)。nil:新增时用默认值(预共享密钥开、MTU 与 DNS 默认、不发 IPv6),
+	// 编辑时保持原值 —— 漏传不该把一个入口的预共享密钥关掉。WGMTU 0 与 WGDNS 空串都表示「用默认」。
+	WGPSK  *bool
+	WGMTU  *int
+	WGDNS  *string
+	WGIPv6 *bool
 	// AccessTierID 留 0:新增时落到普通组,编辑时**保持原值** ——
 	// 漏传把 VIP 入口降成普通组等于给全体用户开门,而且不报错。
 	AccessTierID int64
@@ -490,12 +524,13 @@ func (s *Store) CreateInbound(ctx context.Context, nodeID int64, p InboundParams
 func (s *Store) createInboundTx(
 	ctx context.Context, tx *sql.Tx, nodeID int64, p InboundParams,
 ) (int64, error) {
-	var role, nodeName, displayName, ipv6, singBoxVersion string
+	var role, nodeName, displayName, ipv6 string
 	var apiPort int
+	var caps nodeCaps
 	err := tx.QueryRowContext(ctx,
-		`SELECT role, name, display_name, api_port, ipv6_address, singbox_version
+		`SELECT role, name, display_name, api_port, ipv6_address, singbox_version, singbox_build_tags, mem_limit_mb
 		   FROM nodes WHERE id = ? AND deleted_at IS NULL`,
-		nodeID).Scan(&role, &nodeName, &displayName, &apiPort, &ipv6, &singBoxVersion)
+		nodeID).Scan(&role, &nodeName, &displayName, &apiPort, &ipv6, &caps.Version, &caps.BuildTags, &caps.MemLimitMB)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, ErrNotFound
 	}
@@ -509,8 +544,13 @@ func (s *Store) createInboundTx(
 	if err := normalizeInboundParams(&p, displayName); err != nil {
 		return 0, err
 	}
-	if err := checkSingBoxSupportsProtocol(singBoxVersion, p.Protocol); err != nil {
+	if err := checkSingBoxSupportsProtocol(caps, p.Protocol); err != nil {
 		return 0, err
+	}
+	if boolOr(p.Enabled, true) {
+		if err := checkInboundMemory(caps, p.Protocol); err != nil {
+			return 0, err
+		}
 	}
 	if mode, err := singbox.ParseEgressMode(p.EgressMode); err != nil {
 		return 0, err
@@ -563,6 +603,16 @@ func (s *Store) createInboundTx(
 		return 0, fmt.Errorf("加密 Snell psk: %w", err)
 	}
 
+	// WireGuard 的服务端密钥对同理无条件生成。
+	wgPrivate, wgPublic, err := newWGKeyPair()
+	if err != nil {
+		return 0, err
+	}
+	wgKeyEnc, err := s.encryptOptional(wgPrivate, "WireGuard 私钥")
+	if err != nil {
+		return 0, err
+	}
+
 	if err := resolveTLSCert(&p, nil); err != nil {
 		return 0, err
 	}
@@ -584,8 +634,9 @@ func (s *Store) createInboundTx(
 			reality_dest, reality_dest_port, reality_privkey_encrypted, reality_pubkey,
 			reality_short_id, access_tier_id, sort_order, subscription_enabled,
 			public_remark, enabled, tls_mode, tls_server_name, tls_cert_pem, tls_key_encrypted,
+			wg_private_key_encrypted, wg_public_key, wg_psk, wg_mtu, wg_dns, wg_ipv6,
 			created_at, updated_at)
-		VALUES (?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,'',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		nodeID, p.DisplayName, p.Protocol, p.SSMethod, ssKeyEnc,
 		p.SnellVersion, snellPSKEnc, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
 		p.SnellSharedPSK, p.Unmetered, intOr(p.TrafficRatePct, billing.DefaultRate),
@@ -594,7 +645,9 @@ func (s *Store) createInboundTx(
 		p.RealityDest, p.RealityDestPort, realityKeyEnc, keys.PublicKey, shortID,
 		p.AccessTierID, p.SortOrder, boolOr(p.SubscriptionEnabled, true),
 		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, true),
-		p.TLSMode, p.TLSServerName, p.TLSCertPEM, tlsKeyEnc, now, now)
+		p.TLSMode, p.TLSServerName, p.TLSCertPEM, tlsKeyEnc,
+		wgKeyEnc, wgPublic, boolOr(p.WGPSK, true), intOr(p.WGMTU, 0), strOr(p.WGDNS, ""), boolOr(p.WGIPv6, false),
+		now, now)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return 0, fmt.Errorf("%w:该机器上已有入站监听 %d", ErrInboundPortConflict, p.ListenPort)
@@ -646,10 +699,11 @@ func (s *Store) UpdateInbound(
 		return nil, InboundEffect{}, err
 	}
 	var apiPort int
-	var ipv6, singBoxVersion string
+	var ipv6 string
+	var caps nodeCaps
 	if err := s.db.QueryRowContext(ctx,
-		`SELECT api_port, ipv6_address, singbox_version FROM nodes WHERE id = ?`,
-		cur.NodeID).Scan(&apiPort, &ipv6, &singBoxVersion); err != nil {
+		`SELECT api_port, ipv6_address, singbox_version, singbox_build_tags, mem_limit_mb FROM nodes WHERE id = ?`,
+		cur.NodeID).Scan(&apiPort, &ipv6, &caps.Version, &caps.BuildTags, &caps.MemLimitMB); err != nil {
 		return nil, InboundEffect{}, err
 	}
 	// 版本留 0 表示保持原值 —— 编辑表单在非 Snell 协议下根本不渲染这一栏,
@@ -674,7 +728,22 @@ func (s *Store) UpdateInbound(
 	if !singbox.UsesRealityWith(singbox.Protocol(p.Protocol), p.TLSMode) && cur.RealityDest != "" {
 		p.RealityDest, p.RealityDestPort = cur.RealityDest, cur.RealityDestPort
 	}
-	if err := checkSingBoxSupportsProtocol(singBoxVersion, p.Protocol); err != nil {
+	if err := checkSingBoxSupportsProtocol(caps, p.Protocol); err != nil {
+		return nil, InboundEffect{}, err
+	}
+	// 内存门槛只拦「让一个 WireGuard 入口开始运行」的改动:机器降配之后,已经在那儿的入口要改名、停用、改协议都得改得动。
+	if boolOr(p.Enabled, cur.Enabled) && !(cur.Protocol == singbox.ProtocolWireGuard && cur.Enabled) {
+		if err := checkInboundMemory(caps, p.Protocol); err != nil {
+			return nil, InboundEffect{}, err
+		}
+	}
+	if singbox.Protocol(p.Protocol).UDPOnly() && !cur.Protocol.UDPOnly() {
+		if err := s.checkNoNginxInto(ctx, chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: id}, singbox.Protocol(p.Protocol)); err != nil {
+			return nil, InboundEffect{}, err
+		}
+	}
+	wg, err := s.resolveWG(p, cur)
+	if err != nil {
 		return nil, InboundEffect{}, err
 	}
 	clearIPv6PortWithoutAddress(ipv6, &p.IPv6PublicPort)
@@ -729,7 +798,9 @@ func (s *Store) UpdateInbound(
 			p.SnellSharedPSK != cur.SnellSharedPSK ||
 			p.Unmetered != cur.Unmetered ||
 			// 倍率的数值不进配置;进配置的只是「单不单独计数」(1× 与非 1× 之间切换)。
-			billing.RateSeparated(rate) != billing.RateSeparated(cur.TrafficRatePct) ||
+			// WireGuard 入口本来就逐入口单独计数,倍率怎么改都不进配置。
+			(singbox.Protocol(p.Protocol) != singbox.ProtocolWireGuard &&
+				billing.RateSeparated(rate) != billing.RateSeparated(cur.TrafficRatePct)) ||
 			p.ListenPort != cur.ListenPort ||
 			p.TCPFastOpen != cur.TCPFastOpen ||
 			p.RealityDest != cur.RealityDest ||
@@ -738,6 +809,8 @@ func (s *Store) UpdateInbound(
 			p.TLSServerName != cur.TLSServerName ||
 			tlsCertChanged ||
 			egressMode != cur.EgressMode ||
+			wg.PSK != cur.WGPSK ||
+			wg.MTU != cur.WGMTU ||
 			enabled != cur.Enabled,
 		TierChanged: tierID != cur.AccessTierID,
 		// IPv6 的开关与名称只改订阅内容 —— 它们一个字节都不进节点配置,
@@ -746,6 +819,8 @@ func (s *Store) UpdateInbound(
 		// 所以它落在这一档而不是 NeedsDeploy —— 为它重启 sing-box
 		// 会把这台机器上全部在线连接踢掉一次,换不来任何配置变化。
 		SubscriptionChanged: p.SnellObfsHost != cur.SnellObfsHost ||
+			// WireGuard 的 DNS 与隧道内 IPv6 只写进客户端配置。
+			wg.DNS != cur.WGDNS || wg.IPv6 != cur.WGIPv6 ||
 			p.DisplayName != cur.DisplayName ||
 			p.PublicPort != cur.PublicPort ||
 			p.IPv6PublicPort != cur.IPv6PublicPort ||
@@ -817,6 +892,11 @@ func (s *Store) UpdateInbound(
 		fp, _ := singbox.CertFingerprintSHA256(p.TLSCertPEM)
 		effect.Changes = append(effect.Changes, "TLS 证书已更换(新指纹 "+shortFingerprint(fp)+")")
 	}
+	isWG := singbox.Protocol(p.Protocol) == singbox.ProtocolWireGuard
+	track("WireGuard 预共享密钥", isWG && wg.PSK != cur.WGPSK, onOffLabel(cur.WGPSK), onOffLabel(wg.PSK))
+	track("WireGuard MTU", isWG && wg.MTU != cur.WGMTU, wgMTUAuditLabel(cur.WGMTU), wgMTUAuditLabel(wg.MTU))
+	track("WireGuard DNS", isWG && wg.DNS != cur.WGDNS, orDash(cur.WGDNS), orDash(wg.DNS))
+	track("WireGuard 隧道内 IPv6", isWG && wg.IPv6 != cur.WGIPv6, onOffLabel(cur.WGIPv6), onOffLabel(wg.IPv6))
 	track("访问等级", tierID != cur.AccessTierID, cur.AccessTierID, tierID)
 	track("排序", p.SortOrder != cur.SortOrder, cur.SortOrder, p.SortOrder)
 	track("下发订阅", subEnabled != cur.SubscriptionEnabled,
@@ -837,7 +917,9 @@ func (s *Store) UpdateInbound(
 		       reality_dest = ?, reality_dest_port = ?,
 		       access_tier_id = ?, sort_order = ?, subscription_enabled = ?,
 		       public_remark = ?, enabled = ?, egress_mode = ?,
-		       tls_mode = ?, tls_server_name = ?, tls_cert_pem = ?, tls_key_encrypted = ?, updated_at = ?
+		       tls_mode = ?, tls_server_name = ?, tls_cert_pem = ?, tls_key_encrypted = ?,
+		       wg_private_key_encrypted = ?, wg_public_key = ?, wg_psk = ?, wg_mtu = ?, wg_dns = ?, wg_ipv6 = ?,
+		       updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		p.DisplayName, p.Protocol, p.SSMethod,
 		p.SnellVersion, p.SnellObfsMode, p.SnellObfsHost, p.SnellV6Mode,
@@ -848,6 +930,7 @@ func (s *Store) UpdateInbound(
 		tierID, p.SortOrder, boolOr(p.SubscriptionEnabled, cur.SubscriptionEnabled),
 		strings.TrimSpace(p.PublicRemark), boolOr(p.Enabled, cur.Enabled), string(egressMode),
 		p.TLSMode, p.TLSServerName, p.TLSCertPEM, tlsKeyEnc,
+		wg.PrivateKeyEnc, wg.PublicKey, wg.PSK, wg.MTU, wg.DNS, wg.IPv6,
 		time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -1003,6 +1086,9 @@ func normalizeInboundParams(p *InboundParams, fallbackName string) error {
 		return err
 	}
 	if err := normalizeTLSParams(p); err != nil {
+		return err
+	}
+	if err := normalizeWGParams(p); err != nil {
 		return err
 	}
 	// Shadowsocks、Snell 与证书模式的 AnyTLS 都不用 REALITY,握手目标一并留空。
@@ -1189,6 +1275,13 @@ func nameFollowLabel(name string) string {
 }
 
 func boolOr(v *bool, fallback bool) bool {
+	if v == nil {
+		return fallback
+	}
+	return *v
+}
+
+func strOr(v *string, fallback string) string {
 	if v == nil {
 		return fallback
 	}

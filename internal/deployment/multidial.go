@@ -38,6 +38,10 @@ func hasRealUser(in singbox.InboundParams) bool {
 
 // multiProbeUser 挑一个真实用户(不是链路凭据)来派生拨测凭据:按用户代码排序取第一个有这份基础凭据的。
 func multiProbeUser(in singbox.InboundParams) (singbox.User, bool) {
+	if wgInbound(in) {
+		u, err := singbox.WGProbeUser(in.WGPrivateKey)
+		return u, err == nil
+	}
 	users := make([]singbox.User, len(in.Users))
 	copy(users, in.Users)
 	sort.Slice(users, func(i, j int) bool { return users[i].Code < users[j].Code })
@@ -121,8 +125,12 @@ func (d *Deployer) checkDialEgresses(
 		}()
 	}
 	wg.Wait()
-	return summarizeEgressDials(dials, user.Code, probeURL.Raw, func() string {
-		return nodeLogNote(ctx, client, init, d.layout, inbound.Tag)
+	who := "用户 " + user.Code
+	if wgInbound(inbound) {
+		who = "拨测专用 peer"
+	}
+	return summarizeEgressDials(dials, who, probeURL.Raw, func() string {
+		return nodeLogNote(ctx, client, init, d.layout, inbound)
 	})
 }
 
@@ -133,7 +141,7 @@ func buildMultiProbeConfig(
 	inbound singbox.InboundParams, target ProbeTarget, user singbox.User, probePort int,
 ) ([]byte, []*egressDial, error) {
 	dials := make([]*egressDial, 0, len(target.Egresses))
-	outbounds := make([]any, 0, len(target.Egresses))
+	outbounds := make([]map[string]any, 0, len(target.Egresses))
 	socksUsers := make([]any, 0, len(target.Egresses))
 	rules := make([]any, 0, len(target.Egresses)+1)
 	for _, e := range target.Egresses {
@@ -141,6 +149,7 @@ func buildMultiProbeConfig(
 		if err != nil {
 			return nil, nil, fmt.Errorf("派生出口 %s 的拨测凭据: %w", e.Label, err)
 		}
+		derived.WGSlot = e.WGSlot
 		out, err := probeOutbound(inbound, target, derived)
 		if err != nil {
 			return nil, nil, err
@@ -158,15 +167,16 @@ func buildMultiProbeConfig(
 		dials = append(dials, &egressDial{probe: e, user: name, pass: pass})
 	}
 	rules = append(rules, map[string]any{"inbound": []string{"probe-in"}, "action": "reject"})
-	raw, err := json.MarshalIndent(map[string]any{
+	cfg := map[string]any{
 		"log": map[string]any{"level": "error", "timestamp": true},
 		"inbounds": []any{map[string]any{
 			"type": "mixed", "tag": "probe-in", "listen": "127.0.0.1", "listen_port": probePort,
 			"users": socksUsers,
 		}},
-		"outbounds": outbounds,
-		"route":     map[string]any{"rules": rules},
-	}, "", "  ")
+		"route": map[string]any{"rules": rules},
+	}
+	addProbeOutbounds(cfg, outbounds...)
+	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -174,7 +184,7 @@ func buildMultiProbeConfig(
 }
 
 // summarizeEgressDials 把逐出口的结果合成一步。全部不通是错误(调用方回滚);部分不通照样成功,详情里点名。
-func summarizeEgressDials(dials []*egressDial, userCode, url string, logs func() string) (string, error) {
+func summarizeEgressDials(dials []*egressDial, who, url string, logs func() string) (string, error) {
 	var bad []string
 	for _, dl := range dials {
 		if dl.err != nil {
@@ -183,14 +193,14 @@ func summarizeEgressDials(dials []*egressDial, userCode, url string, logs func()
 	}
 	ok := len(dials) - len(bad)
 	if ok == 0 {
-		msg := fmt.Sprintf("%d 个出口全部拨测失败(用户 %s 的派生凭据,目标 %s):%s",
-			len(dials), userCode, url, strings.Join(bad, ";"))
+		msg := fmt.Sprintf("%d 个出口全部拨测失败(%s 的派生凭据,目标 %s):%s",
+			len(dials), who, url, strings.Join(bad, ";"))
 		if note := logs(); note != "" {
 			msg += ";" + note
 		}
 		return "", errors.New(msg)
 	}
-	detail := fmt.Sprintf("用户 %s 的派生凭据逐出口拨测:%d / %d 个出口通过(目标 %s)", userCode, ok, len(dials), url)
+	detail := fmt.Sprintf("%s 的派生凭据逐出口拨测:%d / %d 个出口通过(目标 %s)", who, ok, len(dials), url)
 	if len(bad) > 0 {
 		// 部分不通不回滚,但必须写出来:那几个出口的用户此刻连不上,而它们的问题在出口那一跳。
 		detail += ";以下出口不通(入口本身是好的,问题在出口那一跳):" + strings.Join(bad, ";")

@@ -282,7 +282,7 @@ func (s *Service) DeployRealmWith(ctx context.Context, nodeID int64, opts Deploy
 		cfg.Endpoints = append(cfg.Endpoints, realm.Endpoint{
 			ListenPort: r.ListenPort, TargetHost: host, TargetPort: port,
 		})
-		req.Probes = append(req.Probes, probe)
+		req.Probes = append(req.Probes, probeOnHost(n, probe))
 	}
 	if len(cfg.Endpoints) == 0 {
 		result, deployErr := s.deployer.DeployRealm(ctx, req)

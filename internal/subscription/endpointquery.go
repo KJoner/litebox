@@ -29,7 +29,7 @@ func (s *Service) endpointsByEntry(
 		args = append(args, id)
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT e.entry_id, e.address_id,
+		SELECT e.id, e.entry_id, e.address_id,
 		       COALESCE(a.family, ''), COALESCE(a.address, ''),
 		       e.public_port, e.public_port_end, e.display_name
 		  FROM inbound_endpoints e
@@ -43,14 +43,14 @@ func (s *Service) endpointsByEntry(
 
 	out := make(map[int64][]Endpoint)
 	for rows.Next() {
-		var entryID int64
+		var id, entryID int64
 		var addrID sql.NullInt64
 		var fam, addr, name string
 		var port, portEnd int
-		if err := rows.Scan(&entryID, &addrID, &fam, &addr, &port, &portEnd, &name); err != nil {
+		if err := rows.Scan(&id, &entryID, &addrID, &fam, &addr, &port, &portEnd, &name); err != nil {
 			return nil, err
 		}
-		ep := Endpoint{Port: port, PortEnd: portEnd, NameOverride: name}
+		ep := Endpoint{ID: id, Port: port, PortEnd: portEnd, NameOverride: name}
 		if !addrID.Valid {
 			// 管理 IP:族恒为 V4(host 是唯一的管理通道,只走 IPv4)。
 			ep.Family = FamilyV4

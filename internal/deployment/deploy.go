@@ -47,6 +47,8 @@ type EgressProbe struct {
 	ID    int64
 	Seed  string
 	Label string
+	// WGSlot 是这个出口在 WireGuard 隧道地址里的槽位,别的协议不看。
+	WGSlot int
 }
 
 // ChainProbe 描述一个链式入站的出口去向。
@@ -84,6 +86,9 @@ type ChainProbe struct {
 	// LandingSSHPort 是落地那台机器的 sshd 端口,只用来判断二分诊断的
 	// 结论成不成立。外部代理落地时为 0。
 	LandingSSHPort int
+	// NoLoopback 表示落地不放行回环目标(WireGuard 入口)。二分诊断打的正是回环,那时它不通是必然的,
+	// 不能拿来下结论。
+	NoLoopback bool
 }
 
 // Request 是一次部署请求。
@@ -130,7 +135,7 @@ func dialSkipReason(req Request, inbound singbox.InboundParams) (ProbeTarget, st
 	if inbound.MultiEgress && !hasRealUser(inbound) {
 		return ProbeTarget{}, "这个多出口入站上没有用户(只有链路凭据或一个都没有),无法拨测"
 	}
-	if len(inbound.Users) == 0 && !inbound.SharedCredential() {
+	if len(inbound.Users) == 0 && !inbound.SharedCredential() && !wgInbound(inbound) {
 		// 没有用户可拨测。这不是故障,但必须显式记录,
 		// 否则会被误读成"健康检查全过"。
 		return ProbeTarget{}, "这个入站上没有用户,无法拨测"
@@ -475,7 +480,7 @@ func (d *Deployer) runTransaction(
 		inbound := in
 		if err := rec.run(fmt.Sprintf("健康检查:端口监听(%s)", inbound.Tag),
 			func() (string, error) {
-				return d.checkPortListening(ctx, client, inbound.ListenPort)
+				return d.checkPortListeningOn(ctx, client, inbound.ListenPort, inbound.Protocol.UDPOnly())
 			}); err != nil {
 			return d.rollback(ctx, client, req, rec, result, init, hasBackup, backupPath, err)
 		}
@@ -556,8 +561,8 @@ func (d *Deployer) rollback(
 		// 而回滚之后节点上跑的是旧配置。拿新端口去查旧配置,
 		// 会把一次完全成功的回滚报成"回滚失败" —— 那是管理员最需要
 		// 准确信息的时刻,而错误的方向恰好是让他以为节点还坏着。
-		for _, port := range d.restoredListenPorts(rbCtx, client, backupPath) {
-			if _, err := d.checkPortListening(rbCtx, client, port); err != nil {
+		for _, p := range d.restoredListenPorts(rbCtx, client, backupPath) {
+			if _, err := d.checkPortListeningOn(rbCtx, client, p.port, p.udp); err != nil {
 				return "", err
 			}
 		}
@@ -579,7 +584,7 @@ func (d *Deployer) rollback(
 // 而那时端口检查的结论本来也不可信。
 func (d *Deployer) restoredListenPorts(
 	ctx context.Context, client *sshx.Client, backupPath string,
-) []int {
+) []listenPort {
 	result, err := client.Run(ctx, sshx.NewCommand("cat", backupPath))
 	if err != nil || result.ExitCode != 0 {
 		return nil
@@ -588,10 +593,25 @@ func (d *Deployer) restoredListenPorts(
 	if err != nil {
 		return nil
 	}
-	ports := make([]int, 0, len(cfg.Inbounds))
+	return listenPortsOf(cfg)
+}
+
+type listenPort struct {
+	port int
+	udp  bool
+}
+
+// listenPortsOf 列出一份配置会监听的端口:代理入站在 TCP 表里,WireGuard 端点在 UDP 表里。
+func listenPortsOf(cfg singbox.Config) []listenPort {
+	ports := make([]listenPort, 0, len(cfg.Inbounds)+len(cfg.Endpoints))
 	for _, in := range cfg.Inbounds {
 		if in.ListenPort > 0 {
-			ports = append(ports, in.ListenPort)
+			ports = append(ports, listenPort{port: in.ListenPort})
+		}
+	}
+	for _, ep := range cfg.Endpoints {
+		if ep.IsServer() {
+			ports = append(ports, listenPort{port: ep.ListenPort, udp: true})
 		}
 	}
 	return ports

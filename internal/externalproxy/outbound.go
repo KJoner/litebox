@@ -71,6 +71,9 @@ func SingBoxOutbound(
 		}
 		return out, nil
 
+	case ProtocolWireGuard:
+		return p.WireGuard.outbound(tag, server, port)
+
 	case ProtocolVMess:
 		out.Type = "vmess"
 		out.UUID = p.UUID

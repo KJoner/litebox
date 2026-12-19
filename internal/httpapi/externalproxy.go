@@ -112,6 +112,10 @@ type externalProxyView struct {
 	// 不对,协议本身"能拨",而部署在 check 那一步 FATAL。
 	DialableReason string `json:"dialable_reason"`
 	Relayable      bool   `json:"relayable"`
+	// Subscribable 为假表示这种协议只能当出口,永远不进订阅(SOCKS5、WireGuard)。
+	Subscribable bool `json:"subscribable"`
+	// Checkable 为假表示连通性检查对它没有意义(WireGuard 走 UDP、不回应未认证的包)。
+	Checkable bool `json:"checkable"`
 	// Expiry 是这条线路的供应商到期档案(V20):自己有就用自己的,没有则跟随来源;
 	// 没接入时为 null。
 	Expiry *expiry.View `json:"expiry"`
@@ -141,6 +145,8 @@ func newExternalProxyView(p *externalproxy.Proxy) externalProxyView {
 		DialableByNode:   reason == "",
 		DialableReason:   reason,
 		Relayable:        p.Protocol.RelayableByNginx(),
+		Subscribable:     p.Protocol.SubscribableAsEntry(),
+		Checkable:        p.Protocol.Checkable(),
 	}
 }
 
@@ -228,7 +234,7 @@ func (s *Server) handleCreateExternalProxy(w http.ResponseWriter, r *http.Reques
 			Username:   req.Username,
 		}
 		// SOCKS5 只能当出口:不管前端传了什么,一律不进订阅。
-		if params.Protocol == externalproxy.ProtocolSOCKS {
+		if !params.Protocol.SubscribableAsEntry() {
 			params.SubscriptionEnabled = false
 		}
 		p, err = s.external.Store().Create(r.Context(), params)
@@ -261,7 +267,7 @@ func (s *Server) handleParseProxyURI(w http.ResponseWriter, r *http.Request) {
 		badRequest(w, err)
 		return
 	}
-	parsed, err := externalproxy.ParseURI(strings.TrimSpace(req.URI))
+	parsed, err := externalproxy.ParseInput(strings.TrimSpace(req.URI))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -286,6 +292,7 @@ func (s *Server) handleParseProxyURI(w http.ResponseWriter, r *http.Request) {
 		"dialable_by_node": dialReason == "",
 		"dialable_reason":  dialReason,
 		"relayable":        parsed.Protocol.RelayableByNginx(),
+		"subscribable":     parsed.Protocol.SubscribableAsEntry(),
 	})
 }
 
@@ -501,7 +508,7 @@ func (s *Server) handleReplaceProxyEndpoint(w http.ResponseWriter, r *http.Reque
 	}
 	rawURI := ""
 	if uri := strings.TrimSpace(req.URI); uri != "" {
-		parsed, err := externalproxy.ParseURI(uri)
+		parsed, err := externalproxy.ParseInput(uri)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -548,12 +555,20 @@ func (s *Server) handleExternalProxyCredentials(w http.ResponseWriter, r *http.R
 		// 审计只记「看过」,不记看到了什么。
 		Detail: "查看了该条目的凭据", ClientIP: clientIP(r, s.trustProxy), Succeeded: true,
 	})
+	shareURI := p.RawURI
+	if p.Params.WireGuard != nil {
+		// WireGuard 没有分享链接:给回一份标准 .conf,与当初粘进来的等价。
+		if shareURI, err = p.Params.WireGuard.ConfText(p.Server, p.Port); err != nil {
+			s.writeProxyError(w, err, "生成 WireGuard 配置失败")
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"method":      p.Params.Method,
 		"password":    p.Params.Password,
 		"plugin":      p.Params.Plugin,
 		"plugin_opts": p.Params.PluginOpts,
-		"share_uri":   p.RawURI,
+		"share_uri":   shareURI,
 	})
 }
 

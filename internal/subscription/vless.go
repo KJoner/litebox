@@ -99,6 +99,12 @@ type PhysicalNode struct {
 	TLSMode       singbox.TLSMode
 	TLSServerName string
 	TLSCertPEM    string
+	// WireGuard 专有,含义见 Node。
+	WGPublicKey string
+	WGPSK       bool
+	WGMTU       int
+	WGDNS       string
+	WGIPv6      bool
 
 	// Endpoints 是这个入口在订阅里下发的每一条地址(V16)。非空时它是
 	// 唯一依据 —— 上面那几栏 SubIPv4Address/IPv6* 只在 Endpoints 为空时
@@ -148,6 +154,12 @@ func (p PhysicalNode) Expand() []Node {
 		TLSMode:          p.TLSMode,
 		TLSServerName:    p.TLSServerName,
 		TLSCertPEM:       p.TLSCertPEM,
+		WGInboundID:      p.Order.ID,
+		WGPublicKey:      p.WGPublicKey,
+		WGPSK:            p.WGPSK,
+		WGMTU:            p.WGMTU,
+		WGDNS:            p.WGDNS,
+		WGIPv6:           p.WGIPv6,
 	}
 	if len(p.Endpoints) > 0 {
 		out := make([]Node, 0, len(p.Endpoints))
@@ -155,6 +167,7 @@ func (p PhysicalNode) Expand() []Node {
 			n := base
 			n.DisplayName = e.entryName(p.DisplayName)
 			n.Host = e.Address
+			n.EndpointID = e.ID
 			if e.Port > 0 {
 				n.Port = e.Port
 			}

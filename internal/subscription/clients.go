@@ -314,6 +314,8 @@ func stashSkip(f *ClientFacts) string {
 		return "LiteBox 的 Stash 适配器还没有 Mieru 的写法(未实现、未验证)"
 	case f.Protocol == "SNELL":
 		return "Snell 在 Stash 上没有验证过"
+	case f.Protocol == string(externalproxy.ProtocolWireGuard):
+		return "LiteBox 的 Stash 适配器还没有 WireGuard 的写法(未实现、未验证),可以用 .conf 导入 WireGuard 官方客户端"
 	case f.Protocol == string(externalproxy.ProtocolAnyTLS):
 		return "LiteBox 的 Stash 适配器还没有 AnyTLS 的写法(未实现、未验证)"
 	case f.reality():
@@ -434,6 +436,9 @@ func SelfHostedFacts(cred Credentials, node Node) *ClientFacts {
 			}
 		}
 		f.Params.Password = cred.UUID
+	case singbox.ProtocolWireGuard:
+		// 密钥不进事实:P1 几种格式没有写法,兼容预览只用得到协议名。
+		f.Protocol = string(externalproxy.ProtocolWireGuard)
 	case singbox.ProtocolSnell:
 		f.Protocol = "SNELL"
 		f.SnellPSK = node.SnellPSK
@@ -486,7 +491,7 @@ func Compat(kind ClientKind, entries []Entry) CompatReport {
 		reason := ""
 		switch kind {
 		case "sing-box":
-			if e.Outbound == nil {
+			if e.Outbound == nil && e.Endpoint == nil {
 				reason = "sing-box 没有这种出站(或参数拼不出来)"
 			}
 		case "clash":

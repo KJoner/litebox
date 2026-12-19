@@ -252,7 +252,7 @@ func TestClashNamesDoNotShareNamespaceWithSingBoxTags(t *testing.T) {
 
 	entries := []Entry{first, onlyClash, third}
 
-	tags := AssignTags(entries)
+	tags := AssignTags(entries, false)
 	if len(tags) != 2 {
 		t.Fatalf("sing-box 侧应当跳过那条只有 Clash 认得的,得到 %d 条", len(tags))
 	}

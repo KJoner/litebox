@@ -48,6 +48,9 @@ func Compare(old, new Config) Diff {
 
 	// 只比较【两边都有】的入站上的凭据。
 	//
+	// WireGuard 入口在配置里是 endpoint 而不是 inbound,先换成同一种视图再比(inboundViews)。
+	old, new = withInboundViews(old), withInboundViews(new)
+
 	// 加一个入站会让这个用户在这台机器上多出一份凭据(新入站上的那一份),
 	// 而那不是"凭据被更换" —— 报成更换的话,每次加入口都会出现一句
 	// 「N 个用户更换了凭据」,而真正的凭据轮换正是靠这句话被看见的。
@@ -202,6 +205,10 @@ func compareNodeAttrs(old, new Config) []string {
 		changes = append(changes, prefixed("入站 "+in.Tag+":", compareEgressAttrs(old, new, in.Tag))...)
 	}
 
+	if a, b := memoryLimitOf(old), memoryLimitOf(new); a != b {
+		changes = append(changes, fmt.Sprintf("sing-box 的内存上限 %s → %s(有 WireGuard 入口或出站时按机器内存自动设置)",
+			orNamed(a, "不设"), orNamed(b, "不设")))
+	}
 	if old.Experimental.V2RayAPI.Listen != new.Experimental.V2RayAPI.Listen {
 		changes = append(changes, fmt.Sprintf("V2Ray API 监听 %s → %s",
 			old.Experimental.V2RayAPI.Listen, new.Experimental.V2RayAPI.Listen))
@@ -254,6 +261,7 @@ func compareInboundAttrs(oldIn, newIn Inbound) []string {
 	}
 
 	changes = append(changes, compareRealityAttrs(oldIn, newIn)...)
+	changes = append(changes, compareWGServer(oldIn.wg, newIn.wg)...)
 
 	if oldIn.Method != newIn.Method {
 		changes = append(changes, fmt.Sprintf("加密方法 %s → %s",
@@ -403,6 +411,7 @@ func compareChainAttrs(oldChain, newChain *Outbound) []string {
 			onOff(oldChain.TCPFastOpen), onOff(newChain.TCPFastOpen)))
 	}
 	changes = append(changes, compareChainTLS(oldChain.TLS, newChain.TLS)...)
+	changes = append(changes, compareWGClient(oldChain.WG, newChain.WG)...)
 	return changes
 }
 
@@ -437,12 +446,30 @@ func compareChainTLS(oldTLS, newTLS *OutboundTLS) []string {
 // 各写一个字面量的话,这里会永远查不到,表现是「改了出口,配置比对说无变化」。
 func chainOutboundOf(cfg Config, inboundTag string) *Outbound {
 	want := ChainTagFor(inboundTag)
-	for i := range cfg.Outbounds {
-		if cfg.Outbounds[i].Tag == want {
-			return &cfg.Outbounds[i]
+	outs := allOutbounds(cfg)
+	for i := range outs {
+		if outs[i].Tag != want {
+			continue
 		}
+		// 外部 WireGuard 的固定出口是一个指向共用端点的 selector,比的是它指向的那一个。
+		if outs[i].Type == "selector" && len(outs[i].Outbounds) == 1 {
+			for j := range outs {
+				if outs[j].Tag == outs[i].Outbounds[0] {
+					return chainView(outs[j])
+				}
+			}
+		}
+		return chainView(outs[i])
 	}
 	return nil
+}
+
+// chainView 让 WireGuard 端点在比对里也有「地址 : 端口」可写 —— 它们写在 peer 上而不是 server 那两栏。
+func chainView(o Outbound) *Outbound {
+	if o.WG != nil && len(o.WG.Peers) > 0 {
+		o.Server, o.ServerPort = o.WG.Peers[0].Address, o.WG.Peers[0].Port
+	}
+	return &o
 }
 
 // compareRealityAttrs 比较 REALITY 相关字段。
@@ -505,6 +532,8 @@ func protocolLabelOf(in Inbound) string {
 		return ProtocolTrojan.Label()
 	case "anytls":
 		return ProtocolAnyTLS.Label()
+	case endpointTypeWireGuard:
+		return ProtocolWireGuard.Label()
 	case "":
 		return "(无)"
 	default:
@@ -594,9 +623,23 @@ func egressRoutesOf(cfg Config, inboundTag string) map[int64]*Outbound {
 	if cfg.Route == nil {
 		return out
 	}
-	byTag := make(map[string]*Outbound, len(cfg.Outbounds))
-	for i := range cfg.Outbounds {
-		byTag[cfg.Outbounds[i].Tag] = &cfg.Outbounds[i]
+	all := allOutbounds(cfg)
+	byTag := make(map[string]*Outbound, len(all))
+	for i := range all {
+		byTag[all[i].Tag] = &all[i]
+	}
+	// WireGuard 入口不按认证身份分流:出口 id 从 peer 的名字里认,去向是那个人的出站指着的那一个。
+	for _, ep := range cfg.Endpoints {
+		if !ep.IsServer() || ep.Tag != inboundTag {
+			continue
+		}
+		rt := wgRoutingOf(cfg, ep)
+		for i, name := range rt.users {
+			if _, _, eg, ok := billing.SplitEgressCounter(name); ok && eg > 0 {
+				out[eg] = byTag[rt.targets[i]]
+			}
+		}
+		return out
 	}
 	for _, rule := range cfg.Route.Rules {
 		if len(rule.AuthUser) == 0 || !containsString(rule.Inbound, inboundTag) {

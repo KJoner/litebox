@@ -208,6 +208,50 @@ func (s *Server) handleProfileSubscription(w http.ResponseWriter, r *http.Reques
 	w.Write(result.Body)
 }
 
+// handleWireGuardConf 是公开的 WireGuard 配置文件端点(v25):一条线路一份标准 .conf。
+//
+//	GET /sub/{token}/wireguard/{key}
+//
+// 与节点订阅共用限流与缓存头:里面是用户的 WireGuard 私钥,等同密码。
+func (s *Server) handleWireGuardConf(w http.ResponseWriter, r *http.Request) {
+	token, ip := r.PathValue("token"), clientIP(r, s.trustProxy)
+	if !s.subLimiter.allow(ip, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		writeSubError(w, http.StatusTooManyRequests, "请求过于频繁,请稍后再试")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+	if len(token) < 16 {
+		writeSubError(w, http.StatusNotFound, "订阅不存在")
+		return
+	}
+	result, err := s.subs.BuildWGConf(r.Context(), token, r.PathValue("key"))
+	switch {
+	case errors.Is(err, subscription.ErrNotFound):
+		s.logger.Info("WireGuard 配置拉取失败:Token 无效", "ip", ip)
+		writeSubError(w, http.StatusNotFound, "订阅不存在")
+		return
+	case errors.Is(err, subscription.ErrWGConfNotFound):
+		writeSubError(w, http.StatusNotFound, err.Error())
+		return
+	case errors.Is(err, subscription.ErrNotServiceable):
+		s.logger.Info("WireGuard 配置拉取被拒绝", "ip", ip, "reason", err.Error())
+		writeSubError(w, http.StatusForbidden, err.Error())
+		return
+	case err != nil:
+		s.logger.Error("生成 WireGuard 配置失败", "error", err, "ip", ip)
+		writeSubError(w, http.StatusInternalServerError, "服务器内部错误")
+		return
+	}
+	s.logger.Info("WireGuard 配置已下发", "user_code", result.UserCode, "ip", ip, "ua", r.UserAgent())
+	w.Header().Set("Content-Type", result.ContentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, result.Filename))
+	w.WriteHeader(http.StatusOK)
+	w.Write(result.Body)
+}
+
 // writeSubError 用纯文本回应订阅错误。
 // 客户端多半直接把响应体当配置解析,JSON 错误对象只会变成乱码提示。
 func writeSubError(w http.ResponseWriter, status int, message string) {

@@ -265,7 +265,7 @@ func TestBuiltinConfigUsesSameTags(t *testing.T) {
 		}
 	}
 	assigned := make([]string, 0, 3)
-	for _, t := range AssignTags(entries) {
+	for _, t := range AssignTags(entries, false) {
 		assigned = append(assigned, t.Tag)
 	}
 	if strings.Join(builtin, "|") != strings.Join(assigned, "|") {
@@ -281,7 +281,7 @@ func TestTagKeepsDisplayNameAsIs(t *testing.T) {
 		"香港 01 [倍率2.0]",
 		"东京|IEPL",
 	}
-	tagged := AssignTags(profileEntries(t, names...))
+	tagged := AssignTags(profileEntries(t, names...), false)
 	if len(tagged) != len(names) {
 		t.Fatalf("条目数 = %d", len(tagged))
 	}
@@ -294,7 +294,7 @@ func TestTagKeepsDisplayNameAsIs(t *testing.T) {
 
 // 控制字符要去掉:它们能过 JSON 转义,但会让配置 cat 出来时错行。
 func TestTagStripsControlCharacters(t *testing.T) {
-	tagged := AssignTags(profileEntries(t, "香港\n01", "  东京  "))
+	tagged := AssignTags(profileEntries(t, "香港\n01", "  东京  "), false)
 	if tagged[0].Tag != "香港01" {
 		t.Errorf("换行没有被去掉:%q", tagged[0].Tag)
 	}

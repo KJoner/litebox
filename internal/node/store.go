@@ -117,6 +117,11 @@ type Node struct {
 	// 不读 node_metrics 的最新采样:那个值每五分钟变一次、还能整个关掉,
 	// 配置哈希会跟着抖,「已同步」与「待部署」两个状态来回跳。
 	MemTotalMB int `json:"mem_total_mb"`
+	// MemLimitMB 是有效的物理内存上限(物理内存与各级容器 / cgroup 限制里最小的那个,不含 swap),0 = 没探测过。
+	// 只用来回答「能不能开 WireGuard 入站」与给它定运行参数(v25,迁移 0064);判据在 nodemem。
+	MemLimitMB int `json:"mem_limit_mb"`
+	// MemLimitSource 说明取的是哪一个(MEMINFO / PHYSICAL / CGROUP / OPENVZ)。
+	MemLimitSource string `json:"mem_limit_source"`
 
 	// **机器没有访问等级**(V8.1,迁移 0020)。等级是【入口】的属性:
 	// 机器本身不接受任何连接,入口才接受。两层同时存在的时候,
@@ -178,7 +183,7 @@ const nodeColumns = `n.id, n.name, n.display_name, n.host, n.sub_ipv4_address, n
 	n.ssh_port, n.ssh_user,
 	n.ssh_key_encrypted, n.ssh_host_key,
 	n.api_port, n.role, n.config_in_ram,
-	n.arch, n.singbox_version, n.singbox_build_tags, n.mem_total_mb,
+	n.arch, n.singbox_version, n.singbox_build_tags, n.mem_total_mb, n.mem_limit_mb, n.mem_limit_source,
 	n.sort_order, n.subscription_enabled, n.public_remark, n.maintenance_message,
 	n.traffic_quota_bytes, n.traffic_reset_cycle, n.traffic_reset_day,
 	n.traffic_billing_mode, n.traffic_quota_source, n.traffic_quota_source_since,
@@ -197,7 +202,7 @@ func (s *Store) scanNode(scan func(dest ...any) error) (*Node, error) {
 		&n.ID, &n.Name, &n.DisplayName, &n.Host, &n.SubIPv4Address, &n.IPv6Address,
 		&n.SSHPort, &n.SSHUser, &sshKeyEnc, &n.HostKey,
 		&n.APIPort, &n.Role, &n.ConfigInRAM,
-		&n.Arch, &n.SingBoxVersion, &n.BuildTags, &n.MemTotalMB,
+		&n.Arch, &n.SingBoxVersion, &n.BuildTags, &n.MemTotalMB, &n.MemLimitMB, &n.MemLimitSource,
 		&n.SortOrder, &n.SubscriptionEnabled, &n.PublicRemark, &n.MaintenanceMessage,
 		&n.TrafficQuotaBytes, &n.TrafficResetCycle, &n.TrafficResetDay,
 		&n.TrafficBillingMode, &n.TrafficQuotaSource, &n.TrafficQuotaSourceSince,
@@ -974,7 +979,6 @@ func (s *Store) SetConfigInRAM(ctx context.Context, id int64, enabled bool) erro
 }
 
 // SaveProbe 保存节点探测结果。
-// SaveProbe 保存节点探测结果。
 //
 // memTotalMB 为 0 时不覆盖已有值:探测偶尔读不到 /proc/meminfo(极少见),
 // 把它写成 0 会让 udp_timeout 那一项从配置里消失,于是节点凭空变成「待部署」,
@@ -1067,6 +1071,10 @@ type DeployedInbound struct {
 	TLSMode       string
 	TLSServerName string
 	TLSCertPEM    string
+	// WireGuard 这次下发的服务端公钥、预共享密钥开关与 MTU(v25)。客户端配置与订阅只看它们。
+	WGPublicKey string
+	WGPSK       bool
+	WGMTU       int
 	// RateSeparated 是这次下发时这个入口的用户名是不是单独计数的写法(倍率不是 1×,或多出口)。
 	RateSeparated bool
 	// MultiEgress 与 EgressIDs 是这次下发时的出口模式与渲染进去的出口(v23.5)。订阅只下发这些出口。
@@ -1111,12 +1119,14 @@ func (s *Store) MarkDeployed(
 			       deployed_snell_v6_mode = ?, deployed_snell_shared_psk = ?,
 			       deployed_unmetered = ?, deployed_rate_separated = ?,
 			       deployed_tls_mode = ?, deployed_tls_server_name = ?, deployed_tls_cert_pem = ?,
+			       deployed_wg_public_key = ?, deployed_wg_psk = ?, deployed_wg_mtu = ?,
 			       updated_at = ?
 			 WHERE id = ? AND node_id = ?`,
 			string(in.Protocol), in.SSMethod, in.TCPFastOpen,
 			in.SnellVersion, in.SnellObfsMode, in.SnellV6Mode, in.SnellSharedPSK,
 			in.Unmetered, in.RateSeparated,
 			in.TLSMode, in.TLSServerName, in.TLSCertPEM,
+			in.WGPublicKey, in.WGPSK, in.WGMTU,
 			now, in.ID, id); err != nil {
 			return err
 		}
@@ -1153,7 +1163,8 @@ func (s *Store) MarkDeployed(
 			       deployed_snell_obfs_mode = '', deployed_snell_v6_mode = '',
 			       deployed_snell_shared_psk = 0, deployed_unmetered = 0,
 			       deployed_rate_separated = 0, deployed_egress_mode = 'FIXED',
-			       deployed_tls_mode = '', deployed_tls_server_name = '', deployed_tls_cert_pem = '', updated_at = ?
+			       deployed_tls_mode = '', deployed_tls_server_name = '', deployed_tls_cert_pem = '',
+			       deployed_wg_public_key = '', deployed_wg_psk = 0, deployed_wg_mtu = 0, updated_at = ?
 			 WHERE id = ?`, now, inboundID); err != nil {
 			return err
 		}

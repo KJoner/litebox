@@ -82,7 +82,8 @@ func (s *Service) checkChainTargetsReady(ctx context.Context, inbounds []*Inboun
 	var problems []string
 
 	for _, in := range inbounds {
-		if !in.Enabled {
+		// 内存不够而不下发的 WireGuard 入口不在这次的配置里,它的落地同不同步与这次下发无关。
+		if !in.Enabled || in.BlockedReason != "" {
 			continue
 		}
 		// 多出口入口(v23.5):链到入口的那几个出口一样要等认证终点同步。

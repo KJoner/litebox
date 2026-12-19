@@ -14,6 +14,7 @@ import (
 	"github.com/litebox/litebox/internal/mieru"
 	"github.com/litebox/litebox/internal/nodeport"
 	"github.com/litebox/litebox/internal/relayaddr"
+	"github.com/litebox/litebox/internal/singbox"
 
 	"github.com/litebox/litebox/internal/database"
 )
@@ -559,10 +560,14 @@ func (s *Store) checkTarget(ctx context.Context, selfID, nodeID int64, engine En
 		}
 		// 落地是一个【入站】。中转机上根本没有入站行,所以"落地不能是中转角色"这条限制由数据本身保证。
 		ref := chaingraph.Ref{Kind: chaingraph.KindSingBox, ID: t.inboundID}
-		if _, err := chaingraph.Load(ctx, s.db, ref); err != nil {
+		entry, err := chaingraph.Load(ctx, s.db, ref)
+		if err != nil {
 			if errors.Is(err, chaingraph.ErrNotFound) {
 				return fmt.Errorf("落地入口不存在: id=%d", t.inboundID)
 			}
+			return err
+		}
+		if err := checkInboundForEngines(entry, []Engine{engine}); err != nil {
 			return err
 		}
 		addr, err := chaingraph.PickAddr(ctx, s.db, ref, t.endpointID, keep)
@@ -628,6 +633,9 @@ func (s *Store) checkTarget(ctx context.Context, selfID, nodeID int64, engine En
 				engines = append(engines, EngineNginx)
 			}
 		}
+		if path.Auth != nil && path.Auth.Ref.Kind == chaingraph.KindSingBox {
+			return checkInboundForEngines(path.Auth.Entry, engines)
+		}
 		if path.Auth != nil && path.Auth.Ref.Kind == chaingraph.KindExternal {
 			return checkExternalForEngines(path.Auth.Entry.Name, externalproxy.Protocol(path.Auth.Entry.Protocol), engines)
 		}
@@ -649,6 +657,24 @@ func checkExternalForEngines(name string, p externalproxy.Protocol, engines []En
 		if e != EngineRealm && !p.RelayableByNginx() {
 			return fmt.Errorf("外部代理「%s」是 %s(纯 UDP),经 nginx 转发没有实测过、拨测也测不了,不能经 nginx 转发;改用 realm",
 				name, p.Label())
+		}
+	}
+	return nil
+}
+
+// checkInboundForEngines 与上面同理,落地是自建入口:只听 UDP 的(WireGuard)只能经 realm。
+// 期望的协议与节点上生效的协议都看 —— 正在切换协议的入口两份都可能是用户此刻连到的那一种。
+func checkInboundForEngines(e *chaingraph.Entry, engines []Engine) error {
+	p := singbox.Protocol(e.Protocol)
+	if !p.UDPOnly() {
+		if p = singbox.Protocol(e.DeployedProtocol); !p.UDPOnly() {
+			return nil
+		}
+	}
+	for _, en := range engines {
+		if en != EngineRealm {
+			return fmt.Errorf("入口「%s / %s」是 %s(只走 UDP),经 nginx 转发没有实测过,不能经 nginx 转发;改用 realm",
+				e.NodeName, e.Name, p.Label())
 		}
 	}
 	return nil

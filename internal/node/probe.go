@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/litebox/litebox/internal/nodemem"
 	"github.com/litebox/litebox/internal/sshx"
 )
 
@@ -17,15 +18,19 @@ type ProbeResult struct {
 	// ResolvedIP 是这次连接实际连上的 IP。节点填 IP 字面量时与它相同;
 	// 填域名时它是**此刻**的解析结果 —— 动态 DNS 的节点上,这是管理员唯一
 	// 能看到"域名现在指到哪儿"的地方,而那正是排查"节点突然连不上"的第一步。
-	ResolvedIP     string   `json:"resolved_ip"`
-	Arch           string   `json:"arch"`
-	Kernel         string   `json:"kernel"`
-	OSName         string   `json:"os_name"`
-	MemTotalMB     int      `json:"mem_total_mb"`
-	SingBoxPath    string   `json:"singbox_path"`
-	SingBoxVersion string   `json:"singbox_version"`
-	BuildTags      []string `json:"build_tags"`
-	HasV2RayAPI    bool     `json:"has_v2ray_api"`
+	ResolvedIP string `json:"resolved_ip"`
+	Arch       string `json:"arch"`
+	Kernel     string `json:"kernel"`
+	OSName     string `json:"os_name"`
+	MemTotalMB int    `json:"mem_total_mb"`
+	// MemLimit 是有效的物理内存上限(物理内存与各级容器限制里最小的那个,不含 swap),见 nodemem。
+	// WireGuardBlock 非空表示这台机器开不了 WireGuard 入站,写的是原因。
+	MemLimit       nodemem.Limit `json:"mem_limit"`
+	WireGuardBlock string        `json:"wireguard_block"`
+	SingBoxPath    string        `json:"singbox_path"`
+	SingBoxVersion string        `json:"singbox_version"`
+	BuildTags      []string      `json:"build_tags"`
+	HasV2RayAPI    bool          `json:"has_v2ray_api"`
 	// MitaVersion 是节点上 mita 的版本,只在这台机器有 Mieru 入口时问。
 	// 空串表示没问或者没装。
 	MitaVersion string `json:"mita_version"`
@@ -114,6 +119,10 @@ func ProbeWith(ctx context.Context, client *sshx.Client, params ProbeParams) (Pr
 	if mem, err := runTrimmed(ctx, client,
 		sshx.NewCommand("sh", "-c", "awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo")); err == nil {
 		fmt.Sscanf(mem, "%d", &result.MemTotalMB)
+	}
+	if limit, err := readMemLimit(ctx, client); err == nil {
+		result.MemLimit = limit
+		result.WireGuardBlock = nodemem.WireGuardInboundBlock(limit.MB)
 	}
 	result.InitSystem, result.InitVersion = probeInit(ctx, client)
 	if result.InitSystem == "" {

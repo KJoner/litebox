@@ -41,7 +41,7 @@ type testEnv struct {
 	api *Server
 }
 
-func newTestEnv(t *testing.T) *testEnv {
+func newTestEnv(t *testing.T, tweaks ...func(*Options, *crypto.Cipher)) *testEnv {
 	t.Helper()
 
 	db := dbtest.Open(t)
@@ -85,7 +85,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	settingsStore := settings.NewStore(db, cipher)
 	probeStore := probe.NewStore(db)
 	probeStore.SetLimits(settingsStore.OutboundLimits)
-	srv := NewServer(Options{
+	opts := Options{
 		Config: cfg,
 		DB:     db,
 		Auth:   authService,
@@ -112,7 +112,11 @@ func newTestEnv(t *testing.T) *testEnv {
 		// 资源采样只读数据库(采集要连真节点,由 node 包自己测)。
 		Metrics: node.NewMetricsStore(db),
 		Logger:  logger,
-	})
+	}
+	for _, tweak := range tweaks {
+		tweak(&opts, cipher)
+	}
+	srv := NewServer(opts)
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)

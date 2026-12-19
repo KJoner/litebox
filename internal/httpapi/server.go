@@ -234,6 +234,7 @@ func (s *Server) Handler() http.Handler {
 		// 所以管理员改文件名不会让用户手里的链接失效,
 		// 而用户手滑删掉末段也仍然能拉到。
 		mux.HandleFunc("GET /sub/{token}/profile/{id}", s.handleProfileSubscription)
+		mux.HandleFunc("GET /sub/{token}/wireguard/{key}", s.handleWireGuardConf)
 		mux.HandleFunc("GET /sub/{token}/profile/{id}/{filename}", s.handleProfileSubscription)
 	}
 
@@ -321,6 +322,7 @@ func (s *Server) Handler() http.Handler {
 		authed.HandleFunc("PUT /api/inbounds/{id}", s.handleUpdateInbound)
 		authed.HandleFunc("DELETE /api/inbounds/{id}", s.handleDeleteInbound)
 		authed.HandleFunc("POST /api/inbounds/{id}/rotate-psk", s.handleRotateInboundPSK)
+		authed.HandleFunc("POST /api/inbounds/{id}/rotate-wg-key", s.handleRotateInboundWGKey)
 		authed.HandleFunc("GET /api/inbounds/{id}/egresses", s.handleListEgresses)
 		authed.HandleFunc("PUT /api/inbounds/{id}/egresses", s.handleSaveEgresses)
 		// Mieru 入口走独立路由:它与 sing-box 入站的 id 空间会撞,

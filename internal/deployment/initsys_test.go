@@ -95,10 +95,20 @@ func TestParseListenResult(t *testing.T) {
 
 // 端口检查脚本必须能在没有 ss 的最小镜像上工作,并且真的会循环等待。
 func TestListeningScriptFallsBackToNetstat(t *testing.T) {
-	script := listeningScript(48943)
-	for _, want := range []string{"command -v ss", "netstat -tln", ":48943 "} {
+	script := listeningScript(48943, false)
+	for _, want := range []string{"command -v ss", "ss -tln", "netstat -tln", ":48943 "} {
 		if !strings.Contains(script, want) {
 			t.Errorf("脚本缺少 %q:%s", want, script)
 		}
+	}
+	// WireGuard 只听 UDP:查 TCP 表会把每一次健康的部署判成「端口未监听」并回滚。
+	udp := listeningScript(48943, true)
+	for _, want := range []string{"ss -uln", "netstat -uln", ":48943 "} {
+		if !strings.Contains(udp, want) {
+			t.Errorf("UDP 脚本缺少 %q:%s", want, udp)
+		}
+	}
+	if strings.Contains(udp, "-tln") {
+		t.Errorf("UDP 脚本不该查 TCP 表:%s", udp)
 	}
 }

@@ -137,6 +137,13 @@ func chainDialNote(
 	// **这一句必须写,而且必须是真的。** 刚改过握手目标的人第一个怀疑的
 	// 就是它,而"隧道到底建起来了没有"这个事实恰好把那一跳彻底排除或者
 	// 彻底坐实 —— 判据是 errProxyLegFailed 那个哨兵,不是猜。
+	if !firstHopOK && wgInbound(in) {
+		// WireGuard 没有「应答码」:隧道里的 TCP 要等落地那一头真的连上目标才算建立,所以三跳里任何一跳断了
+		// 都是这一种失败,说不准是哪一跳。照着别的协议那句「断在 ①」去写,会把人送到没坏的机器上。
+		b.WriteString("入口是 WireGuard,它没有能分辨断在哪一跳的应答:三跳里任何一跳不通都是这一句。" +
+			"先看同一台机器上别的入口、或者这个入口改成直连之后通不通,再决定查哪一台。\n")
+		return b.String() + chainLandingHint(chain)
+	}
 	if !firstHopOK {
 		b.WriteString("**这次断在 ①**:探测客户端连不到本机这个入站," +
 			"后两跳一次都没走到。先查握手目标 / REALITY 参数 / 入站凭据 / 监听端口," +
@@ -176,17 +183,20 @@ func chainDialNote(
 			"③ 是落地出不了网、或者连不上拨测目标。\n")
 	}
 
-	// **指路。** 面板自己取不到落地的日志(节点锁不可重入,见文件头),
-	// 所以至少要把"去哪台机器、搜什么"说清楚 —— 那一行日志是判断
-	// 「是这台坏了还是落地坏了」唯一需要的材料。
-	if chain.Code != "" {
-		fmt.Fprintf(&b, "判据在【落地「%s」】那台机器的 sing-box 日志里,搜 %s:"+
-			"有它的行说明链路到了落地(那就是 ③ 的问题),"+
-			"一行都没有说明流量压根没送到(② 的问题)。\n",
-			chain.Landing, chain.Code)
-	} else {
-		fmt.Fprintf(&b, "落地「%s」是外部代理,面板没有它的日志 —— "+
-			"只能从这一侧判断:先确认那条线路本身还连得通。\n", chain.Landing)
-	}
+	b.WriteString(chainLandingHint(chain))
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// chainLandingHint 指路。面板自己取不到落地的日志(节点锁不可重入,见文件头),
+// 所以至少要把"去哪台机器、搜什么"说清楚 —— 那一行日志是判断
+// 「是这台坏了还是落地坏了」唯一需要的材料。
+func chainLandingHint(chain *ChainProbe) string {
+	if chain.Code != "" {
+		return fmt.Sprintf("判据在【落地「%s」】那台机器的 sing-box 日志里,搜 %s:"+
+			"有它的行说明链路到了落地(那就是 ③ 的问题),"+
+			"一行都没有说明流量压根没送到(② 的问题)。",
+			chain.Landing, chain.Code)
+	}
+	return fmt.Sprintf("落地「%s」是外部代理,面板没有它的日志 —— "+
+		"只能从这一侧判断:先确认那条线路本身还连得通。", chain.Landing)
 }

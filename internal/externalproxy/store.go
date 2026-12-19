@@ -225,7 +225,7 @@ func (s *Store) Create(ctx context.Context, p CreateParams) (*Proxy, error) {
 		p.SourceID, p.Name, p.DisplayName, p.RawName, string(p.Protocol), p.Server, p.Port,
 		paramsEnc, rawURIEnc, p.AccessTierID, p.SubscriptionEnabled,
 		p.SortOrder, p.PublicRemark, p.MaintenanceMessage, p.ExpiresAt,
-		string(p.Origin), ProxyIdentity(p.Protocol, p.Server, p.Port, p.Params.Username), string(p.Status), now, now)
+		string(p.Origin), ProxyIdentity(p.Protocol, p.Server, p.Port, p.Params.identityUser(p.Protocol)), string(p.Status), now, now)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrNameConflict
@@ -683,7 +683,7 @@ func (s *Store) ReplaceEndpoint(
 		       identity_key = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		normalized, port, paramsEnc, rawURIEnc,
-		ProxyIdentity(old.Protocol, normalized, port, params.Username),
+		ProxyIdentity(old.Protocol, normalized, port, params.identityUser(old.Protocol)),
 		time.Now().UTC().Format(time.RFC3339), id); err != nil {
 		return nil, err
 	}

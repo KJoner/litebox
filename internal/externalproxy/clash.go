@@ -100,6 +100,10 @@ func ClashProxy(
 			HTTPOpts:  clashHTTP(p),
 		}, nil
 
+	case ProtocolWireGuard:
+		// 只当出口用,永远不进订阅。SOCKS5 那一支是为了对称,这里连对称都不必要:翻出来也没有任何地方会用。
+		return nil, fmt.Errorf("%w:外部 WireGuard 只当出口用,不进订阅", ErrUnsupported)
+
 	case ProtocolSOCKS:
 		// SOCKS5 不进订阅(SubscribableAsEntry),这一支只为让"sing-box 说得出的,Clash 也说得出"这条
 		// 对称性成立 —— 能力矩阵与 parity 测试都按它判。

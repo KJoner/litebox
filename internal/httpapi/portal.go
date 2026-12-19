@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/litebox/litebox/internal/portal"
+	"github.com/litebox/litebox/internal/singbox"
 	"github.com/litebox/litebox/internal/subscription"
 	"github.com/litebox/litebox/internal/user"
 )
@@ -72,6 +73,10 @@ func (s *Server) handlePortalTraffic(w http.ResponseWriter, r *http.Request) {
 type portalSubscriptionResponse struct {
 	*portal.Subscription
 	Profiles []subscription.ProfileLink `json:"profiles"`
+	// WireGuard 是每条 WireGuard 线路的标准配置文件下载地址(v25),没有时为空数组、整块不出现。
+	WireGuard []subscription.WGConfLink `json:"wireguard"`
+	// WireGuardNote 是用户一定会撞上的那一点:一条线路同一时间只能在一台设备上用。
+	WireGuardNote string `json:"wireguard_note"`
 }
 
 func (s *Server) handlePortalSubscription(w http.ResponseWriter, r *http.Request) {
@@ -93,10 +98,17 @@ func (s *Server) portalSubscription(r *http.Request, proxyUserID int64) (portalS
 	resp := portalSubscriptionResponse{
 		Subscription: data,
 		// 空切片而不是 nil:nil 序列化成 JSON null,而前端把它当数组用。
-		Profiles: []subscription.ProfileLink{},
+		Profiles:      []subscription.ProfileLink{},
+		WireGuard:     []subscription.WGConfLink{},
+		WireGuardNote: singbox.WGSingleDeviceNote,
 	}
 	if s.subs == nil {
 		return resp, nil
+	}
+	if confs, err := s.subs.WGConfLinks(r.Context(), proxyUserID, base); err != nil {
+		s.logger.Error("查询门户 WireGuard 线路失败", "error", err)
+	} else {
+		resp.WireGuard = confs
 	}
 	links, err := s.subs.ProfileLinks(r.Context(), proxyUserID, base)
 	if err != nil {

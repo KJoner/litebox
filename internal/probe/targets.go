@@ -407,8 +407,8 @@ func (s *Store) loadTopology(ctx context.Context, nodeIDs []int64) (map[int64]*t
 	queries := []struct {
 		kind, sql string
 	}{
-		{"SINGBOX", `SELECT id, node_id, display_name, protocol, listen_port, public_port, enabled, deleted_at IS NOT NULL, 0
-			FROM node_inbounds WHERE node_id IN (` + ph + `)`},
+		{"SINGBOX", `SELECT id, node_id, display_name, protocol, listen_port, public_port, enabled, deleted_at IS NOT NULL,
+			protocol = 'WIREGUARD' FROM node_inbounds WHERE node_id IN (` + ph + `)`},
 		{"MIERU", `SELECT id, node_id, display_name, 'MIERU', listen_port_start, public_port_start, enabled, deleted_at IS NOT NULL,
 			transport = 'UDP' FROM node_mieru_inbounds WHERE node_id IN (` + ph + `)`},
 		{"RELAY", `SELECT id, node_id, display_name, engine, listen_port, public_port, enabled, deleted_at IS NOT NULL, 0
@@ -467,6 +467,8 @@ func protoLabel(proto string) string {
 	switch proto {
 	case "VLESS_REALITY":
 		return "VLESS"
+	case "WIREGUARD":
+		return "WireGuard"
 	case "TROJAN":
 		return "Trojan"
 	case "SHADOWSOCKS":

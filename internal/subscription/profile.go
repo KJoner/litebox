@@ -56,6 +56,7 @@ const (
 	PlaceholderClashSubURL        = "clash_sub_url"
 	PlaceholderUserCode           = "user_code"
 	PlaceholderSingBoxOutbounds   = "singbox_outbounds"
+	PlaceholderSingBoxEndpoints   = "singbox_endpoints"
 	PlaceholderSingBoxAllTags     = "singbox_all_tags"
 	PlaceholderSingBoxGeneralTags = "singbox_general_tags"
 	PlaceholderSingBoxLandingTags = "singbox_landing_tags"
@@ -101,6 +102,14 @@ var Placeholders = []Placeholder{
 		Description: "该用户全部节点的出站对象,逗号分隔(落地节点自动挂 detour)",
 		Kinds:       []Kind{KindSingBox},
 		Once:        true,
+	},
+	{
+		Name: PlaceholderSingBoxEndpoints,
+		Description: "该用户的 WireGuard 线路,放进顶层的 \"endpoints\": [ … ] 里(没有时展开为空)。" +
+			"写了这一项,WireGuard 线路的 tag 才会出现在下面三个 tag 列表里;" +
+			"不写就没有 WireGuard 线路。它不适合放进自动测速的分组:一条线路同一时间只能在一台设备上用",
+		Kinds: []Kind{KindSingBox},
+		Once:  true,
 	},
 	{
 		Name:        PlaceholderSingBoxAllTags,
@@ -561,7 +570,12 @@ func RenderTemplate(kind Kind, content, landingDetour string, ctx ProfileContext
 	// tag 只分配一次。出站里的 tag 与三个 tag 列表里的名字**必须来自同一份结果** ——
 	// 各算一遍的话,重名节点的去重后缀(香港-2)可能落到不同的对象上,
 	// 表现是 sing-box 报 outbound not found,而管理员看模板、看节点列表都看不出问题。
-	tagged := AssignTags(ctx.Entries)
+	// WireGuard 端点的 tag 只在模板给它们留了位置时才参与(见 AssignTags)。
+	withEndpoints := false
+	for _, seg := range segs {
+		withEndpoints = withEndpoints || seg.name == PlaceholderSingBoxEndpoints
+	}
+	tagged := AssignTags(ctx.Entries, withEndpoints)
 	// Clash 那一侧的名字必须由 AssignClashNames 单独分配一次:两种格式
 	// 支持的协议各有各的缺口,共用一份结果会让只有一边支持的协议
 	// 从另一边静默消失(或者反过来,凭空多出一个连不上的名字)。
@@ -603,6 +617,8 @@ func renderPlaceholder(
 		return ctx.UserCode, nil
 	case PlaceholderSingBoxOutbounds:
 		return renderOutbounds(tagged, landingDetour, seg.indent)
+	case PlaceholderSingBoxEndpoints:
+		return renderEndpoints(tagged, landingDetour, seg.indent)
 	case PlaceholderSingBoxAllTags:
 		return renderTagList(filterTags(tagged, tagAll), seg.indent,
 			"你的订阅里目前没有任何节点")
@@ -652,16 +668,31 @@ func filterTags(tagged []TaggedEntry, f tagFilter) []string {
 // 用 MarshalIndent 的 prefix 参数做对齐:它作用于除第一行外的每一行,
 // 而第一行正好落在占位符原来的位置上。
 func renderOutbounds(tagged []TaggedEntry, landingDetour, indent string) (string, error) {
-	if len(tagged) == 0 {
+	body, err := renderObjects(tagged, landingDetour, indent, func(e Entry) func(OutboundOptions) any { return e.Outbound })
+	if err == nil && body == "" {
 		return "", notRenderable("你的订阅里目前没有任何节点")
 	}
+	return body, err
+}
+
+// renderEndpoints 展开 WireGuard 端点。一条都没有时是空的:模板里写的是 "endpoints": [ … ],空数组合法。
+func renderEndpoints(tagged []TaggedEntry, landingDetour, indent string) (string, error) {
+	return renderObjects(tagged, landingDetour, indent, func(e Entry) func(OutboundOptions) any { return e.Endpoint })
+}
+
+// renderObjects 把每个条目的某一种写法序列化成逗号分隔的 JSON 对象;没有那种写法的条目跳过。
+func renderObjects(tagged []TaggedEntry, landingDetour, indent string, pick func(Entry) func(OutboundOptions) any) (string, error) {
 	parts := make([]string, 0, len(tagged))
 	for _, t := range tagged {
+		render := pick(t.Entry)
+		if render == nil {
+			continue
+		}
 		opts := OutboundOptions{Tag: t.Tag}
 		if landingDetour != "" && IsLandingName(t.DisplayName) {
 			opts.Detour = landingDetour
 		}
-		raw, err := json.MarshalIndent(t.Outbound(opts), indent, "  ")
+		raw, err := json.MarshalIndent(render(opts), indent, "  ")
 		if err != nil {
 			return "", fmt.Errorf("序列化节点 %s 的出站: %w", t.DisplayName, err)
 		}
@@ -727,6 +758,14 @@ func SampleContext() ProfileContext {
 			sample("示例节点 A", 8388),
 			sample("示例节点 B", 8389),
 			sample("示例落地节点", 8390),
+			{DisplayName: "示例 WireGuard", Endpoint: func(o OutboundOptions) any {
+				return wgClientEndpoint{Type: "wireguard", Tag: o.Tag, MTU: 1408, Address: []string{"10.64.0.1/32"},
+					PrivateKey: "SAMPLE", Detour: o.Detour, Peers: []wgClientPeer{{Address: "203.0.113.1", Port: 51820,
+						PublicKey: "SAMPLE", AllowedIPs: []string{"0.0.0.0/0"}}}}
+			}, Proxy: func(n string) any {
+				return &clashWireGuardProxy{Name: n, Type: "wireguard", Server: "203.0.113.1", Port: 51820, IP: "10.64.0.1",
+					PrivateKey: "SAMPLE", PublicKey: "SAMPLE", AllowedIPs: []string{"0.0.0.0/0"}, MTU: 1408, UDP: true}
+			}},
 		},
 	}
 }

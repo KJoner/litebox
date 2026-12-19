@@ -91,10 +91,17 @@ type ChainInboundTarget struct {
 	TLSServerName string
 	TLSCertPEM    string
 
+	// WireGuard 落地(v25),同样取 deployed_wg_*:换了服务端密钥而落地还没下发时,节点上认的仍是旧的那一把。
+	WGPublicKey string
+	WGPSK       bool
+	WGMTU       int
+
 	// Multi 表示这个落地是多出口入口(v23.5)。那时链路凭据按发起方选的出口派生:EgressID / EgressSeed 是那个出口。
 	Multi      bool
 	EgressID   int64
 	EgressSeed string
+	// EgressWGSlot 是那个出口在 WireGuard 入口上的隧道地址槽位,只有 WireGuard 落地用。
+	EgressWGSlot int
 }
 
 // inboundParams 把落地翻成 singbox.SelfClient 要的那几项:客户端出站只由 singbox.ClientOutbound 一处构建
@@ -105,6 +112,7 @@ func (t *ChainInboundTarget) inboundParams() singbox.InboundParams {
 		RealityDest: t.RealityDest, ShortID: t.RealityShortID,
 		SSMethod: t.SSMethod, SSPassword: t.SSServerKey,
 		TLSMode: t.TLSMode, TLSServerName: t.TLSServerName, TLSCertPEM: t.TLSCertPEM,
+		WGPublicKey: t.WGPublicKey, WGPSK: t.WGPSK, WGMTU: t.WGMTU,
 	}
 }
 
@@ -358,6 +366,9 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 		if err := s.externalEgressPreflight(ctx, q, hop.ID); err != nil {
 			return nil, err
 		}
+		if err := s.checkSourceSpeaksExternal(ctx, q, src, hop.ID); err != nil {
+			return nil, err
+		}
 		return &chaingraph.Hop{To: chaingraph.Ref{Kind: chaingraph.KindExternal, ID: hop.ID}}, nil
 
 	case ChainTargetInbound:
@@ -372,6 +383,9 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 			return nil, err
 		}
 		if err := checkLandingInbound(src, target); err != nil {
+			return nil, err
+		}
+		if err := checkSourceSpeaks(ctx, q, src, singbox.Protocol(target.DeployedProtocol)); err != nil {
 			return nil, err
 		}
 		sel, err := chaingraph.PickAddr(ctx, q, target.Ref, hop.EndpointID, keep)
@@ -429,6 +443,12 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 			if err := checkLandingInbound(src, auth); err != nil {
 				return nil, fmt.Errorf("经转发「%s」到达的认证终点「%s / %s」:%w", relayEntry.Name, auth.NodeName, auth.Name, err)
 			}
+			if err := checkSourceSpeaks(ctx, q, src, singbox.Protocol(auth.DeployedProtocol)); err != nil {
+				return nil, err
+			}
+			if err := checkRelaysCarry(path, singbox.Protocol(auth.DeployedProtocol)); err != nil {
+				return nil, err
+			}
 			if next.Egress, err = landingEgressPin(ctx, q, auth, hop.EgressID); err != nil {
 				return nil, fmt.Errorf("经转发「%s」到达的认证终点「%s / %s」:%w", relayEntry.Name, auth.NodeName, auth.Name, err)
 			}
@@ -438,6 +458,9 @@ func (s *Store) validateProxyNextHop(ctx context.Context, q chaingraph.Queryer, 
 			}
 			if err := s.externalEgressPreflight(ctx, q, auth.ID); err != nil {
 				return nil, fmt.Errorf("经转发「%s」到达的外部代理:%w", relayEntry.Name, err)
+			}
+			if err := s.checkSourceSpeaksExternal(ctx, q, src, auth.ID); err != nil {
+				return nil, err
 			}
 		}
 		return next, nil
@@ -1101,8 +1124,8 @@ func (s *Store) resolveHop(ctx context.Context, hop *chaingraph.Hop) (*ChainTarg
 			return nil, fmt.Errorf("%w(%s)", ErrEgressPinRequired, t.DisplayName)
 		}
 		var enabled bool
-		err := s.db.QueryRowContext(ctx, `SELECT cred_seed, enabled FROM inbound_egresses WHERE id = ? AND inbound_id = ?`,
-			hop.Egress, t.ID).Scan(&t.EgressSeed, &enabled)
+		err := s.db.QueryRowContext(ctx, `SELECT cred_seed, wg_slot, enabled FROM inbound_egresses WHERE id = ? AND inbound_id = ?`,
+			hop.Egress, t.ID).Scan(&t.EgressSeed, &t.EgressWGSlot, &enabled)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("%w:「%s」上选定的出口已经不在了,请重新选择", ErrEgressNotFound, t.DisplayName)
 		}
@@ -1138,7 +1161,8 @@ func (s *Store) chainInboundTarget(ctx context.Context, id int64) (*ChainInbound
 		       n.ssh_port, i.public_port, i.listen_port,
 		       i.deployed_protocol, i.deployed_ss_method, i.deployed_tcp_fast_open,
 		       i.ss_password_encrypted, i.reality_dest, i.reality_pubkey, i.reality_short_id, i.egress_mode,
-		       i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem
+		       i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem,
+		       i.deployed_wg_public_key, i.deployed_wg_psk, i.deployed_wg_mtu
 		  FROM node_inbounds i
 		  JOIN nodes n ON n.id = i.node_id AND n.deleted_at IS NULL
 		 WHERE i.id = ? AND i.deleted_at IS NULL`, id).Scan(
@@ -1146,7 +1170,8 @@ func (s *Store) chainInboundTarget(ctx context.Context, id int64) (*ChainInbound
 		&t.NodeSSHPort, &publicPort, &listenPort,
 		&protocol, &ssMethod, &t.TCPFastOpen,
 		&ssKeyEnc, &t.RealityDest, &t.RealityPublicKey, &t.RealityShortID, &egressMode,
-		&tlsMode, &t.TLSServerName, &t.TLSCertPEM)
+		&tlsMode, &t.TLSServerName, &t.TLSCertPEM,
+		&t.WGPublicKey, &t.WGPSK, &t.WGMTU)
 	t.TLSMode = singbox.TLSMode(tlsMode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, fmt.Errorf("%w: 落地入站 id=%d", ErrInboundNotFound, id)

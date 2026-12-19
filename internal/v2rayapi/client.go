@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/litebox/litebox/internal/singbox"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -142,7 +143,9 @@ func (c *Client) Sample(ctx context.Context, shared []SharedInbound) (Snapshot, 
 // 但只要主控在"读到"与"写库"之间崩溃,那一批流量就永久丢失。
 // 非清零读是幂等的,写库失败下个周期重来即可。
 func (c *Client) queryUserCounters(ctx context.Context) (map[CounterKey]int64, error) {
-	req := &QueryStatsRequest{Patterns: []string{"user>>>"}}
+	// WireGuard 入口上的人没有 user>>> 计数器(sing-box 不为它设用户名),他们的流量在逐 peer 的出站计数器里:
+	// outbound>>>wg:<名字>。两族一次读回来 —— 分两次问的话,两次之间发生重启会把新旧两代进程的数拼在一起。
+	req := &QueryStatsRequest{Patterns: []string{"user>>>", "outbound>>>" + singbox.WGOutboundPrefix}}
 	resp := &QueryStatsResponse{}
 	if err := c.conn.Invoke(ctx, MethodQueryStats, req, resp); err != nil {
 		return nil, fmt.Errorf("读取流量统计: %w", err)
@@ -234,10 +237,23 @@ func (c *Client) SysStats(ctx context.Context) (*SysStatsResponse, error) {
 	return resp, nil
 }
 
-// ParseCounterName 解析 user>>>user_000001>>>traffic>>>uplink 形式的计数器名。
+// ParseCounterName 解析 user>>>user_000001>>>traffic>>>uplink 形式的计数器名,以及 WireGuard 入口的
+// outbound>>>wg:user_000001@5>>>traffic>>>uplink。后者去掉前缀就是与别的入口同一套的名字。
+// 别的出站计数器一律不认:它们与用户计数器是同一批流量的两种切法,读进来就是记两遍。
 func ParseCounterName(name string) (CounterKey, bool) {
 	parts := strings.Split(name, ">>>")
-	if len(parts) != 4 || parts[0] != "user" || parts[2] != "traffic" {
+	if len(parts) != 4 || parts[2] != "traffic" {
+		return CounterKey{}, false
+	}
+	switch parts[0] {
+	case "user":
+	case "outbound":
+		who, ok := singbox.WGUserOf(parts[1])
+		if !ok || singbox.IsRouteOnlyName(who) {
+			return CounterKey{}, false
+		}
+		parts[1] = who
+	default:
 		return CounterKey{}, false
 	}
 	direction := Direction(parts[3])

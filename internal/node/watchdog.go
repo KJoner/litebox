@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/litebox/litebox/internal/deployment"
+	"github.com/litebox/litebox/internal/nodemem"
 	"github.com/litebox/litebox/internal/notify"
 	"github.com/litebox/litebox/internal/relay"
 	"github.com/litebox/litebox/internal/sshx"
@@ -311,7 +312,14 @@ func (w *Watchdog) checkNode(ctx context.Context, n *Node, auto bool, confirm ti
 		return
 	}
 
-	probeErr := w.probe(ctx, n, wantSingBox, wantNginx, wantRealm, wantMieru, &report)
+	var mem nodemem.Limit
+	probeErr := w.probe(ctx, n, wantSingBox, wantNginx, wantRealm, wantMieru, &report, &mem)
+	if probeErr == nil {
+		// 机器降配、容器限额改小(或改大)要在这里发现:跨过 WireGuard 门槛时重新下发,见 saveMemLimit。
+		if _, err := w.service.saveMemLimit(ctx, n.ID, mem); err != nil {
+			w.logger.Warn("保存节点的有效内存上限失败", "node_id", n.ID, "error", err)
+		}
+	}
 	if probeErr != nil {
 		// SSH 不通:**不知道**服务是死是活,所以不恢复,也不说"服务停了"。
 		if wantSingBox {
@@ -352,7 +360,7 @@ func (w *Watchdog) checkNode(ctx context.Context, n *Node, auto bool, confirm ti
 // 分两次问等于把巡检的开销翻倍,换不来任何东西。
 func (w *Watchdog) probe(
 	ctx context.Context, n *Node, wantSingBox, wantNginx, wantRealm bool,
-	wantMieru []*MieruInbound, report *HealthReport,
+	wantMieru []*MieruInbound, report *HealthReport, mem *nodemem.Limit,
 ) error {
 	return w.service.pool.Do(ctx, n.ID, func(client *sshx.Client) error {
 		init, err := deployment.DetectInit(ctx, client)
@@ -369,6 +377,10 @@ func (w *Watchdog) probe(
 			}
 			report.SingBox = stateOf(active)
 			report.SingBoxDetail = truncateDetail(detail)
+			// 只在用得上时读:有 WireGuard 入口的机器每轮都看,没探测过上限的机器补一次。
+			if n.MemLimitMB == 0 || hasWireGuardInbound(n.Inbounds) || hasDeployedWireGuard(n.Inbounds) {
+				*mem, _ = readMemLimit(ctx, client)
+			}
 		}
 		if wantNginx {
 			// **先确认这台机器上真的下发过 nginx 配置。** 有规则但从没下发过
@@ -518,6 +530,17 @@ func (w *Watchdog) recover(ctx context.Context, n *Node, report *HealthReport) {
 }
 
 func (w *Watchdog) recoverSingBox(ctx context.Context, n *Node, report *HealthReport) error {
+	// 内存降到 WireGuard 门槛以下时不能原样拉起:节点上那份配置里还带着它,跑起来又会被内存拖垮。
+	// 直接走重新下发 —— 渲染会把 WireGuard 入口摘掉,别的协议照常恢复。
+	if reason, err := w.service.wireGuardStartBlock(ctx, n); err == nil && reason != "" {
+		if _, err := w.service.restartWithoutWireGuard(ctx, n.ID, reason, newServiceOpResult("singbox")); err != nil {
+			return err
+		}
+		report.SingBox = ServiceRunning
+		report.SingBoxDetail = truncateDetail("已重新下发不含 WireGuard 入口的配置并拉起:" + reason)
+		return nil
+	}
+
 	// 第一步:直接拉起。服务定义与配置都还在的话(OOM 被杀、手工 stop 过),
 	// 这一步就够了,而且比重新下发轻得多 —— 不动配置、不写任何文件。
 	started, err := w.startAndVerify(ctx, n.ID, n.ConfigInRAM, false)

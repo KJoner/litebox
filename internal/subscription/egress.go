@@ -20,6 +20,8 @@ type EgressRef struct {
 	// TargetName 是去向的名字(外部代理的展示名、「直连」……),Name 为空时用它拼。
 	TargetName string
 	Seed       string
+	// WGSlot 见 EgressCred。
+	WGSlot int
 }
 
 // EgressEntryName 是一个出口条目在订阅里的名字。**只此一处**,门户与入口页的预览也调它。
@@ -49,7 +51,7 @@ func expandEgresses(base []Node, inboundID int64, inboundName string, egresses [
 		for _, b := range base {
 			n := b
 			n.DisplayName = EgressEntryName(b.DisplayName, inboundName, e)
-			n.Egress = &EgressCred{InboundID: inboundID, Seed: e.Seed}
+			n.Egress = &EgressCred{InboundID: inboundID, Seed: e.Seed, WGSlot: e.WGSlot}
 			n.Order.EgressSort, n.Order.EgressID = e.Sort, e.ID
 			out = append(out, n)
 		}
@@ -69,7 +71,7 @@ func (s *Service) deployedEgresses(ctx context.Context, inboundIDs []int64) (map
 		args[i] = id
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT e.inbound_id, e.id, e.sort_order, e.display_name, e.cred_seed, e.kind,
+		SELECT e.inbound_id, e.id, e.sort_order, e.display_name, e.cred_seed, e.wg_slot, e.kind,
 		       COALESCE(NULLIF(x.display_name_override, ''), x.display_name, ''),
 		       COALESCE(ti.display_name, ''), COALESCE(r.display_name, '')
 		  FROM inbound_egresses e
@@ -86,7 +88,7 @@ func (s *Service) deployedEgresses(ctx context.Context, inboundIDs []int64) (map
 		var inbound int64
 		var e EgressRef
 		var kind, ext, in, relay string
-		if err := rows.Scan(&inbound, &e.ID, &e.Sort, &e.Name, &e.Seed, &kind, &ext, &in, &relay); err != nil {
+		if err := rows.Scan(&inbound, &e.ID, &e.Sort, &e.Name, &e.Seed, &e.WGSlot, &kind, &ext, &in, &relay); err != nil {
 			return nil, err
 		}
 		switch kind {

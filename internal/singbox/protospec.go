@@ -112,10 +112,17 @@ type Capabilities struct {
 	Reality bool
 	// MinVersion 非零时节点上的 sing-box 至少要这么新才认得这个入站。
 	MinVersion Version
+	// BuildTags 是节点上的 sing-box 必须带的构建标签(v25)。版本号答不了这件事:面板分发过两份同为
+	// v1.14.10-litebox 的二进制,一份带 WireGuard、一份不带。
+	BuildTags []string
+	// UDPOnly:这种入站只听 UDP。监听检查要看 UDP 表,透明转发只能用搬得动 UDP 的引擎(realm)。
+	UDPOnly bool
 }
 
 // inboundProtocols 是面板能在自建入口上跑的协议,顺序就是表单下拉里的顺序。
-var inboundProtocols = []Protocol{ProtocolVLESSReality, ProtocolTrojan, ProtocolAnyTLS, ProtocolShadowsocks, ProtocolSnell}
+var inboundProtocols = []Protocol{
+	ProtocolVLESSReality, ProtocolTrojan, ProtocolAnyTLS, ProtocolShadowsocks, ProtocolSnell, ProtocolWireGuard,
+}
 
 var protocolCaps = map[Protocol]Capabilities{
 	ProtocolVLESSReality: {
@@ -148,6 +155,12 @@ var protocolCaps = map[Protocol]Capabilities{
 		// v24 S3 起与 VLESS 对齐:能开多出口(出口凭据是派生的 UUID,trojan 入站按 users[].name 设 metadata.User),
 		// 能当链式落地(发起方的出站由 ClientOutbound 拼成 trojan + REALITY)。
 		Label: "Trojan + REALITY", Credential: CredentialUUID, MultiEgress: true, ChainLandable: true, Reality: true,
+	},
+	ProtocolWireGuard: {
+		// v25:每个用户一个 peer,密钥由 UUID 派生。身份是隧道内的源地址而不是 metadata.User,
+		// 多出口因此不靠 auth_user 而靠「每个出口一个 peer」,判据不同、结论相同:凭据不同就能分到不同出口。
+		Label: "WireGuard", Credential: CredentialUUID, MultiEgress: true, ChainLandable: true,
+		MinVersion: Version{Major: 1, Minor: 11}, BuildTags: WGBuildTags, UDPOnly: true,
 	},
 }
 

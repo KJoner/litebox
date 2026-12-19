@@ -77,6 +77,13 @@ func (s *Service) InstallBinary(ctx context.Context, nodeID int64) (InstallResul
 	}
 
 	result.BinarySHA256 = binary.SHA256
+	// 拿 WireGuard 当出口的机器同样离不开那两个构建标签,而入口列表里看不出来。渲染不出来(别的原因)时不拦。
+	needsWG := false
+	if installService {
+		if desired, err := s.desiredConfig(ctx, nodeID); err == nil {
+			needsWG = len(desired.Config.Endpoints) > 0
+		}
+	}
 
 	err = s.pool.Do(ctx, nodeID, func(client *sshx.Client) error {
 		// init 系统必须在传二进制之前就确认可用。
@@ -128,7 +135,7 @@ func (s *Service) InstallBinary(ctx context.Context, nodeID int64) (InstallResul
 			// 验证在【换上去之前】做:rename 之后再发现不对,正在跑的进程虽然
 			// 不受影响,下一次重启起来的却是这个新文件,而节点上已经没有旧的那一份
 			// 可以退回去了。
-			if err := verifyCandidateBinary(ctx, client, tempPath, n.Inbounds); err != nil {
+			if err := verifyCandidateBinary(ctx, client, tempPath, n.Inbounds, needsWG); err != nil {
 				client.Run(ctx, sshx.NewCommand("rm", "-f", tempPath))
 				return err
 			}
@@ -164,8 +171,12 @@ func (s *Service) InstallBinary(ctx context.Context, nodeID int64) (InstallResul
 		result.Version = probe.SingBoxVersion
 		// 版本号由这一次探测写进库:它是「这台机器能不能建 Snell 入口」的依据,
 		// 必须是换上去之后真的跑出来的那个,而不是面板以为自己分发的那个。
-		return s.store.SaveProbe(ctx, nodeID, probe.Arch, probe.SingBoxVersion,
-			strings.Join(probe.BuildTags, ","), probe.MemTotalMB, probe.Usable())
+		if err := s.store.SaveProbe(ctx, nodeID, probe.Arch, probe.SingBoxVersion,
+			strings.Join(probe.BuildTags, ","), probe.MemTotalMB, probe.Usable()); err != nil {
+			return err
+		}
+		_, err = s.saveMemLimit(ctx, nodeID, probe.MemLimit)
+		return err
 	})
 
 	// 装完一律丢掉池里这条连接,不看这次有没有真的改过 sshd。
@@ -206,7 +217,7 @@ func (s *Service) singBoxBinary(arch string) (Artifact, error) {
 // 判据是【期望协议】而不是 deployed_protocol:后者只说节点上现在跑着什么,
 // 而下一份配置按期望值渲染 —— 一个刚建好、还没部署的 Snell 入口同样会让
 // 那份配置在一个认不得它的 sing-box 上起不来。
-func verifyCandidateBinary(ctx context.Context, client *sshx.Client, path string, inbounds []*Inbound) error {
+func verifyCandidateBinary(ctx context.Context, client *sshx.Client, path string, inbounds []*Inbound, needsWG bool) error {
 	res, err := client.Run(ctx, sshx.NewCommand(path, "version"))
 	if err != nil {
 		return err
@@ -224,7 +235,15 @@ func verifyCandidateBinary(ctx context.Context, client *sshx.Client, path string
 		return fmt.Errorf("新的 sing-box 缺少 %s 构建标签,流量统计将无法工作 —— "+
 			"节点上原来的二进制没动", RequiredBuildTag)
 	}
-	return checkBinarySupportsInbounds(inbounds, version)
+	if err := checkBinarySupportsInbounds(inbounds, version, tags); err != nil {
+		return err
+	}
+	if missing := missingBuildTags(strings.Join(tags, ","), singbox.ProtocolWireGuard); needsWG && len(missing) > 0 {
+		return fmt.Errorf("%w:面板要装上去的 sing-box(%s)没有编进 WireGuard(缺 %s),而这台机器上有入口拿 WireGuard 当出口"+
+			"—— 换上去之后下一次重启就起不来了。已放弃安装,节点上原来的二进制没动。先在主控上重新构建 sing-box 再来",
+			ErrSingBoxTooOld, version, strings.Join(missing, "、"))
+	}
+	return nil
 }
 
 func remoteSHA256(ctx context.Context, client *sshx.Client, path string) (string, error) {

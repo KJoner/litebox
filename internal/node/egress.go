@@ -63,6 +63,9 @@ type Egress struct {
 	Deployed bool `json:"deployed"`
 	// Seed 是凭据种子,建行时随机生成、之后不变 —— 客户端手上的凭据由它派生。
 	Seed string `json:"-"`
+	// WGSlot 是这个出口在 WireGuard 隧道地址里的槽位(1~126,入口内不重复),建行时分配、之后不变。
+	// 同一个人在多出口入口上每个出口一个 peer,地址靠它错开;别的协议不看它。
+	WGSlot int `json:"-"`
 
 	// 以下派生字段只给管理界面用。
 	TargetName     string `json:"target_name"`
@@ -74,7 +77,7 @@ type Egress struct {
 
 const egressColumns = `e.id, e.inbound_id, e.kind, e.target_inbound_id, e.target_external_id, e.target_relay_id,
 	e.target_endpoint_id, e.target_addr_mode, e.target_egress_id, e.display_name, e.sort_order, e.enabled,
-	e.deployed, e.cred_seed, e.created_at, e.updated_at,
+	e.deployed, e.cred_seed, e.wg_slot, e.created_at, e.updated_at,
 	COALESCE(NULLIF(x.display_name_override, ''), x.display_name, ''), COALESCE(x.protocol, ''),
 	COALESCE(ti.display_name, ''), COALESCE(tn.display_name, ''), COALESCE(ti.deployed_protocol, ''),
 	COALESCE(r.display_name, '')`
@@ -90,7 +93,7 @@ func scanEgress(scan func(dest ...any) error) (*Egress, error) {
 	var inb, ext, rel, ep, teg sql.NullInt64
 	var mode, extName, extProto, inName, inNode, inProto, relName string
 	if err := scan(&e.ID, &e.InboundID, &e.Kind, &inb, &ext, &rel, &ep, &mode, &teg,
-		&e.DisplayName, &e.SortOrder, &e.Enabled, &e.Deployed, &e.Seed, &e.CreatedAt, &e.UpdatedAt,
+		&e.DisplayName, &e.SortOrder, &e.Enabled, &e.Deployed, &e.Seed, &e.WGSlot, &e.CreatedAt, &e.UpdatedAt,
 		&extName, &extProto, &inName, &inNode, &inProto, &relName); err != nil {
 		return nil, err
 	}
@@ -442,13 +445,44 @@ func egressCols(x EgressInput) egressColValues {
 }
 
 func insertEgress(ctx context.Context, tx *sql.Tx, inboundID int64, c egressColValues, x EgressInput, seed, now string) (int64, error) {
+	slot, err := freeWGSlot(ctx, tx, inboundID)
+	if err != nil {
+		return 0, err
+	}
 	return database.InsertID(ctx, tx, `
 		INSERT INTO inbound_egresses (inbound_id, kind, target_inbound_id, target_external_id, target_relay_id,
 			target_endpoint_id, target_addr_mode, target_egress_id, display_name, sort_order, enabled,
-			cred_seed, deployed, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`,
+			cred_seed, wg_slot, deployed, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`,
 		inboundID, string(x.Kind), c.inbound, c.external, c.relay, c.endpoint, c.mode, c.egress,
-		x.DisplayName, x.SortOrder, *x.Enabled, seed, now, now)
+		x.DisplayName, x.SortOrder, *x.Enabled, seed, slot, now, now)
+}
+
+// freeWGSlot 取这个入口上最小的空闲隧道地址槽位。被删掉的出口的槽位可以复用:密钥由种子派生,新出口的密钥与
+// 旧的不同,旧凭据拿着同一个地址也通不过握手。出口上限(64)小于槽位数(126),所以一定找得到。
+func freeWGSlot(ctx context.Context, tx *sql.Tx, inboundID int64) (int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT wg_slot FROM inbound_egresses WHERE inbound_id = ?`, inboundID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	used := map[int]bool{}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			return 0, err
+		}
+		used[v] = true
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	for slot := 1; slot <= singbox.MaxWGSlot; slot++ {
+		if !used[slot] {
+			return slot, nil
+		}
+	}
+	return 0, fmt.Errorf("%w:这个入口的出口太多了", ErrMultiEgress)
 }
 
 // newEgressSeed 生成凭据种子:16 字节随机数。不进任何响应,只在派生时用。
@@ -493,7 +527,10 @@ func (s *Store) validateEgressTarget(ctx context.Context, tx *sql.Tx, in *Inboun
 			return fmt.Errorf("%w(外部代理 id=%d,机器 %s)", externalproxy.ErrOutOfScope, x.TargetExternalID, in.NodeName)
 		}
 		// 判据与渲染同一条路(chainOutboundFor → externalproxy.SingBoxOutbound),见 externalEgressPreflight。
-		return s.externalEgressPreflight(ctx, tx, x.TargetExternalID)
+		if err := s.externalEgressPreflight(ctx, tx, x.TargetExternalID); err != nil {
+			return err
+		}
+		return s.checkSourceSpeaksExternal(ctx, tx, &chaingraph.Entry{NodeID: in.NodeID, NodeName: in.NodeName}, x.TargetExternalID)
 	case EgressInbound, EgressRelay:
 		return s.validateChainEgress(ctx, tx, in, x)
 	}
@@ -545,7 +582,7 @@ func (s *Service) egressParams(ctx context.Context, n *Node, in *Inbound) ([]sin
 		if !e.Enabled {
 			continue
 		}
-		p := singbox.EgressParams{ID: e.ID, Seed: e.Seed}
+		p := singbox.EgressParams{ID: e.ID, Seed: e.Seed, WGSlot: e.WGSlot}
 		label := e.TargetName
 		switch e.Kind {
 		case EgressDirect:
@@ -581,7 +618,7 @@ func (s *Service) egressParams(ctx context.Context, n *Node, in *Inbound) ([]sin
 			return nil, nil, fmt.Errorf("入口 %s 的出口 %d:未知种类 %q", in.DisplayName, e.ID, e.Kind)
 		}
 		out = append(out, p)
-		probes = append(probes, egressProbe{ID: e.ID, Seed: e.Seed, Label: label})
+		probes = append(probes, egressProbe{ID: e.ID, Seed: e.Seed, WGSlot: e.WGSlot, Label: label})
 	}
 	if len(out) == 0 {
 		return nil, nil, fmt.Errorf("%w:入口 %s 是多出口模式,但一个启用的出口都没有", ErrMultiEgress, in.DisplayName)
@@ -591,9 +628,10 @@ func (s *Service) egressParams(ctx context.Context, n *Node, in *Inbound) ([]sin
 
 // egressProbe 是拨测一个出口要用的东西:派生凭据的种子与报错里写的去向。
 type egressProbe struct {
-	ID    int64
-	Seed  string
-	Label string
+	ID     int64
+	Seed   string
+	WGSlot int
+	Label  string
 }
 
 func egressModeLabel(m singbox.EgressMode) string {

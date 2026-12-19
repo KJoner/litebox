@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/litebox/litebox/internal/billing"
 	"github.com/litebox/litebox/internal/singbox"
 	"github.com/litebox/litebox/internal/sshx"
 )
@@ -42,13 +43,19 @@ func (d *Deployer) checkServiceActive(ctx context.Context, client *sshx.Client, 
 // 两者的输出格式都随版本变化,这里只做存在性判断,不解析字段。
 // ListeningScript 是「此刻有没有人在听这个端口」的单次采样脚本(不轮询)。
 // 前置检查里用它查端口占用:那里希望的恰恰是没人听,轮询等的却是服务起来。
-func ListeningScript(port int) string { return listeningScript(port) }
+//
+// udp 为真时查 UDP 表:WireGuard 只听 UDP,拿 TCP 表去查会把每一次健康的部署都判成「端口未监听」并回滚。
+func ListeningScript(port int, udp bool) string { return listeningScript(port, udp) }
 
-func listeningScript(port int) string {
+func listeningScript(port int, udp bool) string {
+	flag := "-tln"
+	if udp {
+		flag = "-uln"
+	}
 	return fmt.Sprintf(
-		`if command -v ss >/dev/null 2>&1; then ss -tln 2>/dev/null | grep -q ':%d '; `+
-			`else netstat -tln 2>/dev/null | grep -q ':%d '; fi && echo listening || echo missing`,
-		port, port)
+		`if command -v ss >/dev/null 2>&1; then ss %s 2>/dev/null | grep -q ':%d '; `+
+			`else netstat %s 2>/dev/null | grep -q ':%d '; fi && echo listening || echo missing`,
+		flag, port, flag, port)
 }
 
 // portListenTimeout 是等待代理端口进入监听状态的上限。
@@ -74,18 +81,22 @@ const portListenTimeout = 15 * time.Second
 // 单次采样**(服务刚起来时端口还没 bind,主控离节点越近越容易抢在前面,
 // 实测同区域时每次都判失败)。各写一遍的话,漏掉后者的那一处会
 // 稳定地把一个健康的服务判成没起来。
-func CheckPortListening(ctx context.Context, client *sshx.Client, port int) (string, error) {
-	return (&Deployer{}).checkPortListening(ctx, client, port)
+func CheckPortListening(ctx context.Context, client *sshx.Client, port int, udp bool) (string, error) {
+	return (&Deployer{}).checkPortListeningOn(ctx, client, port, udp)
 }
 
 func (d *Deployer) checkPortListening(ctx context.Context, client *sshx.Client, port int) (string, error) {
+	return d.checkPortListeningOn(ctx, client, port, false)
+}
+
+func (d *Deployer) checkPortListeningOn(ctx context.Context, client *sshx.Client, port int, udp bool) (string, error) {
 	attempts := int(portListenTimeout / time.Second)
 	script := fmt.Sprintf(`i=0
 while [ $i -lt %d ]; do
   if [ "$(%s)" = listening ]; then echo "listening $i"; exit 0; fi
   i=$((i+1)); sleep 1
 done
-echo missing`, attempts, listeningScript(port))
+echo missing`, attempts, listeningScript(port, udp))
 
 	// 远端要循环等待,超时必须留出余量,否则命令自己先被掐断。
 	runCtx, cancel := context.WithTimeout(ctx, portListenTimeout+20*time.Second)
@@ -95,7 +106,13 @@ echo missing`, attempts, listeningScript(port))
 	if err != nil {
 		return "", err
 	}
-	return parseListenResult(result.Stdout, port)
+	detail, err := parseListenResult(result.Stdout, port)
+	if udp && err == nil {
+		detail = "UDP " + detail
+	} else if udp {
+		err = fmt.Errorf("UDP %w", err)
+	}
+	return detail, err
 }
 
 // parseListenResult 解析轮询脚本的输出:"listening <等待秒数>" 或 "missing"。
@@ -123,6 +140,8 @@ func dialLabel(p singbox.Protocol) string {
 		return "Trojan"
 	case singbox.ProtocolAnyTLS:
 		return "AnyTLS"
+	case singbox.ProtocolWireGuard:
+		return "WireGuard"
 	default:
 		return "VLESS"
 	}
@@ -149,7 +168,7 @@ func (d *Deployer) checkDial(
 	ctx context.Context, client *sshx.Client, req Request,
 	inbound singbox.InboundParams, target ProbeTarget, init InitSystem,
 ) (string, error) {
-	if len(inbound.Users) == 0 && !inbound.SharedCredential() {
+	if len(inbound.Users) == 0 && !inbound.SharedCredential() && !wgInbound(inbound) {
 		return "", errNoProbeUser
 	}
 	// 共享凭据的入站没有"这次用谁的凭据"这个问题 —— 凭据是 psk 本身。
@@ -157,6 +176,13 @@ func (d *Deployer) checkDial(
 	var probeUser singbox.User
 	if len(inbound.Users) > 0 {
 		probeUser = inbound.Users[0]
+	}
+	if wgInbound(inbound) {
+		// WireGuard 用入口自带的拨测 peer,不借用户的密钥(见 singbox.WGProbeCode)。
+		var err error
+		if probeUser, err = singbox.WGProbeUser(inbound.WGPrivateKey); err != nil {
+			return "", err
+		}
 	}
 
 	probePort, err := d.pickProbePort(ctx, client)
@@ -223,7 +249,9 @@ func (d *Deployer) checkDial(
 			verdict := chainHopUnknown
 			localSSHPort := 0
 			firstHopOK := firstHopReached(err)
-			if firstHopOK {
+			// WireGuard 入口与 WireGuard 落地都不放行回环目标(否则用户连得到节点自己的端口),二分诊断打的正是
+			// 回环 —— 那一下必然不通,拿它下结论就是错的。
+			if firstHopOK && !wgInbound(inbound) && !target.Chain.NoLoopback {
 				localSSHPort = probeTargetPort(ctx, client, req.SSHPort)
 				verdict = d.diagnoseChainHop(ctx, client, req.NodeID, probePort, localSSHPort)
 			}
@@ -231,7 +259,7 @@ func (d *Deployer) checkDial(
 		}
 		hint := dialFailureHint(
 			chainNote,
-			nodeLogNote(ctx, client, init, d.layout, inbound.Tag),
+			nodeLogNote(ctx, client, init, d.layout, inbound),
 		)
 		if hint != "" {
 			return "", fmt.Errorf("%w;%s", err, hint)
@@ -243,6 +271,9 @@ func (d *Deployer) checkDial(
 		// 说"共享凭据"而不是某个用户代码:这一次拨测用的确实不是任何人的
 		// 凭据,写一个用户名进去会让部署记录说一件不成立的事。
 		who = "共享凭据"
+	}
+	if wgInbound(inbound) {
+		who = "拨测专用 peer"
 	}
 	detail := fmt.Sprintf("%s 拨测成功(目标 %s,%s)", who, probeURL.Raw, banner)
 	if retries > 0 {
@@ -271,10 +302,16 @@ func prefixIfSet(prefix, body string) string {
 // 所以「取不到日志」与「取到了但没有相关行」必须分开:前者说明不了任何事,
 // 后者是一条真正的线索。
 func nodeLogNote(
-	ctx context.Context, client *sshx.Client, init InitSystem, layout Layout, tag string,
+	ctx context.Context, client *sshx.Client, init InitSystem, layout Layout, in singbox.InboundParams,
 ) string {
-	lines, ok := recentInboundLogs(ctx, client, init, layout, tag)
-	return logNoteFrom(lines, ok, tag)
+	lines, ok := recentInboundLogs(ctx, client, init, layout, in)
+	if wgInbound(in) && ok && strings.TrimSpace(lines) == "" {
+		// 别的协议「一行都没有」说明入站收下了这次连接;WireGuard 握手失败时服务端一个字都不写
+		// (协议本身就不回应认不出的包),所以这里没有日志什么都说明不了,不能照着那句结论说。
+		return "节点上的 sing-box 日志里没有这次拨测的错误行 —— WireGuard 握手不成功时服务端不写日志," +
+			"所以这说明不了断在哪一跳。先看 UDP 端口在这台机器上有没有被别的程序或防火墙规则截走。"
+	}
+	return logNoteFrom(lines, ok, in.Tag)
 }
 
 // logNoteFrom 决定这一段日志该怎么说。
@@ -310,7 +347,7 @@ func firstHopReached(err error) bool {
 // 第二个返回值是**日志本身取到了没有**,它与"取到了但一行都不相关"是两回事
 // —— 后者说明入站没有拒绝这次连接,而那是一条线索,不是"没材料"。
 func recentInboundLogs(
-	ctx context.Context, client *sshx.Client, init InitSystem, layout Layout, tag string,
+	ctx context.Context, client *sshx.Client, init InitSystem, layout Layout, in singbox.InboundParams,
 ) (string, bool) {
 	if init == nil {
 		return "", false
@@ -319,7 +356,28 @@ func recentInboundLogs(
 	if strings.TrimSpace(raw) == "" {
 		return "", false
 	}
-	return pickInboundLogLines(raw, tag), true
+	if wgInbound(in) {
+		return pickWGProbeLogLines(raw, in.ID), true
+	}
+	return pickInboundLogLines(raw, in.Tag), true
+}
+
+// wgInbound 表示这个入站是 WireGuard:它的拨测凭据、日志形状与回环规则都和代理协议不同。
+func wgInbound(in singbox.InboundParams) bool { return in.Protocol == singbox.ProtocolWireGuard }
+
+// pickWGProbeLogLines 挑出拨测 peer 那几行。WireGuard 端点的错误行不带入站 tag、来源是隧道地址,
+// 认得出是谁的只有逐 peer 的出站名(wg:~probe_000000@<入口>)。真实用户的行同样不能带回去。
+func pickWGProbeLogLines(raw string, inboundID int64) string {
+	mark := singbox.WGOutboundPrefix + billing.RouteOnlyPrefix + singbox.WGProbeCode + "@" + strconv.FormatInt(inboundID, 10)
+	return lastLines(raw, func(line string) bool {
+		i := strings.Index(line, mark)
+		if i < 0 || !strings.Contains(line, "ERROR") {
+			return false
+		}
+		// @5 不能匹配到 @51。
+		rest := line[i+len(mark):]
+		return rest == "" || rest[0] < '0' || rest[0] > '9'
+	})
 }
 
 // pickInboundLogLines 从日志里挑出与某个入站有关的错误行。
@@ -330,10 +388,9 @@ func pickInboundLogLines(raw, tag string) string {
 	if raw == "" || tag == "" {
 		return ""
 	}
-	var picked []string
-	for _, line := range strings.Split(raw, "\n") {
+	return lastLines(raw, func(line string) bool {
 		if !strings.Contains(line, tag) || !strings.Contains(line, "ERROR") {
-			continue
+			return false
 		}
 		// **只要探测客户端自己那几条。**
 		//
@@ -342,10 +399,17 @@ func pickInboundLogLines(raw, tag string) string {
 		// 真实用户的报错会被当成这次拨测的原因带回去 —— 已经发生过一次:
 		// 带回了三行【用户】的连接(时长 10m10s、7m57s),而那与拨测毫无关系,
 		// 只会把排查引向完全错误的方向。宁可什么都不带,也不能带错的。
-		if !strings.Contains(line, "from 127.0.0.1:") {
-			continue
+		return strings.Contains(line, "from 127.0.0.1:")
+	})
+}
+
+// lastLines 取符合条件的最后三行。
+func lastLines(raw string, keep func(line string) bool) string {
+	var picked []string
+	for _, line := range strings.Split(raw, "\n") {
+		if keep(line) {
+			picked = append(picked, strings.TrimSpace(line))
 		}
-		picked = append(picked, strings.TrimSpace(line))
 	}
 	if len(picked) == 0 {
 		return ""
@@ -467,7 +531,7 @@ func waitPortReady(ctx context.Context, client *sshx.Client, port int) error {
 	// busybox 的 sleep 支持小数,但为稳妥起见这里退到整秒轮询。
 	script := fmt.Sprintf(
 		`for i in $(seq 1 15); do [ "$(%s)" = listening ] && exit 0; sleep 1; done; exit 1`,
-		listeningScript(port))
+		listeningScript(port, false))
 	result, err := client.Run(ctx, sshx.NewCommand("sh", "-c", script))
 	if err != nil {
 		return err
@@ -494,9 +558,33 @@ func buildProbeConfig(
 			"listen":      "127.0.0.1",
 			"listen_port": probePort,
 		}},
-		"outbounds": []any{out},
 	}
+	addProbeOutbounds(cfg, out)
 	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// addProbeOutbounds 把出站放进探测配置。WireGuard 在 sing-box 里是顶层的 endpoint 而不是 outbound;
+// 只有端点时要显式写明默认去向 —— 不写的话 sing-box 会自己补一个 direct 当默认出站,拨测就变成了
+// 「节点直连那个网址」,对一条根本不通的 WireGuard 线路报成功。
+func addProbeOutbounds(cfg map[string]any, outs ...map[string]any) {
+	outbounds, endpoints := []any{}, []any{}
+	for _, o := range outs {
+		if o["type"] == "wireguard" {
+			endpoints = append(endpoints, o)
+		} else {
+			outbounds = append(outbounds, o)
+		}
+	}
+	if len(outbounds) > 0 {
+		cfg["outbounds"] = outbounds
+	}
+	if len(endpoints) == 0 {
+		return
+	}
+	cfg["endpoints"] = endpoints
+	if _, ok := cfg["route"]; !ok {
+		cfg["route"] = map[string]any{"final": endpoints[0].(map[string]any)["tag"]}
+	}
 }
 
 // probeOutbound 生成探测出站。

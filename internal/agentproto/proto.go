@@ -51,6 +51,10 @@ type Report struct {
 	DroppedCum *int64 `json:"dropped_cum,omitempty"`
 	// RSSKB 是 Agent 自己此刻的常驻内存(/proc/self/status 的 VmRSS),AGENT06 的资源目标靠它核对。
 	RSSKB int64 `json:"rss_kb"`
+	// MemLimitMB / MemLimitSource 是此刻有效的物理内存上限(v25,算法与面板走 SSH 时同一份:nodemem)。
+	// 机器降配或容器限额改小之后一分钟内主控就知道,不必等下一轮巡检;0 表示读不出来或旧版本 Agent。
+	MemLimitMB     int    `json:"mem_limit_mb,omitempty"`
+	MemLimitSource string `json:"mem_limit_source,omitempty"`
 }
 
 // Reply 是主控的应答。Agent 只有拿到一份能解析、带 accepted 字段的应答才清掉这一批(R08):
@@ -79,6 +83,9 @@ const (
 	ConfigPath  = "/etc/litebox-agent/agent.json"
 	StateDir    = "/var/lib/litebox-agent"
 	ServiceName = "litebox-agent"
+	// SingBoxService 是 sing-box 的服务名(与 deployment.DefaultLayout 相同,由测试钉着):
+	// 给它单独设了 MemoryMax 的机器上,有效内存上限要按它自己的 cgroup 算。
+	SingBoxService = "litebox-singbox"
 	// ReportPath 是主控上接收上报的路径(不在 /api/ 下:那里是管理员会话认证)。
 	ReportPath = "/agent/v1/report"
 	// QueueLimit 是本地队列的上限(按 60 秒一次约 12 小时)。满了丢最旧的并计数,不无上限地占磁盘。

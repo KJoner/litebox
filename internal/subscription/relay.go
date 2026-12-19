@@ -45,6 +45,8 @@ type PhysicalRelay struct {
 	// 只作回落。中转的 endpoint 与自建入口同一张表,只是 Family V6 的那条
 	// 名字跟随 DisplayName + 后缀(中转本来就没有 per-relay IPv6 名)。
 	Endpoints []Endpoint
+	// EndpointID 是展开之后这一条用的地址条目,0 = 默认地址。
+	EndpointID int64
 
 	// 落地是自建节点时填。协议参数一律取 deployed_*,不取期望值 ——
 	// 落地改协议到它部署成功之间的窗口里,按期望值渲染会让用户拉到 ss://
@@ -70,6 +72,12 @@ type RelayNodeLanding struct {
 	TLSMode       singbox.TLSMode
 	TLSServerName string
 	TLSCertPEM    string
+	// WireGuard 落地(只能经 realm,它搬 UDP)。公钥与派生密钥用的入口 id 都是落地的。
+	WGPublicKey string
+	WGPSK       bool
+	WGMTU       int
+	WGDNS       string
+	WGIPv6      bool
 	// MultiEgress 为真时落地以多出口在跑:这条转发线路按落地已生效的出口展开,每个出口一条。
 	MultiEgress bool
 	Egresses    []EgressRef
@@ -108,7 +116,7 @@ func (p PhysicalRelay) Expand() []PhysicalRelay {
 			for _, b := range base {
 				r := b
 				l := *b.Node
-				l.Egress = &EgressCred{InboundID: p.Node.InboundID, Seed: e.Seed}
+				l.Egress = &EgressCred{InboundID: p.Node.InboundID, Seed: e.Seed, WGSlot: e.WGSlot}
 				r.Node = &l
 				r.DisplayName = EgressEntryName(b.DisplayName, p.DisplayName, e)
 				r.Order.EgressSort, r.Order.EgressID = e.Sort, e.ID
@@ -123,6 +131,7 @@ func (p PhysicalRelay) Expand() []PhysicalRelay {
 			r := p
 			r.DisplayName = e.entryName(p.DisplayName)
 			r.Host = e.Address
+			r.EndpointID = e.ID
 			if e.Port > 0 {
 				r.Port = e.Port
 			}
@@ -194,6 +203,14 @@ func EntryForRelay(cred Credentials, r PhysicalRelay) (Entry, error) {
 			TLSMode:          r.Node.TLSMode,
 			TLSServerName:    r.Node.TLSServerName,
 			TLSCertPEM:       r.Node.TLSCertPEM,
+			WGInboundID:      r.Node.InboundID,
+			WGPublicKey:      r.Node.WGPublicKey,
+			WGPSK:            r.Node.WGPSK,
+			WGMTU:            r.Node.WGMTU,
+			WGDNS:            r.Node.WGDNS,
+			WGIPv6:           r.Node.WGIPv6,
+			Order:            r.Order,
+			EndpointID:       r.EndpointID,
 			Egress:           r.Node.Egress,
 		})
 	case r.External != nil:

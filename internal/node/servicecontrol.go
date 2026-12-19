@@ -70,6 +70,13 @@ func (s *Service) ControlSingBox(ctx context.Context, nodeID int64, op ServiceOp
 		return result, fmt.Errorf("中转机上不装 sing-box 服务,没有可以启停的东西")
 	}
 	layout := s.layout.WithConfigInRAM(n.ConfigInRAM)
+	if op != ServiceOpStop {
+		if reason, err := s.wireGuardStartBlock(ctx, n); err != nil {
+			return result, err
+		} else if reason != "" {
+			return s.restartWithoutWireGuard(ctx, nodeID, reason, result)
+		}
+	}
 	err = s.pool.Do(ctx, nodeID, func(client *sshx.Client) error {
 		init, err := deployment.DetectInit(ctx, client)
 		if err != nil {

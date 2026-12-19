@@ -48,6 +48,8 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 		       COALESCE(b.id, 0), COALESCE(b.deployed_egress_mode, 'FIXED'),
 		       COALESCE(b.deployed_tls_mode, ''), COALESCE(b.deployed_tls_server_name, ''),
 		       COALESCE(b.deployed_tls_cert_pem, ''),
+		       COALESCE(b.deployed_wg_public_key, ''), COALESCE(b.deployed_wg_psk, 0),
+		       COALESCE(b.deployed_wg_mtu, 0), COALESCE(b.wg_dns, ''), COALESCE(b.wg_ipv6, 0),
 		       COALESCE(p.protocol, ''), COALESCE(p.params_encrypted, ''),
 		       COALESCE(p.raw_uri_encrypted, ''), COALESCE(p.server, '')
 		  FROM node_relays r
@@ -84,6 +86,9 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 			landingID                          int64
 			landingMode                        string
 			tlsMode, tlsServerName, tlsCert    string
+			wgPub, wgDNS                       string
+			wgPSK, wgIPv6                      bool
+			wgMTU                              int
 		)
 		if err := rows.Scan(&p.Order.NodeSort, &p.Order.NodeID, &p.Order.Sort, &p.Order.ID,
 			&p.DisplayName, &p.Host, &p.SubIPv4Address, &p.IPv6Address,
@@ -92,6 +97,7 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 			&realityDest, &realityPub, &realitySI,
 			&landingID, &landingMode,
 			&tlsMode, &tlsServerName, &tlsCert,
+			&wgPub, &wgPSK, &wgMTU, &wgDNS, &wgIPv6,
 			&extProtocol, &extParamsEnc, &extURI, &extServer); err != nil {
 			return nil, err
 		}
@@ -115,6 +121,11 @@ func (s *Service) relaysFor(ctx context.Context, userID int64) ([]PhysicalRelay,
 				TLSMode:          singbox.TLSMode(tlsMode),
 				TLSServerName:    tlsServerName,
 				TLSCertPEM:       tlsCert,
+				WGPublicKey:      wgPub,
+				WGPSK:            wgPSK,
+				WGMTU:            wgMTU,
+				WGDNS:            wgDNS,
+				WGIPv6:           wgIPv6,
 			}
 			// 解析失败回落到 VLESS:这一列只由 MarkDeployed 写入,
 			// 出现未知值说明库被人手工改过。回落而不是报错,

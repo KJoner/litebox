@@ -52,9 +52,14 @@ func markDeployedWithCurrent(t *testing.T, svc *Service, id int64) {
 	}
 	deployed := make([]DeployedInbound, 0, len(n.Inbounds))
 	for _, in := range n.Inbounds {
+		// 与 Service.Deploy 同一个口径:内存不够而没渲染进配置的 WireGuard 入口不算下发过。
+		if in.BlockedReason != "" {
+			continue
+		}
 		deployed = append(deployed, DeployedInbound{
 			ID: in.ID, Protocol: in.Protocol, SSMethod: in.SSMethod, TCPFastOpen: in.TCPFastOpen,
-			TLSMode: in.TLSMode, TLSServerName: in.TLSServerName, TLSCertPEM: in.TLSCertPEM})
+			TLSMode: in.TLSMode, TLSServerName: in.TLSServerName, TLSCertPEM: in.TLSCertPEM,
+			WGPublicKey: in.WGPublicKey, WGPSK: in.WGPSK, WGMTU: in.WGMTU})
 	}
 	if err := svc.store.MarkDeployed(t.Context(), id, desired.SHA256, deployed); err != nil {
 		t.Fatalf("记录已部署哈希: %v", err)

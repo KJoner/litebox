@@ -160,7 +160,7 @@ func (s *Service) checkLoopbackSocks(ctx context.Context, nodeID int64, port int
 	var detail string
 	err := s.pool.Do(ctx, nodeID, func(client *sshx.Client) error {
 		var err error
-		detail, err = deployment.CheckPortListening(ctx, client, port)
+		detail, err = deployment.CheckPortListening(ctx, client, port, false)
 		return err
 	})
 	if err != nil {

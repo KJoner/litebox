@@ -98,6 +98,18 @@ type Node struct {
 	TLSServerName string
 	TLSCertPEM    string
 
+	// WireGuard 专有(v25)。公钥、预共享密钥开关与 MTU 取节点上【已经生效】的那一份(deployed_wg_*);
+	// DNS 与隧道内 IPv6 只影响客户端,没有 deployed_ 镜像。
+	// WGInboundID 是认证终点那个入口的 id(经转发时是落地的,不是转发规则的),用户的密钥由它派生。
+	WGInboundID int64
+	WGPublicKey string
+	WGPSK       bool
+	WGMTU       int
+	WGDNS       string
+	WGIPv6      bool
+	// EndpointID 是这一条用的订阅地址条目(inbound_endpoints.id),0 = 入口的默认地址。
+	EndpointID int64
+
 	// Egress 非 nil 表示这是多出口入口(v23.5)上一个出口的条目:凭据由用户的基础凭据按
 	// (入口, 出口种子) 派生,不是用户手上那一份原样。派生只在 EntryFor 里做一次。
 	Egress *EgressCred
@@ -107,6 +119,8 @@ type Node struct {
 type EgressCred struct {
 	InboundID int64
 	Seed      string
+	// WGSlot 是出口在 WireGuard 隧道网段里的槽位(v25),别的协议不用。
+	WGSlot int
 }
 
 // Entry 是订阅里的一个条目,已经与协议无关。
@@ -136,6 +150,15 @@ type Entry struct {
 	// URI 与 Outbound 并存,而不是从 URI 反解出 outbound:反解是脆弱的
 	// (参数方言太多),而且反解失败时没有任何东西可以降级到。
 	Outbound func(o OutboundOptions) any
+
+	// Endpoint 生成 sing-box 客户端配置顶层 endpoints 里的一项(v25,只有 WireGuard)。与 Outbound 互斥:
+	// sing-box 1.11 起 WireGuard 不再是出站,而是一个可以被分组与规则当成出站引用的端点。
+	// 单独一个字段而不是让 Outbound 去表达:模板里的 $(singbox_outbounds) 展开在 outbounds 数组里,
+	// 混进一个端点,整份配置在客户端上解析失败 —— 用户丢的是全部节点。
+	Endpoint func(o OutboundOptions) any
+
+	// WG 是标准 WireGuard 配置文件(.conf);nil 表示这条线路不是 WireGuard。
+	WG *WGConf
 
 	// Proxy 生成 mihomo(Clash.Meta)配置里的一个 proxy;为 nil 表示这个
 	// 条目表达不成 mihomo 的 proxy,该格式下跳过它。
@@ -217,6 +240,8 @@ func entryFor(cred Credentials, node Node) (Entry, error) {
 		}, nil
 	case singbox.ProtocolAnyTLS:
 		return anytlsEntry(cred.UUID, node)
+	case singbox.ProtocolWireGuard:
+		return wireguardEntry(cred, node)
 	case singbox.ProtocolTrojan:
 		// password 就是用户的 UUID —— 与节点配置渲染(users[].password = UUID)同一个来源。
 		return Entry{

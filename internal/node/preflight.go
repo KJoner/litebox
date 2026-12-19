@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/litebox/litebox/internal/deployment"
+	"github.com/litebox/litebox/internal/nodemem"
+	"github.com/litebox/litebox/internal/singbox"
 	"github.com/litebox/litebox/internal/sshx"
 )
 
@@ -139,6 +141,12 @@ type preflightFacts struct {
 	configSHA      string
 	listening      map[int]bool
 	checkedListens bool
+	// buildTags 是节点上此刻那份二进制的构建标签(从上面那次 version 输出里读)。
+	buildTags []string
+	// memLimit / memErr 是现读的有效内存上限,只在这台机器有 WireGuard 入口时读。
+	memChecked bool
+	memLimit   nodemem.Limit
+	memErr     error
 }
 
 // SetSkip 注入"这台机器此刻该不该被动"的判据(云实例停机等)。
@@ -199,6 +207,13 @@ func (s *Service) Preflight(ctx context.Context, nodeID int64, opts PreflightOpt
 			return err
 		}
 		facts.singboxRuns = res.ExitCode == 0
+		if facts.singboxRuns {
+			_, facts.buildTags = parseVersionOutput(res.Stdout)
+		}
+		if opts.Operation == OpDeploy && wantSingBox && (hasWireGuardInbound(n.Inbounds) || hasDeployedWireGuard(n.Inbounds)) {
+			facts.memChecked = true
+			facts.memLimit, facts.memErr = readMemLimit(ctx, client)
+		}
 		if wantSingBox && facts.singboxRuns {
 			facts.serviceActive, facts.serviceState, _ = init.IsActive(ctx, client, layout)
 			facts.configExists, _ = deploymentFileExists(ctx, client, layout.ConfigPath())
@@ -216,7 +231,7 @@ func (s *Service) Preflight(ctx context.Context, nodeID int64, opts PreflightOpt
 				if !in.Enabled || in.ListenPort <= 0 {
 					continue
 				}
-				facts.listening[in.ListenPort] = portListeningNow(ctx, client, in.ListenPort)
+				facts.listening[in.ListenPort] = portListeningNow(ctx, client, in.ListenPort, in.Protocol.UDPOnly())
 			}
 		}
 		return nil
@@ -313,6 +328,9 @@ func (s *Service) Preflight(ctx context.Context, nodeID int64, opts PreflightOpt
 				return pre, nil
 			}
 			facts.singboxRuns = true
+			if fresh, err := s.store.Get(ctx, nodeID); err == nil {
+				n, facts.buildTags = fresh, strings.Split(fresh.BuildTags, ",")
+			}
 		}
 		if last := rec.last(); last.Status.Blocks() {
 			return pre, nil
@@ -364,10 +382,17 @@ func (s *Service) Preflight(ctx context.Context, nodeID int64, opts PreflightOpt
 		if len(busy) > 0 {
 			rec.add("ports", "端口占用", CheckNeedsAction,
 				"sing-box 没在跑,但这些入口端口已经有别的进程在监听:"+strings.Join(busy, ", "),
-				"在节点上找出占用端口的进程(ss -ltnp / netstat -ltnp),或给入口换一个端口")
+				"在节点上找出占用端口的进程(ss -lntup / netstat -lntup),或给入口换一个端口")
 			return pre, nil
 		}
 		rec.add("ports", "端口占用", CheckSatisfied, "入口端口都空着", "")
+	}
+
+	// ---------- 5.5 WireGuard 入站的内存门槛 ----------
+	if facts.memChecked {
+		if n = s.checkWireGuardMemory(ctx, n, facts, rec); n == nil {
+			return pre, nil
+		}
 	}
 
 	// ---------- 6. 链式落地 ----------
@@ -385,6 +410,14 @@ func (s *Service) Preflight(ctx context.Context, nodeID int64, opts PreflightOpt
 		if err != nil {
 			rec.add("diff", "配置渲染", CheckFailed, err.Error(), "按报错修正入口 / 用户设置后再下发")
 			return pre, nil
+		}
+		if len(desired.Config.Endpoints) > 0 {
+			if missing := missingBuildTags(strings.Join(facts.buildTags, ","), singbox.ProtocolWireGuard); len(missing) > 0 {
+				rec.add("wireguard", "sing-box 支持 WireGuard", CheckNeedsAction,
+					"这份配置用到 WireGuard(入口或出口),而节点上的 sing-box 没有编进它(缺 "+strings.Join(missing, "、")+")",
+					"在节点详情「入口」Tab 的 sing-box 卡片上「重新安装」(在「重启」旁的下拉里),换成面板现在分发的那一份")
+				return pre, nil
+			}
 		}
 		switch {
 		case n.DeployedConfigSHA256 == "":
@@ -436,6 +469,9 @@ func (s *Service) repairInstall(ctx context.Context, n *Node, rec *checkRecorder
 			err = s.store.SaveProbe(ctx, n.ID, probe.Arch, probe.SingBoxVersion,
 				strings.Join(probe.BuildTags, ","), probe.MemTotalMB, probe.Usable())
 		}
+		if err == nil {
+			_, err = s.store.SaveMemLimit(ctx, n.ID, probe.MemLimit)
+		}
 		if err != nil {
 			rec.addTimed("arch", "探测架构", CheckFailed, err.Error(), "先在节点详情里点一次「探测」", start)
 			return err
@@ -455,11 +491,56 @@ func (s *Service) repairInstall(ctx context.Context, n *Node, rec *checkRecorder
 	return nil
 }
 
+// checkWireGuardMemory 拿现读的有效内存上限核一遍 WireGuard 入站的门槛,返回按新上限重读的节点(nil = 中止)。
+//
+// 机器会降配、容器的限额会改,库里那个数可能是几个月前探测的。**不够时只摘掉 WireGuard 入站,别的协议照常下发**:
+// 渲染按库里的上限跳过它们(node.Inbound.BlockedReason),所以这里先把新值写进去再重读。
+func (s *Service) checkWireGuardMemory(ctx context.Context, n *Node, facts preflightFacts, rec *checkRecorder) *Node {
+	const key, title = "wireguard_memory", "WireGuard 入站的内存门槛"
+	if facts.memErr != nil {
+		if n.MemLimitMB > 0 || !hasWireGuardInbound(n.Inbounds) {
+			rec.add(key, title, CheckSatisfied,
+				fmt.Sprintf("这次没读到(%v),沿用上次探测的 %d MiB", facts.memErr, n.MemLimitMB), "")
+			return n
+		}
+		rec.add(key, title, CheckNeedsAction, "读不出这台机器的内存上限:"+facts.memErr.Error(),
+			"先停用这台机器上的 WireGuard 入口再下发,或在节点上确认 /proc/meminfo 读得到")
+		return nil
+	}
+	if _, err := s.store.SaveMemLimit(ctx, n.ID, facts.memLimit); err != nil {
+		rec.add(key, title, CheckFailed, "保存内存上限:"+err.Error(), "")
+		return nil
+	}
+	fresh, err := s.store.Get(ctx, n.ID)
+	if err != nil {
+		rec.add(key, title, CheckFailed, err.Error(), "")
+		return nil
+	}
+	reason := nodemem.WireGuardInboundBlock(facts.memLimit.MB)
+	if reason == "" {
+		rec.add(key, title, CheckSatisfied, fmt.Sprintf("有效内存 %d MiB(%s),达到 %d MiB 的门槛",
+			facts.memLimit.MB, facts.memLimit.SourceLabel(), nodemem.WireGuardInboundMinMB), "")
+		return fresh
+	}
+	var names []string
+	for _, in := range fresh.Inbounds {
+		if in.Protocol == singbox.ProtocolWireGuard && in.Enabled {
+			names = append(names, "「"+in.DisplayName+"」")
+		}
+	}
+	detail := reason
+	if len(names) > 0 {
+		detail += "。这次下发不含 WireGuard 入口 " + strings.Join(names, "、") + ",别的入口照常"
+	}
+	rec.add(key, title, CheckNotApplicable, detail, "")
+	return fresh
+}
+
 var errNoInit = errors.New("未检测到 systemd 或 OpenRC")
 
 // portListeningNow 单次采样:此刻有没有人在听这个端口。
-func portListeningNow(ctx context.Context, client *sshx.Client, port int) bool {
-	res, err := client.Run(ctx, sshx.NewCommand("sh", "-c", deployment.ListeningScript(port)))
+func portListeningNow(ctx context.Context, client *sshx.Client, port int, udp bool) bool {
+	res, err := client.Run(ctx, sshx.NewCommand("sh", "-c", deployment.ListeningScript(port, udp)))
 	if err != nil {
 		return false
 	}

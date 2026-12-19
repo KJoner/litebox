@@ -10,6 +10,8 @@ package subscription
 // 按地址是不是 IPv6 字面量判定 —— 一个只有 AAAA 记录的域名 Family 是 V6、
 // 拿到 -IPV6 后缀,却不加方括号。两件事分开。
 type Endpoint struct {
+	// ID 是 inbound_endpoints.id。排序、改名都不变(v23.3 起条目按 id 增量保存),只拿来当稳定标识。
+	ID      int64
 	Family  string // FamilyV4 | FamilyV6
 	Address string // host 或某条额外地址(无方括号)
 	// Port 为 0 表示跟随入口的监听端口(单端口类);Mieru 是段起点。

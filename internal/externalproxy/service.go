@@ -168,6 +168,9 @@ func (s *Service) CheckProxy(ctx context.Context, id int64) (CheckResult, error)
 	if err != nil {
 		return CheckResult{}, err
 	}
+	if !p.Protocol.Checkable() {
+		return CheckResult{}, ErrCheckNotApplicable
+	}
 	result := CheckReachable(ctx, p.Server, p.Port)
 	if err := s.store.RecordCheck(ctx, id, result.OK, result.Message, result.LatencyMS); err != nil {
 		s.logger.Warn("记录连通性检查结果失败", "proxy_id", id, "error", err)
@@ -180,11 +183,15 @@ func (s *Service) CheckProxy(ctx context.Context, id int64) (CheckResult, error)
 // 这是主入口:管理员实际拿到的东西就是一条链接,
 // 粘进去比手填九个字段现实得多。
 func (s *Service) ImportFromURI(ctx context.Context, uri string, p CreateParams) (*Proxy, error) {
-	parsed, err := ParseURI(uri)
+	parsed, err := ParseInput(uri)
 	if err != nil {
 		return nil, err
 	}
 	p.Protocol = parsed.Protocol
+	// 只能当出口的协议(WireGuard):不管传了什么,一律不进订阅。
+	if !p.Protocol.SubscribableAsEntry() {
+		p.SubscriptionEnabled = false
+	}
 	p.Server = parsed.Server
 	p.Port = parsed.Port
 	p.Params = parsed.Params

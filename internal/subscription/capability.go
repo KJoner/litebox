@@ -1,7 +1,10 @@
 package subscription
 
 import (
+	"strconv"
+
 	"github.com/litebox/litebox/internal/externalproxy"
+	"github.com/litebox/litebox/internal/nodemem"
 	"github.com/litebox/litebox/internal/singbox"
 )
 
@@ -61,6 +64,8 @@ func no(note string) CapabilityCell { return CapabilityCell{Note: note} }
 func clientCells(e Entry, cols map[string]CapabilityCell) {
 	if e.URI != "" {
 		cols["uri"] = yes("", false)
+	} else if e.WG != nil {
+		cols["uri"] = no("没有通用的分享链接;用标准 .conf 导入 WireGuard 官方客户端")
 	} else {
 		cols["uri"] = no("没有通用的分享链接")
 	}
@@ -110,6 +115,9 @@ func CapabilityMatrix() []CapabilityRow {
 			"客户端按系统 CA 校验、SNI 是证书上的域名;保存时校验证书链与域名。没有在真机上验证过(测试机没有域名)"},
 		{"ANYTLS_SELF_SIGNED", "AnyTLS(自签证书)", anytlsNode(reality, singbox.TLSModeSelfSigned), yes("", false),
 			"不跳过校验:sing-box 固定证书公钥(要客户端 ≥ 1.13,旧版遇到这个字段整份配置解析失败),mihomo 固定整张证书的指纹;没有通用的分享链接写法"},
+		{"WIREGUARD", "WireGuard", wireguardNode(), yes("逐 peer 计数", true),
+			"v25 新增,走 UDP。节点上的 sing-box 要编进 WireGuard,有效内存不低于 " + strconv.Itoa(nodemem.WireGuardInboundMinMB) +
+				" MiB。标准 .conf 在门户里逐条下载;一条线路同一时间只能在一台设备上用"},
 		{"SNELL_SHARED", "Snell(共享凭据)", Node{DisplayName: "x", Host: "203.0.113.1", Port: 9000, Protocol: singbox.ProtocolSnell,
 			SnellVersion: 5, SnellPSK: "psk", SnellSharedPSK: true}, no("共享 psk:没有分用户流量,只有入口整体流量"),
 			"撤销一个人 = 换 psk = 所有人一起断;停用、过期、超额的用户照样连得上"},
@@ -119,9 +127,9 @@ func CapabilityMatrix() []CapabilityRow {
 	// Trojan、逐用户 Snell v5 / v6、AnyTLS REALITY / 自签的多出口,真实客户端逐条取回的出口 IP 与出口一一对上。
 	// AnyTLS 的 REALITY 当落地、正式证书两格没有在真机上验过(后者测试机没有域名)。
 	realChain := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true, "TROJAN": true,
-		"ANYTLS_SELF_SIGNED": true}
+		"ANYTLS_SELF_SIGNED": true, "WIREGUARD": true}
 	realMulti := map[string]bool{"VLESS_REALITY": true, "SS2022": true, "SS_LEGACY": true, "TROJAN": true,
-		"SNELL": true, "ANYTLS_REALITY": true, "ANYTLS_SELF_SIGNED": true}
+		"SNELL": true, "ANYTLS_REALITY": true, "ANYTLS_SELF_SIGNED": true, "WIREGUARD": true}
 	for _, s := range self {
 		cols := map[string]CapabilityCell{
 			"selfhost": yes("", true), "metering": s.metering,
@@ -139,9 +147,12 @@ func CapabilityMatrix() []CapabilityRow {
 		} else {
 			cols["multi_egress"] = no(reason)
 		}
-		if s.node.Protocol == singbox.ProtocolSnell {
+		switch {
+		case s.node.Protocol == singbox.ProtocolSnell:
 			cols["relay"] = no("Snell 不能当落地(另一台机器的 sing-box 版本要求)")
-		} else {
+		case s.node.Protocol.UDPOnly():
+			cols["relay"] = yes("只能 realm(UDP)", false)
+		default:
 			cols["relay"] = yes("TCP 透传", false)
 		}
 		if e, err := EntryFor(cred, s.node); err == nil {
@@ -178,6 +189,7 @@ func CapabilityMatrix() []CapabilityRow {
 		{externalproxy.ProtocolHysteria2, externalproxy.Params{Password: "pw", TLS: true, SNI: "cdn.example.net"}},
 		{externalproxy.ProtocolTUIC, externalproxy.Params{UUID: cred.UUID, Password: "pw", TLS: true, SNI: "cdn.example.net"}},
 		{externalproxy.ProtocolAnyTLS, externalproxy.Params{Password: "pw", TLS: true, SNI: "cdn.example.net"}},
+		{externalproxy.ProtocolWireGuard, externalproxy.Params{}},
 	}
 	for _, x := range ext {
 		cols := map[string]CapabilityCell{
@@ -199,6 +211,13 @@ func CapabilityMatrix() []CapabilityRow {
 		} else {
 			cols["relay"] = no("")
 		}
+		if !x.p.SubscribableAsEntry() {
+			for _, k := range []string{"uri", "sing-box", "clash", "stash", "surge", "loon", "quanx"} {
+				cols[k] = no("只当节点的出口,不进任何订阅")
+			}
+			rows = append(rows, CapabilityRow{Key: "EXT_" + string(x.p), Label: "外部 " + x.p.Label(), Kind: "EXTERNAL", Columns: cols})
+			continue
+		}
 		e, err := EntryForExternal(ExternalProxy{DisplayName: "x", Protocol: x.p, Server: "203.0.113.1", Port: 443,
 			Params: x.params, RawURI: "x://placeholder"})
 		if err == nil {
@@ -208,6 +227,14 @@ func CapabilityMatrix() []CapabilityRow {
 		rows = append(rows, CapabilityRow{Key: "EXT_" + string(x.p), Label: "外部 " + x.p.Label(), Kind: "EXTERNAL", Columns: cols})
 	}
 	return rows
+}
+
+// wireguardNode 是 WireGuard 入口的代表性条目。密钥现生成,不写死在代码里。
+func wireguardNode() Node {
+	priv, _ := singbox.GenerateWGPrivateKey()
+	pub, _ := singbox.WGPublicKey(priv)
+	return Node{DisplayName: "x", Host: "203.0.113.1", Port: 51820, Protocol: singbox.ProtocolWireGuard,
+		WGInboundID: 1, WGPublicKey: pub, WGPSK: true}
 }
 
 // anytlsNode 是 AnyTLS 某一种 TLS 模式的代表性条目。自签那一种现生成一张证书:指纹由它算出来,

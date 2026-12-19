@@ -74,11 +74,14 @@ type liveRig struct {
 	destPort   int // REALITY 握手目标(本机 TLS 1.3)
 	serverPID  int
 	targetPort int // 拨测目标:直连出口取回的身份是 "exit:direct"
+	// targetHost 是拨测目标的地址。WireGuard 入口拒绝回环目标(不然用户连得到节点自己的端口),
+	// 所以那一组用例换成本机的局域网地址。
+	targetHost string
 	exits      map[string]int
 }
 
 func newLiveRig(t *testing.T) *liveRig {
-	r := &liveRig{t: t, bin: liveBinary(t), dir: t.TempDir(), exits: map[string]int{}}
+	r := &liveRig{t: t, bin: liveBinary(t), dir: t.TempDir(), exits: map[string]int{}, targetHost: "127.0.0.1"}
 	r.destPort = r.tlsDest()
 	r.targetPort = r.identityServer("direct")
 	return r
@@ -134,8 +137,10 @@ func (r *liveRig) tlsDest() int {
 }
 
 // identityServer 起一个只会回答自己身份的 HTTP 服务。
-func (r *liveRig) identityServer(id string) int {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+func (r *liveRig) identityServer(id string) int { return r.identityServerOn("127.0.0.1", id) }
+
+func (r *liveRig) identityServerOn(host, id string) int {
+	l, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -311,7 +316,8 @@ func (r *liveRig) startNamed(name string, params singbox.NodeParams) (singbox.Re
 	if err := json.Unmarshal(rendered.JSON, &doc); err != nil {
 		r.t.Fatal(err)
 	}
-	for _, raw := range doc["inbounds"].([]any) {
+	inbounds, _ := doc["inbounds"].([]any)
+	for _, raw := range inbounds {
 		in := raw.(map[string]any)
 		in["listen"] = "127.0.0.1"
 		if tlsCfg, ok := in["tls"].(map[string]any); ok {
@@ -324,7 +330,9 @@ func (r *liveRig) startNamed(name string, params singbox.NodeParams) (singbox.Re
 	patched, _ := json.MarshalIndent(doc, "", "  ")
 	pid := r.startProcess(name, patched)
 	for _, in := range params.Inbounds {
-		waitTCP(r.t, in.ListenPort)
+		if !in.Protocol.UDPOnly() {
+			waitTCP(r.t, in.ListenPort)
+		}
 	}
 	return rendered, pid
 }
@@ -337,7 +345,7 @@ func (r *liveRig) fetch(socksPort int, user, pass string, upload, pad int) (stri
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
-	if err := socks5ConnectAs(conn, "127.0.0.1", r.targetPort, user, pass); err != nil {
+	if err := socks5ConnectAs(conn, r.targetHost, r.targetPort, user, pass); err != nil {
 		return "", err
 	}
 	body := strings.Repeat("u", upload)
@@ -534,13 +542,13 @@ func (r *liveRig) withEgresses(in *singbox.InboundParams, firstID int64, exitIDs
 	in.MultiEgress = true
 	expect := map[int64]string{}
 	id := firstID
-	in.Egresses = append(in.Egresses, singbox.EgressParams{ID: id, Seed: "seed-direct-" + in.Tag, Direct: true})
+	in.Egresses = append(in.Egresses, singbox.EgressParams{ID: id, Seed: "seed-direct-" + in.Tag, Direct: true, WGSlot: 1})
 	expect[id] = "exit:direct"
 	for _, x := range exitIDs {
 		id++
 		in.Egresses = append(in.Egresses, singbox.EgressParams{
 			ID: id, Seed: fmt.Sprintf("seed-%s-%d", in.Tag, id), Chain: r.socksEgressOutbound(x),
-			ShareKey: "ext-" + x,
+			ShareKey: "ext-" + x, WGSlot: len(in.Egresses) + 1,
 		})
 		expect[id] = "exit:" + x
 	}
@@ -582,7 +590,7 @@ func (r *liveRig) runLiveCases(cases []liveCase) {
 			continue
 		}
 		for _, e := range c.in.Egresses {
-			target.Egresses = append(target.Egresses, EgressProbe{ID: e.ID, Seed: e.Seed, Label: strconv.FormatInt(e.ID, 10)})
+			target.Egresses = append(target.Egresses, EgressProbe{ID: e.ID, Seed: e.Seed, WGSlot: e.WGSlot, Label: strconv.FormatInt(e.ID, 10)})
 		}
 		for _, u := range c.in.Users {
 			if u.Link {

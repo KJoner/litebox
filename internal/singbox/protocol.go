@@ -49,6 +49,8 @@ func ParseProtocol(raw string) (Protocol, error) {
 		return ProtocolTrojan, nil
 	case ProtocolAnyTLS:
 		return ProtocolAnyTLS, nil
+	case ProtocolWireGuard:
+		return ProtocolWireGuard, nil
 	}
 	return "", fmt.Errorf("未知的落地协议 %q", raw)
 }
@@ -96,6 +98,9 @@ func (p Protocol) UsesUUID() bool { return p.Caps().Credential == CredentialUUID
 // (buildChainOutbound)。不能当落地的协议让它落到默认分支,会拼出一个 VLESS 出站去连别的协议的入站 ——
 // 握手失败、部署回滚,报错落在入口机上。
 func (p Protocol) ChainLandable() bool { return p.Caps().ChainLandable }
+
+// UDPOnly 表示这种入口只听 UDP(WireGuard):查监听要查 UDP 表,nginx 的 TCP 透传对它没有意义。
+func (p Protocol) UDPOnly() bool { return p.Caps().UDPOnly }
 
 // SSMethod 是 Shadowsocks 的加密方法。
 //

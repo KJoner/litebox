@@ -326,8 +326,8 @@ func (d *Deployer) dialThroughRelay(
 			"listen":      "127.0.0.1",
 			"listen_port": probePort,
 		}},
-		"outbounds": []any{probe.Outbound},
 	}
+	addProbeOutbounds(cfg, probe.Outbound)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("生成探测配置: %w", err)

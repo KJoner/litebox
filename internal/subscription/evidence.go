@@ -60,6 +60,10 @@ var evidenceTable = map[string]EvidenceRecord{
 	"sing-box|ANYTLS|reality|tcp": {EvidenceConnected, "sing-box 1.14.10(Linux)", "2026-12-18"},
 	"sing-box|ANYTLS|tls-pin|tcp": {EvidenceConnected, "sing-box 1.14.10(Linux)", "2026-12-18"},
 	"clash|ANYTLS|tls-pin|tcp":    {EvidenceConnected, "mihomo 1.19.35(Linux)", "2026-12-18"},
+	// v25:sing-box 用真机(djj-ph)订阅里的那份 endpoints,TCP 与 UDP 都真连、出口对上;
+	// mihomo 用面板渲染的节点配置与 Clash proxy 在本机回环上真连,TCP 与隧道内的 DNS 都通。
+	"sing-box|WIREGUARD|noise|udp": {EvidenceConnected, "sing-box 1.14.10(Linux)", "2026-12-19"},
+	"clash|WIREGUARD|noise|udp":    {EvidenceConnected, "mihomo 1.19.35(Windows)", "2026-12-19"},
 }
 
 // evidenceKey 是「客户端 × 协议 × TLS 形态 × 传输层」。
@@ -82,6 +86,8 @@ func evidenceKey(kind ClientKind, f *ClientFacts) string {
 		if strings.HasPrefix(f.Params.Method, "2022-") {
 			variant = "ss2022"
 		}
+	case f.Protocol == string(externalproxy.ProtocolWireGuard):
+		return string(kind) + "|" + f.Protocol + "|noise|udp"
 	case len(f.Params.CertPublicKeySHA256) > 0:
 		// 固定证书(自签)与按 CA 校验(正式证书)是两种 TLS 形态,证据不能互相顶替。
 		variant = "tls-pin"

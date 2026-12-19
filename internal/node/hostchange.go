@@ -247,7 +247,7 @@ func (s *Service) Recheck(ctx context.Context, nodeID int64) (RecheckResult, err
 					var detail string
 					err := s.pool.Do(ctx, nodeID, func(client *sshx.Client) error {
 						var err error
-						detail, err = deployment.CheckPortListening(ctx, client, inbound.ListenPort)
+						detail, err = deployment.CheckPortListening(ctx, client, inbound.ListenPort, inbound.Protocol.UDPOnly())
 						return err
 					})
 					return detail, err

@@ -59,7 +59,7 @@ func TestMieruSkippedBySingBoxKeptByClash(t *testing.T) {
 	vless := entryOrFail(t, Credentials{UUID: "8f7a1c2e-0000-4000-8000-1234567890ab"}, vlessNode())
 	entries := []Entry{vless, mieruEntry(t, mieruSingle())}
 
-	if got := len(AssignTags(entries)); got != 1 {
+	if got := len(AssignTags(entries, false)); got != 1 {
 		t.Errorf("sing-box 侧应当只剩 1 条,得到 %d 条", got)
 	}
 	names := AssignClashNames(entries)

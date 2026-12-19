@@ -24,6 +24,7 @@ const (
 	actionInboundDelete = "inbound.delete"
 	actionInboundDest   = "inbound.dest_check"
 	actionInboundPSK    = "inbound.rotate_psk"
+	actionInboundWGKey  = "inbound.rotate_wg_key"
 )
 
 func (s *Server) inboundIDFromPath(w http.ResponseWriter, r *http.Request) (int64, bool) {
@@ -115,6 +116,12 @@ type inboundRequest struct {
 	TLSCertPEM    string `json:"tls_cert_pem"`
 	TLSKeyPEM     string `json:"tls_key_pem"`
 	TLSRegenerate bool   `json:"tls_regenerate"`
+	// 以下四项只在 WIREGUARD 下有意义(v25)。null:新增取默认(预共享密钥开、MTU 自动、内置 DNS、不下发 IPv6 隧道地址),
+	// 编辑时保持原值。服务端密钥对由面板生成,不收上传,换钥走 /rotate-wg-key。
+	WGPSK  *bool   `json:"wg_psk"`
+	WGMTU  *int    `json:"wg_mtu"`
+	WGDNS  *string `json:"wg_dns"`
+	WGIPv6 *bool   `json:"wg_ipv6"`
 	// AccessTierID 为 0:新增落到普通组,编辑时**保持原值** ——
 	// 漏传把 VIP 入口降成普通组等于给全体用户开门,而且不报错。
 	AccessTierID int64 `json:"access_tier_id"`
@@ -151,6 +158,10 @@ func (req inboundRequest) params() node.InboundParams {
 		TLSCertPEM:          req.TLSCertPEM,
 		TLSKeyPEM:           req.TLSKeyPEM,
 		TLSRegenerate:       req.TLSRegenerate,
+		WGPSK:               req.WGPSK,
+		WGMTU:               req.WGMTU,
+		WGDNS:               req.WGDNS,
+		WGIPv6:              req.WGIPv6,
 		AccessTierID:        req.AccessTierID,
 		SortOrder:           req.SortOrder,
 		SubscriptionEnabled: req.SubscriptionEnabled,
@@ -374,6 +385,38 @@ func (s *Server) handleRotateInboundPSK(w http.ResponseWriter, r *http.Request) 
 		AdminUserID: &admin.ID, Action: actionInboundPSK,
 		TargetType: "inbound", TargetID: strconv.FormatInt(id, 10),
 		Detail:   "节点 " + in.NodeName + " 的 Snell 入口 " + in.DisplayName + "(" + mode + ")换了新 psk,旧 psk 下发后作废",
+		ClientIP: clientIP(r, s.trustProxy), Succeeded: true,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"inbound": in, "auto_deploy": true})
+}
+
+// handleRotateInboundWGKey 给 WireGuard 入口换一对服务端密钥并立刻标脏下发(v25)。
+//
+// 用户各自的密钥与预共享密钥由用户凭据和入口 id 派生,不跟着变;变的是每份配置里的服务端公钥 ——
+// 所以换了之后这个入口的全部用户都要重新拉一次配置。与轮换 Snell psk 同档:这是收回凭据的动作,不等管理员挑时机。
+func (s *Server) handleRotateInboundWGKey(w http.ResponseWriter, r *http.Request) {
+	id, ok := s.inboundIDFromPath(w, r)
+	if !ok {
+		return
+	}
+	in, err := s.nodes.Store().RotateWGKey(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, node.ErrNotWireGuardInbound) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.writeInboundError(w, err, "更换服务端密钥失败")
+		return
+	}
+	if s.users != nil {
+		s.users.SyncNode(in.NodeID)
+	}
+	s.nodes.PropagateInboundChange(r.Context(), in.ID)
+	admin := adminFromContext(r.Context())
+	s.audit.Record(r.Context(), audit.Entry{
+		AdminUserID: &admin.ID, Action: actionInboundWGKey,
+		TargetType: "inbound", TargetID: strconv.FormatInt(id, 10),
+		Detail:   "节点 " + in.NodeName + " 的 WireGuard 入口 " + in.DisplayName + " 换了服务端密钥,下发后旧配置全部作废",
 		ClientIP: clientIP(r, s.trustProxy), Succeeded: true,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"inbound": in, "auto_deploy": true})

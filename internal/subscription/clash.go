@@ -91,37 +91,39 @@ func ClashClientConfig(entries []Entry, mixedPort int) ([]byte, error) {
 
 	proxies := make([]any, 0, len(named))
 	names := make([]string, 0, len(named))
+	// probed 是进自动测速的那些:WireGuard 不进(见 wireguard.go 开头)。
+	probed := make([]string, 0, len(named))
 	for _, t := range named {
 		names = append(names, t.Tag)
+		if t.WG == nil {
+			probed = append(probed, t.Tag)
+		}
 		proxies = append(proxies, t.Proxy(t.Tag))
+	}
+	groups := []clashProxyGroup{{Name: tagSelect, Type: "select", Proxies: names}}
+	if len(probed) > 0 {
+		// 自动选择排在最前面,它是这个组的默认值 —— mihomo 的 select 没有 default 字段,取的就是列表里的第一项。
+		// 排在后面的话用户第一次启动会被钉在某一个具体节点上。只有 WireGuard 线路的用户没有这个组(空的 url-test 起不来)。
+		groups[0].Proxies = append([]string{tagAuto}, names...)
+		groups = append(groups, clashProxyGroup{
+			Name:    tagAuto,
+			Type:    "url-test",
+			Proxies: probed,
+			URL:     "https://www.gstatic.com/generate_204",
+			// interval 在 mihomo 里是【秒】,而 sing-box 那边是 "5m"
+			// 这样的时长字符串。写成 "5m" mihomo 会报类型错误。
+			Interval:  300,
+			Tolerance: 50,
+		})
 	}
 
 	cfg := clashConfig{
-		MixedPort: mixedPort,
-		AllowLAN:  false,
-		Mode:      "rule",
-		LogLevel:  "info",
-		Proxies:   proxies,
-		ProxyGroups: []clashProxyGroup{
-			{
-				Name: tagSelect,
-				Type: "select",
-				// 自动选择排在最前面,它是这个组的默认值 —— mihomo 的
-				// select 没有 default 字段,取的就是列表里的第一项。
-				// 排在后面的话用户第一次启动会被钉在某一个具体节点上。
-				Proxies: append([]string{tagAuto}, names...),
-			},
-			{
-				Name:    tagAuto,
-				Type:    "url-test",
-				Proxies: names,
-				URL:     "https://www.gstatic.com/generate_204",
-				// interval 在 mihomo 里是【秒】,而 sing-box 那边是 "5m"
-				// 这样的时长字符串。写成 "5m" mihomo 会报类型错误。
-				Interval:  300,
-				Tolerance: 50,
-			},
-		},
+		MixedPort:   mixedPort,
+		AllowLAN:    false,
+		Mode:        "rule",
+		LogLevel:    "info",
+		Proxies:     proxies,
+		ProxyGroups: groups,
 		// 只有一条兜底规则,与内置 sing-box 配置一样不下发任何分流。
 		Rules: []string{"MATCH," + tagSelect},
 	}

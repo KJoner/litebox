@@ -282,6 +282,9 @@ func (s *Service) ProbeNode(ctx context.Context, nodeID int64) (ProbeResult, err
 		result.MemTotalMB, result.Usable()); err != nil {
 		return result, err
 	}
+	if _, err := s.saveMemLimit(ctx, nodeID, result.MemLimit); err != nil {
+		return result, err
+	}
 	return result, nil
 }
 
@@ -529,7 +532,10 @@ func (s *Service) renderInputsWith(
 	for _, in := range n.Inbounds {
 		// 停用的入站不进配置。**行还留着**,重新打开不用重配等级与握手目标 ——
 		// 与软删除是两件事。
-		if !in.Enabled {
+		//
+		// 内存低于门槛的 WireGuard 入口同样不进(BlockedReason):只摘掉它自己,别的入口照常渲染、照常下发。
+		// 配置状态按同一份渲染结果算,所以机器一降配,「待部署」就会出现,下发之后它从节点与订阅里一起消失。
+		if !in.Enabled || in.BlockedReason != "" {
 			continue
 		}
 		users, err := s.inboundUsers(ctx, in, pf)
@@ -563,6 +569,10 @@ func (s *Service) renderInputsWith(
 			TLSServerName:     in.TLSServerName,
 			TLSCertPEM:        in.TLSCertPEM,
 			TLSKeyPEM:         in.TLSKeyPEM,
+			WGPrivateKey:      in.WGPrivateKey,
+			WGPublicKey:       in.WGPublicKey,
+			WGPSK:             in.WGPSK,
+			WGMTU:             in.WGMTU,
 			SSMethod:          singbox.SSMethod(in.SSMethod),
 			SSPassword:        in.SSPassword,
 			SnellVersion:      in.SnellVersion,
@@ -587,7 +597,7 @@ func (s *Service) renderInputsWith(
 			probe.Chain = chainProbeFor(chainTarget, in.ChainCode)
 		}
 		for _, e := range egressProbes {
-			probe.Egresses = append(probe.Egresses, deployment.EgressProbe{ID: e.ID, Seed: e.Seed, Label: e.Label})
+			probe.Egresses = append(probe.Egresses, deployment.EgressProbe{ID: e.ID, Seed: e.Seed, WGSlot: e.WGSlot, Label: e.Label})
 		}
 		probes = append(probes, probe)
 	}
@@ -685,6 +695,7 @@ func chainProbeFor(target *ChainTarget, chainCode string) *deployment.ChainProbe
 			Port:           t.Port,
 			Code:           chainCode,
 			LandingSSHPort: t.NodeSSHPort,
+			NoLoopback:     t.Protocol == singbox.ProtocolWireGuard,
 		}
 	case ChainTargetExternal:
 		t := target.External
@@ -732,6 +743,7 @@ func chainOutboundFor(
 				return nil, fmt.Errorf("派生链路 %s 在多出口落地上的凭据: %w", chainCode, err)
 			}
 			chainUser = d
+			chainUser.WGSlot = t.EgressWGSlot
 		}
 		// 出站参数由 singbox.SelfClient 一处翻译(SS 的 password 拼接在那里,与拨测、订阅共用)。
 		out, err := singbox.SelfClient(t.inboundParams(), t.RealityPublicKey, chainUser, t.Host, t.Port)
@@ -755,10 +767,14 @@ func chainOutboundFor(
 		}
 		// 经透明转发过去:先按真实地址构造(没写 sni 的 TLS 线路靠它回填 server_name),再换连接目标 ——
 		// 顺序反了的话握手会用转发入口的名字,落地那边直接拒绝,而直连同一条线路完全正常。
+		chain := &singbox.ChainOutbound{Prebuilt: &out}
 		if t.DialHost != "" {
-			out.Server, out.ServerPort = t.DialHost, t.DialPort
+			out.SetDial(t.DialHost, t.DialPort)
+		} else if out.WG != nil {
+			// 同一把密钥在一台机器上只能有一个端点:几个入口都用这条外部 WireGuard 当出口时共用一个。
+			chain.ShareKey = singbox.ExternalEgressShareKey(t.ID)
 		}
-		return &singbox.ChainOutbound{Prebuilt: &out}, nil
+		return chain, nil
 	}
 	return nil, fmt.Errorf("未知的链式去向 %q", target.Kind)
 }
@@ -773,6 +789,7 @@ func nodeParams(n *Node, inbounds []singbox.InboundParams) singbox.NodeParams {
 	return singbox.NodeParams{
 		APIPort:     n.APIPort,
 		MemTotalMB:  n.MemTotalMB,
+		MemLimitMB:  n.MemLimitMB,
 		Inbounds:    inbounds,
 		MieruEgress: n.mieruEgress,
 	}
@@ -935,8 +952,12 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 			TLSMode:        string(in.TLSMode),
 			TLSServerName:  in.TLSServerName,
 			TLSCertPEM:     in.TLSCertPEM,
-			// 多出口入口上的用户名本来就带「@入口#出口」后缀,计数器天然按入口分开,倍率一直生效。
-			RateSeparated: in.SeparateCounter || in.MultiEgress,
+			WGPublicKey:    in.WGPublicKey,
+			WGPSK:          in.WGPSK,
+			WGMTU:          in.WGMTU,
+			// 多出口入口上的用户名本来就带「@入口#出口」后缀,计数器天然按入口分开,倍率一直生效;
+			// WireGuard 入口同理,名字永远带着入口 id。
+			RateSeparated: in.SeparateCounter || in.MultiEgress || in.Protocol == singbox.ProtocolWireGuard,
 			MultiEgress:   in.MultiEgress,
 			EgressIDs:     egressIDsOf(in.Egresses),
 		})

@@ -60,12 +60,16 @@ type TaggedEntry struct {
 // Outbound 为 nil 的条目整个跳过:它表达不成 sing-box 出站,
 // 那么它也不该出现在任何一个分组的 tag 列表里。
 //
+// withEndpoints 为真时 WireGuard 端点也算(v25):它不是出站,但分组与规则可以像出站一样引用它的 tag。
+// 内置配置恒为真;模板只在正文里写了 $(singbox_endpoints) 时为真 —— 没写那一项的模板里没有放端点的地方,
+// tag 进了分组而端点不在配置里,sing-box 直接启动失败。
+//
 // Clash 那一侧走 AssignClashNames,共用下面的 assignTags 但**名字空间独立**
 // —— 理由见那个函数的注释。
-func AssignTags(entries []Entry) []TaggedEntry {
+func AssignTags(entries []Entry, withEndpoints bool) []TaggedEntry {
 	return assignTags(entries,
 		[]string{tagSelect, tagAuto, tagDirect, tagBlock, tagDNSOut},
-		func(e Entry) bool { return e.Outbound != nil })
+		func(e Entry) bool { return e.Outbound != nil || (withEndpoints && e.Endpoint != nil) })
 }
 
 // assignTags 是去重算法本身,由两种格式各自带着自己的保留名与可用判据来调。
@@ -105,11 +109,19 @@ func SingBoxClientConfig(entries []Entry, mixedPort int) ([]byte, error) {
 		mixedPort = 2080
 	}
 
-	tagged := AssignTags(entries)
+	tagged := AssignTags(entries, true)
 	outbounds := make([]any, 0, len(tagged)+3)
+	endpoints := []any{}
 	tags := make([]string, 0, len(tagged))
+	// probed 是进自动测速的那些:WireGuard 不进(见 wireguard.go 开头),只能手动选。
+	probed := make([]string, 0, len(tagged))
 	for _, t := range tagged {
 		tags = append(tags, t.Tag)
+		if t.Outbound == nil {
+			endpoints = append(endpoints, t.Endpoint(OutboundOptions{Tag: t.Tag}))
+			continue
+		}
+		probed = append(probed, t.Tag)
 		outbounds = append(outbounds, t.Outbound(OutboundOptions{Tag: t.Tag}))
 	}
 
@@ -119,24 +131,31 @@ func SingBoxClientConfig(entries []Entry, mixedPort int) ([]byte, error) {
 	// **不再输出 block 出站。** 它从 sing-box 1.11 起弃用、1.13 移除,
 	// 而这份配置里没有任何规则引用它 —— 纯粹是历史遗留。
 	// 装了新版客户端的用户会因为这一行直接启动失败,而旧版少了它没有任何影响。
-	selectorTags := append([]string{tagAuto}, tags...)
-	outbounds = append(outbounds,
-		selectorOutbound{
-			Type:      "selector",
-			Tag:       tagSelect,
-			Outbounds: selectorTags,
-			Default:   tagAuto,
-		},
-		selectorOutbound{
-			Type:      "urltest",
-			Tag:       tagAuto,
-			Outbounds: tags,
-			URL:       "https://www.gstatic.com/generate_204",
-			Interval:  "5m",
-			Tolerance: 50,
-		},
-		simpleOutbound{Type: "direct", Tag: tagDirect},
-	)
+	if len(probed) == 0 && len(endpoints) > 0 {
+		// 只有 WireGuard 线路的用户:空的 urltest 会让 sing-box 拒绝启动,这时只留手动选择。
+		outbounds = append(outbounds,
+			selectorOutbound{Type: "selector", Tag: tagSelect, Outbounds: tags, Default: tags[0]},
+			simpleOutbound{Type: "direct", Tag: tagDirect})
+	} else {
+		selectorTags := append([]string{tagAuto}, tags...)
+		outbounds = append(outbounds,
+			selectorOutbound{
+				Type:      "selector",
+				Tag:       tagSelect,
+				Outbounds: selectorTags,
+				Default:   tagAuto,
+			},
+			selectorOutbound{
+				Type:      "urltest",
+				Tag:       tagAuto,
+				Outbounds: probed,
+				URL:       "https://www.gstatic.com/generate_204",
+				Interval:  "5m",
+				Tolerance: 50,
+			},
+			simpleOutbound{Type: "direct", Tag: tagDirect},
+		)
+	}
 
 	cfg := map[string]any{
 		"log": map[string]any{"level": "info", "timestamp": true},
@@ -180,6 +199,9 @@ func SingBoxClientConfig(entries []Entry, mixedPort int) ([]byte, error) {
 			// 「节点选择」出去,解析节点自己的地址就绕成了一个圈。
 			"default_domain_resolver": "local",
 		},
+	}
+	if len(endpoints) > 0 {
+		cfg["endpoints"] = endpoints
 	}
 	return json.MarshalIndent(cfg, "", "  ")
 }

@@ -153,7 +153,17 @@ func (s *Service) relayServer(
 		return server, probe, err
 	}
 	server.TargetHost, server.TargetPort = targetHost, targetPort
-	return server, probe, nil
+	return server, probeOnHost(host, probe), nil
+}
+
+// probeOnHost 按【跑拨测的那台机器】再收一次:探测客户端用的是中转机上的 sing-box,它装的可能还是没编进
+// WireGuard 的那一份。那时拨测测不了不是转发的错,记跳过并写明怎么才能测,不回滚一份正确的转发。
+func probeOnHost(host *Node, probe deployment.RelayProbe) deployment.RelayProbe {
+	if probe.Outbound["type"] == "wireguard" && !ProtocolSupported(host.SingBoxVersion, host.BuildTags, singbox.ProtocolWireGuard) {
+		probe.Outbound = nil
+		probe.SkipReason = "这台中转机上的 sing-box 没有编进 WireGuard,拨测客户端跑不起来;重新安装 sing-box 之后才能拨测"
+	}
+	return probe
 }
 
 // relayTarget 解析一条规则的落地地址、公网端口与拨测参数。
@@ -286,22 +296,13 @@ func (s *Service) relayProbe(ctx context.Context, hop *chaingraph.Hop, listenPor
 func (s *Service) probeOutboundForNode(
 	ctx context.Context, target *ChainInboundTarget, listenPort int,
 ) (map[string]any, string, error) {
-	if s.users == nil {
-		return nil, "面板未配置用户来源", nil
+	user, skip, err := s.relayProbeUser(ctx, target)
+	if err != nil || skip != "" {
+		return nil, skip, err
 	}
-	users, err := s.users.UsersForInbound(ctx, target.ID)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(users) == 0 {
-		// 不判失败:这台中转机的转发配置本身是对的。但要说清原因 ——
-		// 一句"跳过"会被读成"没什么事",而"落地上一个用户都没有"是要处理的。
-		return nil, fmt.Sprintf("落地「%s」上没有任何用户,无法拨测", target.DisplayName), nil
-	}
-	user := users[0]
 	// 落地是多出口入口(v23.5):节点上只认按出口派生的凭据,基础凭据连不上。挑一个已生效的出口
 	// (直连优先,拨测只验转发这一段,不让上游代理的状态掺进来)派生一份。
-	seed, egressName, multi, err := s.store.probeEgress(ctx, target.ID)
+	seed, egressName, slot, multi, err := s.store.probeEgress(ctx, target.ID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -312,32 +313,63 @@ func (s *Service) probeOutboundForNode(
 		if user, err = singbox.DeriveEgressUser(user, target.Protocol, target.ID, seed); err != nil {
 			return nil, fmt.Sprintf("落地「%s」的出口「%s」派生不出拨测凭据:%v", target.DisplayName, egressName, err), nil
 		}
+		user.WGSlot = slot
 	}
 	return relayProbeOutbound(target, user, listenPort)
 }
 
-// probeEgress 回答落地入站此刻在节点上是不是多出口,是的话给出拨测用的那个出口的种子与名字。
+// relayProbeUser 挑经转发拨测用的凭据:别的协议借落地上的一个真实用户,WireGuard 用落地自带的拨测 peer ——
+// 借用户的密钥会把他正在用的那条连接顶掉(见 singbox.WGProbeCode)。第二个返回值非空表示测不了,写的是原因。
+func (s *Service) relayProbeUser(ctx context.Context, target *ChainInboundTarget) (singbox.User, string, error) {
+	if target.Protocol == singbox.ProtocolWireGuard {
+		in, err := s.store.GetInbound(ctx, target.ID)
+		if err != nil {
+			return singbox.User{}, "", err
+		}
+		// 拨测 peer 的密钥由入口私钥派生:换过密钥而落地还没下发时,节点上认的是旧的那一份,现在这把算出来的连不上。
+		if in.WGPublicKey != target.WGPublicKey {
+			return singbox.User{}, fmt.Sprintf("落地「%s」换过 WireGuard 密钥、还没下发,这一次没有拨测", target.DisplayName), nil
+		}
+		u, err := singbox.WGProbeUser(in.WGPrivateKey)
+		return u, "", err
+	}
+	if s.users == nil {
+		return singbox.User{}, "面板未配置用户来源", nil
+	}
+	users, err := s.users.UsersForInbound(ctx, target.ID)
+	if err != nil {
+		return singbox.User{}, "", err
+	}
+	if len(users) == 0 {
+		// 不判失败:这台中转机的转发配置本身是对的。但要说清原因 ——
+		// 一句"跳过"会被读成"没什么事",而"落地上一个用户都没有"是要处理的。
+		return singbox.User{}, fmt.Sprintf("落地「%s」上没有任何用户,无法拨测", target.DisplayName), nil
+	}
+	return users[0], "", nil
+}
+
+// probeEgress 回答落地入站此刻在节点上是不是多出口,是的话给出拨测用的那个出口的种子、名字与隧道地址槽位。
 // 判据用已生效的模式与已生效的出口:拨测打的是节点上此刻那份配置。
-func (s *Store) probeEgress(ctx context.Context, inboundID int64) (seed, name string, multi bool, err error) {
+func (s *Store) probeEgress(ctx context.Context, inboundID int64) (seed, name string, slot int, multi bool, err error) {
 	var mode string
 	if err = s.db.QueryRowContext(ctx, `SELECT deployed_egress_mode FROM node_inbounds WHERE id = ?`, inboundID).Scan(&mode); err != nil {
-		return "", "", false, fmt.Errorf("读取落地入站 %d 的出口模式: %w", inboundID, err)
+		return "", "", 0, false, fmt.Errorf("读取落地入站 %d 的出口模式: %w", inboundID, err)
 	}
 	if singbox.EgressMode(mode) != singbox.EgressMulti {
-		return "", "", false, nil
+		return "", "", 0, false, nil
 	}
 	err = s.db.QueryRowContext(ctx, `
-		SELECT cred_seed, display_name FROM inbound_egresses
+		SELECT cred_seed, display_name, wg_slot FROM inbound_egresses
 		 WHERE inbound_id = ? AND enabled = 1 AND deployed = 1
 		 ORDER BY CASE WHEN kind = 'DIRECT' THEN 0 ELSE 1 END, sort_order, id
-		 LIMIT 1`, inboundID).Scan(&seed, &name)
+		 LIMIT 1`, inboundID).Scan(&seed, &name, &slot)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", true, nil
+		return "", "", 0, true, nil
 	}
 	if err != nil {
-		return "", "", true, fmt.Errorf("读取落地入站 %d 的出口: %w", inboundID, err)
+		return "", "", 0, true, fmt.Errorf("读取落地入站 %d 的出口: %w", inboundID, err)
 	}
-	return seed, name, true, nil
+	return seed, name, slot, true, nil
 }
 
 // relayProbeOutbound 按落地协议生成探测出站,server 指向本机的转发端口。
@@ -423,7 +455,7 @@ func externalProbeOutbound(target *ChainExternalTarget, listenPort int) (map[str
 	if err != nil {
 		return nil, fmt.Sprintf("外部代理「%s」的参数拨测不了:%v", target.DisplayName, err)
 	}
-	out.Server, out.ServerPort = "127.0.0.1", listenPort
+	out.SetDial("127.0.0.1", listenPort)
 	m, err := out.AsMap()
 	if err != nil {
 		return nil, fmt.Sprintf("外部代理「%s」的探测出站序列化失败:%v", target.DisplayName, err)

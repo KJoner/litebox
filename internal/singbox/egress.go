@@ -58,6 +58,8 @@ type EgressParams struct {
 	Direct bool
 	// Chain 是这个出口的出站参数(外部代理、或链到别的入口)。Direct 时为 nil。
 	Chain *ChainOutbound
+	// WGSlot 是这个出口在 WireGuard 入口上的隧道地址槽位(inbound_egresses.wg_slot,1~126)。别的协议不看它。
+	WGSlot int
 	// ShareKey 非空时同一台机器上引用同一个目标的出口共用一个出站(tag = egress-<ShareKey>)。
 	// 外部代理按 id 共用(ext-<id>);链到自建入口的出口凭据属于这个入口自己,不共用。
 	ShareKey string
@@ -132,9 +134,18 @@ type userEntry struct {
 // 分别指向落地的 HKT 与 Hinet 出口),原样的话两行凭据相同,sing-box 分不出该去哪个出口。
 // 同一个链路代码因此可以出现在多行,各带一个 EgressID。
 // 名字一律「代码@入口#出口」,不计流量时加只用于路由的前缀(不进计数器,但 auth_user 要靠它分流)。
+//
+// WireGuard 入口多带一个拨测 peer(WGProbeUser):它与真实用户走同一条派生与分流的路,只是名字不计数。
 func planUsers(p InboundParams) ([]userEntry, error) {
 	users := make([]User, len(p.Users))
 	copy(users, p.Users)
+	if p.Protocol == ProtocolWireGuard {
+		probe, err := WGProbeUser(p.WGPrivateKey)
+		if err != nil {
+			return nil, fmt.Errorf("入站 %s 的服务端私钥:%w", p.Tag, err)
+		}
+		users = append(users, probe)
+	}
 	sort.Slice(users, func(i, j int) bool { return users[i].Code < users[j].Code })
 	if !p.MultiEgress {
 		out := make([]userEntry, 0, len(users))
@@ -165,6 +176,7 @@ func planUsers(p InboundParams) ([]userEntry, error) {
 				// 用户缺这一份基础凭据时跳过他,与固定出口入口上"凭据不全的用户整条跳过"同理。
 				continue
 			}
+			d.WGSlot = e.WGSlot
 			out = append(out, userEntry{User: d, Name: p.egressName(u.Code, e.ID), Egress: e.ID})
 		}
 	}
@@ -174,7 +186,7 @@ func planUsers(p InboundParams) ([]userEntry, error) {
 // egressName 是多出口入口上的用户名。
 func (p InboundParams) egressName(code string, egressID int64) string {
 	name := billing.EgressCounterName(code, p.ID, egressID)
-	if p.Unmetered {
+	if p.Unmetered || code == WGProbeCode {
 		return billing.RouteOnlyPrefix + name
 	}
 	return name
@@ -247,35 +259,49 @@ func buildEgressRoutes(in InboundParams, plan []userEntry, built map[string]Outb
 	for _, u := range plan {
 		names[u.Egress] = append(names[u.Egress], u.Name)
 	}
+	extra, err := buildEgressOutbounds(in, names, built)
+	if err != nil {
+		return nil, nil, err
+	}
 	var rules []RouteRule
-	var extra []Outbound
 	for _, e := range normalizeEgresses(in.Egresses) {
 		list := names[e.ID]
 		if len(list) == 0 {
+			continue
+		}
+		sort.Strings(list)
+		rules = append(rules, RouteRule{Inbound: []string{in.Tag}, AuthUser: list, Outbound: e.OutboundTag()})
+	}
+	// 兜底:没匹配上任何出口的连接一律拒绝。绝不能省 —— 省了它,没被认领的连接会落到 final(direct),
+	// 从入口机自己的 IP 出去,而用户以为走的是他选的那个出口。
+	rules = append(rules, RouteRule{Inbound: []string{in.Tag}, Action: RouteActionReject})
+	return rules, extra, nil
+}
+
+// buildEgressOutbounds 生成一个多出口入站要用的出站(只含有人能用的出口),按 tag 与 built 去重。
+func buildEgressOutbounds(in InboundParams, names map[int64][]string, built map[string]Outbound) ([]Outbound, error) {
+	var extra []Outbound
+	for _, e := range normalizeEgresses(in.Egresses) {
+		if len(names[e.ID]) == 0 {
 			continue
 		}
 		tag := e.OutboundTag()
 		if !e.Direct {
 			out, err := buildChainOutbound(*e.Chain, tag)
 			if err != nil {
-				return nil, nil, fmt.Errorf("入站 %s 的出口 %d:%w", in.Tag, e.ID, err)
+				return nil, fmt.Errorf("入站 %s 的出口 %d:%w", in.Tag, e.ID, err)
 			}
 			if prev, ok := built[tag]; ok {
 				if !reflect.DeepEqual(prev, out) {
-					return nil, nil, fmt.Errorf("入站 %s 的出口 %d:共用出站 %s 的两份参数不一致", in.Tag, e.ID, tag)
+					return nil, fmt.Errorf("入站 %s 的出口 %d:共用出站 %s 的两份参数不一致", in.Tag, e.ID, tag)
 				}
 			} else {
 				built[tag] = out
 				extra = append(extra, out)
 			}
 		}
-		sort.Strings(list)
-		rules = append(rules, RouteRule{Inbound: []string{in.Tag}, AuthUser: list, Outbound: tag})
 	}
-	// 兜底:没匹配上任何出口的连接一律拒绝。绝不能省 —— 省了它,没被认领的连接会落到 final(direct),
-	// 从入口机自己的 IP 出去,而用户以为走的是他选的那个出口。
-	rules = append(rules, RouteRule{Inbound: []string{in.Tag}, Action: RouteActionReject})
-	return rules, extra, nil
+	return extra, nil
 }
 
 // ChainEgressCredential 是发起方链到一个多出口入口的某个出口时要出示的凭据。

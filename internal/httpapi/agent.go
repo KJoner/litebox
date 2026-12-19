@@ -12,6 +12,7 @@ import (
 	"github.com/litebox/litebox/internal/agent"
 	"github.com/litebox/litebox/internal/agentproto"
 	"github.com/litebox/litebox/internal/audit"
+	"github.com/litebox/litebox/internal/nodemem"
 )
 
 // 可选节点 Agent(VNext AGENT01–06)。
@@ -47,6 +48,13 @@ func (s *Server) handleAgentReport(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("接收 Agent 上报失败", "node_id", rep.NodeID, "error", err)
 		writeError(w, http.StatusInternalServerError, "服务器内部错误")
 		return
+	}
+	// 有效内存上限顺带记下来(v25):跨过 WireGuard 入站的门槛时由 node 那一层排队重新下发。
+	// 失败不影响这批样本 —— 它们已经入库了,回错误只会让 Agent 白重发一遍。
+	if rep.MemLimitMB > 0 && s.nodes != nil {
+		if err := s.nodes.NoteMemLimit(r.Context(), rep.NodeID, nodemem.Limit{MB: rep.MemLimitMB, Source: rep.MemLimitSource}); err != nil {
+			s.logger.Error("记录节点内存上限失败", "node_id", rep.NodeID, "error", err)
+		}
 	}
 	writeJSON(w, http.StatusOK, agentproto.Reply{Accepted: res.Accepted, Handled: res.Handled, IntervalSeconds: s.agent.Interval})
 }

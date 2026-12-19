@@ -370,7 +370,8 @@ func (s *Service) nodesFor(ctx context.Context, userID int64) ([]Node, error) {
 		       i.deployed_snell_obfs_mode, i.snell_obfs_host, i.deployed_snell_v6_mode,
 		       i.deployed_snell_shared_psk,
 		       i.reality_dest, i.reality_pubkey, i.reality_short_id, i.deployed_egress_mode,
-		       i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem
+		       i.deployed_tls_mode, i.deployed_tls_server_name, i.deployed_tls_cert_pem,
+		       i.deployed_wg_public_key, i.deployed_wg_psk, i.deployed_wg_mtu, i.wg_dns, i.wg_ipv6
 		  FROM node_inbounds i
 		  JOIN nodes n ON n.id = i.node_id
 		  JOIN `+access.EffectiveInboundsView+` ei ON ei.inbound_id = i.id
@@ -406,7 +407,8 @@ func (s *Service) nodesFor(ctx context.Context, userID int64) ([]Node, error) {
 			&p.SnellObfsMode, &p.SnellObfsHost, &p.SnellV6Mode,
 			&p.SnellSharedPSK,
 			&p.RealityDest, &p.RealityPublicKey, &p.RealityShortID, &egressMode,
-			&tlsMode, &p.TLSServerName, &p.TLSCertPEM); err != nil {
+			&tlsMode, &p.TLSServerName, &p.TLSCertPEM,
+			&p.WGPublicKey, &p.WGPSK, &p.WGMTU, &p.WGDNS, &p.WGIPv6); err != nil {
 			return nil, err
 		}
 		p.MultiEgress = singbox.EgressMode(egressMode) == singbox.EgressMulti

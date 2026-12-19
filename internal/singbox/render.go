@@ -3,6 +3,7 @@ package singbox
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -96,6 +97,10 @@ type User struct {
 	// 没有去向的凭据留在多出口入站上只会被兜底规则拒绝,不如不给。
 	Link     bool
 	EgressID int64
+
+	// WGSlot 是这一份凭据在 WireGuard 入口上的隧道地址槽位:固定出口为 0,多出口为那个出口的 wg_slot。
+	// 只有 WGPeerFor 看它。
+	WGSlot int
 }
 
 // InboundParams 是一个入站的渲染参数。
@@ -157,6 +162,13 @@ type InboundParams struct {
 	// 唯一的理由是让 Clash / mihomo 那一支能用 —— 它们发不出 userkey。
 	SnellSharedPSK bool
 
+	// 以下只有 WIREGUARD 用(v25)。WGPublicKey 可以留空(由私钥算);链式发起方手上只有落地的公钥,
+	// 那时 WGPrivateKey 为空。WGPSK 为真时每个 peer 另有一把预共享密钥(由用户凭据派生)。WGMTU 0 = 默认。
+	WGPrivateKey string
+	WGPublicKey  string
+	WGPSK        bool
+	WGMTU        int
+
 	// Unmetered 为真时这个入站的用户**不写 name**(V15「不计流量」)。
 	//
 	// 凭据一个不少,只是没有计数器:流量不计入任何用户的额度,也不计入
@@ -210,6 +222,9 @@ type NodeParams struct {
 	// 内存是【机器】的属性而不是入站的属性,所以它留在节点级:
 	// 同一台机器上两个入站算出两个不同的 udp_timeout 是没有意义的。
 	MemTotalMB int
+	// MemLimitMB 是有效的物理内存上限(nodemem.Limit.MB,0 = 没探测过)。只在有 WireGuard 入口或出站时用:
+	// 决定 Go 运行时的内存上限与加解密协程数(WGTuneFor)。没有 WireGuard 端点的机器上它不影响配置的任何一个字节。
+	MemLimitMB int
 
 	// Inbounds 允许为空:一台落地机器可以暂时没有任何启用的入站
 	// (全部停用或全部删掉,还没来得及加新的)。那时 sing-box 照常启动,
@@ -262,6 +277,9 @@ type ChainOutbound struct {
 	// 自建节点的落地不走它:那边的参数来自 deployed_*,而且 VLESS 那一支
 	// 要拼 REALITY,SS 那一支要拼 serverPSK:userPSK,都与外部代理无关。
 	Prebuilt *Outbound
+	// ShareKey 只有外部 WireGuard 用(ext-<id>):同一把密钥在一台机器上只能有一个端点,几个入口都用它当出口时
+	// 共用 egress-<ShareKey> 那一个 —— 各建一个的话,它们会在对端互相顶掉。
+	ShareKey string
 
 	// Protocol 留空按 VLESS_REALITY。
 	Protocol   Protocol
@@ -300,6 +318,9 @@ type ChainOutbound struct {
 	TLSMode       TLSMode
 	TLSServerName string
 	TLSPin        string
+
+	// WireGuard 专有(v25)。
+	WG *WGClient
 }
 
 // Render 生成节点配置。
@@ -323,6 +344,7 @@ func Render(params NodeParams) (Config, error) {
 	}
 
 	rendered := make([]Inbound, 0, len(inbounds))
+	var endpoints []Endpoint
 	statsInbounds := make([]string, 0, len(inbounds))
 	seenUser := make(map[string]bool)
 	statsUsers := make([]string, 0)
@@ -333,6 +355,16 @@ func Render(params NodeParams) (Config, error) {
 			return Config{}, err
 		}
 		plans[in.Tag] = plan
+		if in.Protocol == ProtocolWireGuard {
+			// WireGuard 不是 inbound 而是 endpoint;它没有 user>>> 计数器,也就不进 stats.inbounds / users
+			// (逐 peer 的出站由 buildOutbounds 生成,名字进 stats.outbounds)。
+			ep, err := buildWGEndpoint(in, plan, params)
+			if err != nil {
+				return Config{}, err
+			}
+			endpoints = append(endpoints, ep)
+			continue
+		}
 		built, err := buildInbound(in, plan, params.MemTotalMB)
 		if err != nil {
 			return Config{}, err
@@ -374,13 +406,35 @@ func Render(params NodeParams) (Config, error) {
 	// 渲染出字节一致的配置,而并集的顺序取决于入站的先后,必须再排一次。
 	sort.Strings(statsUsers)
 
-	outbounds, route, err := buildOutbounds(inbounds, plans, egress)
+	all, route, err := buildOutbounds(inbounds, plans, endpoints, egress)
 	if err != nil {
+		return Config{}, err
+	}
+	// 出站里带 WG 的其实是端点,归到顶层 endpoints;逐 peer 的出站进统计白名单(只用于路由的除外)。
+	outbounds := make([]Outbound, 0, len(all))
+	var statsOutbounds []string
+	for _, o := range all {
+		if o.WG != nil {
+			ep := *o.WG
+			if ep.Workers == 0 {
+				ep.Workers = WGTuneFor(params.MemLimitMB).Workers
+			}
+			endpoints = append(endpoints, ep)
+			continue
+		}
+		outbounds = append(outbounds, o)
+		if name, ok := WGUserOf(o.Tag); ok && !IsRouteOnlyName(name) {
+			statsOutbounds = append(statsOutbounds, o.Tag)
+		}
+	}
+	sort.Strings(statsOutbounds)
+	if err := assertWGKeysUnique(endpoints); err != nil {
 		return Config{}, err
 	}
 
 	cfg := Config{
 		Log:       LogConfig{Level: logLevel, Timestamp: true},
+		Endpoints: endpoints,
 		Inbounds:  rendered,
 		Outbounds: outbounds,
 		Route:     route,
@@ -391,10 +445,12 @@ func Render(params NodeParams) (Config, error) {
 					Enabled: true,
 					// 与入站取自同一处。写死一串字面量的话,加一个入站时
 					// 这里没跟上,那个入站级计数器会静默失效。
-					Inbounds: statsInbounds,
-					Users:    statsUsers,
+					Inbounds:  statsInbounds,
+					Users:     statsUsers,
+					Outbounds: statsOutbounds,
 				},
 			},
+			Debug: wgDebugFor(endpoints, params.MemLimitMB),
 		},
 	}
 
@@ -440,13 +496,26 @@ func normalizeInbounds(in []InboundParams) []InboundParams {
 // 刻意不为「只有一条链路」保留旧形状 —— 两种形状意味着断言要分两条路走,
 // 而这是全项目唯一一条错了不会有任何报错的不变量。
 func buildOutbounds(
-	inbounds []InboundParams, plans map[string][]userEntry, egress []MieruEgressParams,
+	inbounds []InboundParams, plans map[string][]userEntry, endpoints []Endpoint, egress []MieruEgressParams,
 ) ([]Outbound, *RouteConfig, error) {
 	outs := []Outbound{{Type: "direct", Tag: OutboundTag}}
 	var rules []RouteRule
 	// 多出口的出站按 tag 去重:同一台机器上几个入口都引用同一个外部代理时只生成一份。
 	built := map[string]Outbound{OutboundTag: outs[0]}
+	servers := make(map[string]Endpoint, len(endpoints))
+	for _, ep := range endpoints {
+		servers[ep.Tag] = ep
+	}
 	for _, in := range inbounds {
+		if in.Protocol == ProtocolWireGuard {
+			r, extra, err := buildWGInboundOutbounds(in, servers[in.Tag], plans[in.Tag], built)
+			if err != nil {
+				return nil, nil, err
+			}
+			outs = append(outs, extra...)
+			rules = append(rules, r...)
+			continue
+		}
 		if in.MultiEgress {
 			r, extra, err := buildEgressRoutes(in, plans[in.Tag], built)
 			if err != nil {
@@ -460,11 +529,11 @@ func buildOutbounds(
 			continue
 		}
 		tag := ChainTagFor(in.Tag)
-		chain, err := buildChainOutbound(*in.Chain, tag)
+		chain, err := buildSharedChain(*in.Chain, tag, built)
 		if err != nil {
 			return nil, nil, fmt.Errorf("入站 %s 的%w", in.Tag, err)
 		}
-		outs = append(outs, chain)
+		outs = append(outs, chain...)
 		rules = append(rules, RouteRule{Inbound: []string{in.Tag}, Outbound: tag})
 	}
 	// Mieru 的那几条走同一套机制:一个 socks 入站配一条规则指向它自己的出站。
@@ -476,11 +545,11 @@ func buildOutbounds(
 			return nil, nil, fmt.Errorf("Mieru 出口 %s 没有落地去向", e.Tag)
 		}
 		tag := chainTagForInbound(e.Tag)
-		chain, err := buildChainOutbound(*e.Chain, tag)
+		chain, err := buildSharedChain(*e.Chain, tag, built)
 		if err != nil {
 			return nil, nil, fmt.Errorf("Mieru 出口 %s 的%w", e.Tag, err)
 		}
-		outs = append(outs, chain)
+		outs = append(outs, chain...)
 		rules = append(rules, RouteRule{Inbound: []string{e.Tag}, Outbound: tag})
 	}
 	if len(rules) == 0 {
@@ -496,6 +565,32 @@ func buildChainOutbound(c ChainOutbound, tag string) (Outbound, error) {
 	return ClientOutbound(c, tag)
 }
 
+// buildSharedChain 生成一个固定出口的出站。绝大多数情况就是一个(tag = chain-out-…);
+// 外部 WireGuard 例外:真正的端点全机只有一个(egress-ext-<id>,与多出口共用),这里的 tag 是指向它的 selector。
+func buildSharedChain(c ChainOutbound, tag string, built map[string]Outbound) ([]Outbound, error) {
+	if c.ShareKey == "" {
+		out, err := buildChainOutbound(c, tag)
+		if err != nil {
+			return nil, err
+		}
+		return []Outbound{out}, nil
+	}
+	real := EgressOutboundPrefix + c.ShareKey
+	out, err := buildChainOutbound(c, real)
+	if err != nil {
+		return nil, err
+	}
+	alias := Outbound{Type: "selector", Tag: tag, Outbounds: []string{real}}
+	if prev, ok := built[real]; ok {
+		if !reflect.DeepEqual(prev, out) {
+			return nil, fmt.Errorf("共用出站 %s 的两份参数不一致", real)
+		}
+		return []Outbound{alias}, nil
+	}
+	built[real] = out
+	return []Outbound{out, alias}, nil
+}
+
 // ClientOutbound 是「连一个自建入站(或外部代理)的客户端出站」唯一的构建函数(v24 S2)。
 //
 // 三个调用方共用它:节点配置里的链式 / 多出口出站(buildChainOutbound)、部署拨测的探测客户端、
@@ -506,6 +601,13 @@ func ClientOutbound(c ChainOutbound, tag string) (Outbound, error) {
 	if c.Prebuilt != nil {
 		out := *c.Prebuilt
 		out.Tag = tag
+		if out.WG != nil {
+			// WireGuard 的地址与端口写在端点的 peer 上,不在出站的 server 那两栏。
+			ep := *out.WG
+			ep.Tag = tag
+			out.WG = &ep
+			return out, nil
+		}
 		// tag 由这一层给,而且只由这一层给:route.rules 里那个 outbound
 		// 取自 ChainTagFor,上层自己填一个的话两者可能对不上,
 		// 而对不上的表现是 sing-box 报 outbound not found —— 部署失败。
@@ -528,6 +630,12 @@ func ClientOutbound(c ChainOutbound, tag string) (Outbound, error) {
 	}
 	if strings.TrimSpace(c.Server) == "" {
 		return Outbound{}, errors.New("链式落地地址不能为空")
+	}
+	if c.Protocol == ProtocolWireGuard {
+		if c.WG == nil {
+			return Outbound{}, errors.New("WireGuard 落地缺少密钥参数")
+		}
+		return WGOutbound(*c.WG, tag, c.Server, c.ServerPort)
 	}
 
 	out := Outbound{
@@ -656,6 +764,12 @@ func ClientOutbound(c ChainOutbound, tag string) (Outbound, error) {
 func SelfClient(in InboundParams, realityPublicKey string, u User, server string, port int) (ChainOutbound, error) {
 	c := ChainOutbound{Protocol: in.Protocol, Server: server, ServerPort: port}
 	switch in.Protocol {
+	case ProtocolWireGuard:
+		wg, err := WGClientFor(in, u)
+		if err != nil {
+			return ChainOutbound{}, err
+		}
+		c.WG = &wg
 	case ProtocolShadowsocks:
 		password, err := SSClientPassword(in.SSPassword, u.SSPassword, in.SSMethod)
 		if err != nil {
@@ -711,7 +825,16 @@ func AssertChainRouted(cfg Config) error {
 	chainOuts := make(map[string]bool)
 	egressOuts := make(map[string]bool)
 	allOuts := make(map[string]bool)
-	for _, out := range cfg.Outbounds {
+	// WireGuard 入口自成一套(按源地址分流、逐 peer 出站),先单独断言;它用到的真实出站回到下面一起核对。
+	wgUsed, err := assertWGRouted(cfg)
+	if err != nil {
+		return err
+	}
+	usedEgress := make(map[string]bool)
+	for _, out := range allOutbounds(cfg) {
+		for _, member := range out.Outbounds {
+			usedEgress[member] = true
+		}
 		allOuts[out.Tag] = true
 		switch {
 		case strings.HasPrefix(out.Tag, ChainOutboundPrefix), strings.HasPrefix(out.Tag, MieruChainPrefix):
@@ -726,9 +849,21 @@ func AssertChainRouted(cfg Config) error {
 	authRoutes := make(map[string]map[string]string)
 	rejectAt := make(map[string]int)
 	lastAuthAt := make(map[string]int)
-	usedEgress := make(map[string]bool)
+	wgServers := make(map[string]bool)
+	for _, ep := range cfg.Endpoints {
+		if ep.IsServer() {
+			wgServers[ep.Tag] = true
+		}
+	}
 	if cfg.Route != nil {
 		for idx, rule := range cfg.Route.Rules {
+			// 一条规则只给一个入口用(渲染就是这么写的),WireGuard 入口的规则已经由 assertWGRouted 看过。
+			if len(rule.Inbound) == 1 && wgServers[rule.Inbound[0]] {
+				continue
+			}
+			if len(rule.SourceIPCIDR) > 0 || len(rule.IPCIDR) > 0 {
+				return fmt.Errorf("%w:按地址匹配的规则只能用在 WireGuard 入口上", ErrChainNotRouted)
+			}
 			switch {
 			case rule.Action != "":
 				if rule.Action != RouteActionReject || rule.Outbound != "" || len(rule.AuthUser) > 0 {
@@ -801,6 +936,19 @@ func AssertChainRouted(cfg Config) error {
 		}
 		delete(chainOuts, want)
 		delete(routed, in.Tag)
+	}
+
+	for _, ep := range cfg.Endpoints {
+		if !ep.IsServer() {
+			continue
+		}
+		// 固定链式的 WireGuard 入口:chain-out-<tag> 必须真的被它的 peer 用到。
+		if want := ChainTagFor(ep.Tag); chainOuts[want] {
+			if !wgUsed[want] {
+				return fmt.Errorf("%w:WireGuard 入口 %q 有链式出站 %q,但没有 peer 走它", ErrChainNotRouted, ep.Tag, want)
+			}
+			delete(chainOuts, want)
+		}
 	}
 
 	// 剩下的链式出站没有任何入站认领 —— 它不会被使用,而配置里看起来
@@ -1108,6 +1256,16 @@ func realityTLS(params InboundParams) *InboundTLS {
 // 流量倍率不是 1× 的入口(SeparateCounter)写成「用户代码@入站 id」:计数器按入口分开,同步时拆回用户代码、
 // 按这个入口的倍率折算。不计流量优先 —— 没有名字就没有计数器,倍率无从谈起。
 func (p InboundParams) userName(u User) string {
+	if p.Protocol == ProtocolWireGuard {
+		// WireGuard 的名字写在逐 peer 出站的 tag 上,同一个人在同一台机器的两个 WireGuard 入口里必须是两个 tag,
+		// 所以永远带入口 id(倍率 1× 时也一样,同步照样拆得回来)。不计流量时名字仍要有 —— 分流靠它 ——
+		// 只是带上只用于路由的前缀、不进统计白名单。
+		name := billing.EntryCounterName(u.Code, p.ID)
+		if p.Unmetered || u.Code == WGProbeCode {
+			return billing.RouteOnlyPrefix + name
+		}
+		return name
+	}
 	if p.Unmetered {
 		return ""
 	}
@@ -1206,6 +1364,9 @@ func validateParams(params NodeParams, inbounds []InboundParams) error {
 	if err := ValidatePort(params.APIPort, "V2Ray API"); err != nil {
 		return err
 	}
+	if err := validateWGMemory(params, inbounds); err != nil {
+		return err
+	}
 
 	seenTag := make(map[string]bool, len(inbounds))
 	seenPort := make(map[int]string, len(inbounds))
@@ -1264,6 +1425,10 @@ func validateInbound(in InboundParams) error {
 		}
 	case ProtocolAnyTLS:
 		if err := validateAnyTLSParams(in); err != nil {
+			return err
+		}
+	case ProtocolWireGuard:
+		if err := validateWGParams(in); err != nil {
 			return err
 		}
 	default:

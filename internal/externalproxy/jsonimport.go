@@ -91,14 +91,16 @@ func ParseOutboundsJSON(raw []byte) ([]JSONCandidate, error) {
 	case '{':
 		var obj struct {
 			Outbounds []json.RawMessage `json:"outbounds"`
+			// Endpoints 是 sing-box 1.11 起 WireGuard 所在的位置。
+			Endpoints []json.RawMessage `json:"endpoints"`
 		}
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return nil, fmt.Errorf("不是合法的 JSON 对象: %w", err)
 		}
-		if obj.Outbounds == nil {
-			return nil, errors.New("对象里没有 outbounds 字段(只收出站数组,或带 outbounds 的对象)")
+		if obj.Outbounds == nil && obj.Endpoints == nil {
+			return nil, errors.New("对象里没有 outbounds 字段(只收出站数组,或带 outbounds / endpoints 的对象)")
 		}
-		list = obj.Outbounds
+		list = append(obj.Outbounds, obj.Endpoints...)
 	default:
 		return nil, errors.New("只收 JSON:出站数组,或带 outbounds 字段的对象")
 	}
@@ -207,6 +209,14 @@ func parseOutbound(index int, raw json.RawMessage) JSONCandidate {
 		c.Protocol = ProtocolTUIC
 		c.Params = Params{UUID: o.UUID, Password: o.Password,
 			CongestionControl: o.CongestionControl, UDPRelayMode: o.UDPRelayMode}
+	case "wireguard":
+		c.Protocol = ProtocolWireGuard
+		server, port, params, err := parseSBWireGuard(raw)
+		if err != nil {
+			c.Reason = err.Error()
+			return c
+		}
+		o.Server, o.ServerPort, c.Params = server, port, params
 	case "socks":
 		if v := strings.TrimSpace(o.Version); v != "" && v != "5" {
 			c.Reason = "只支持 SOCKS5,这一项是 SOCKS" + v
@@ -357,7 +367,7 @@ func (s *Store) PreviewJSON(ctx context.Context, raw []byte) ([]JSONImportRow, e
 		case c.Reason != "":
 			row.Action = ImportInvalid
 		default:
-			key := ProxyIdentity(c.Protocol, c.Server, c.Port, c.Params.Username)
+			key := ProxyIdentity(c.Protocol, c.Server, c.Port, c.Params.identityUser(c.Protocol))
 			name := c.importName()
 			if seenIdentity[key] || seenName[name] {
 				row.Action, row.Reason = ImportDuplicate, "同一份内容里已经有一条一样的(地址端口相同或名字相同)"
@@ -613,7 +623,7 @@ func (s *Store) ReplaceDefinition(ctx context.Context, id int64, protocol Protoc
 		       identity_key = ?, updated_at = ?
 		 WHERE id = ? AND deleted_at IS NULL`,
 		string(protocol), normalized, port, paramsEnc, rawURIEnc,
-		ProxyIdentity(protocol, normalized, port, params.Username), time.Now().UTC().Format(time.RFC3339), id); err != nil {
+		ProxyIdentity(protocol, normalized, port, params.identityUser(protocol)), time.Now().UTC().Format(time.RFC3339), id); err != nil {
 		if database.IsUniqueViolation(err) {
 			return nil, ErrNameConflict
 		}
