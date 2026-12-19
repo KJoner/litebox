@@ -33,7 +33,7 @@ V18 把管理后台与用户门户的**视觉层**换成 iOS 风格(纯白圆角
 浅 / 深两套主题),布局、路由、接口与文案一个字没动。
 **自建节点的落地协议到 V13 才第一次变长** —— 在此之前 V4~V12 一个字没加。
 现在是 VLESS + REALITY、Shadowsocks(2022 与 V22.8 起的传统 AEAD)、Mieru、Snell,
-VNext 加的 Trojan + REALITY,以及 v24 加的 AnyTLS(REALITY / 正式证书 / 自签证书三种 TLS)六种:那是我们自己要运维的东西,与登记别人配好的线路是两件事
+VNext 加的 Trojan + REALITY、v24 加的 AnyTLS(REALITY / 正式证书 / 自签证书三种 TLS),以及 v25 加的 WireGuard 七种:那是我们自己要运维的东西,与登记别人配好的线路是两件事
 (外部导入已支持的协议不等于自建安装已支持,见「能力矩阵」)。
 
 ## 架构约束
@@ -114,8 +114,8 @@ VNext 加的 Trojan + REALITY,以及 v24 加的 AnyTLS(REALITY / 正式证书 / 
 * **REALITY 握手目标必须经过实测校验**:TLS 1.3 + X25519 + 每个 TLS 记录 ≤ 8192 字节。
   检测必须通过 SSH 在节点本机执行(CDN 按地域下发不同证书链)。
 
-* **节点 sing-box 构建标签固定为** `with_utls,with_v2ray_api,badlinkname,tfogo_checklinkname0`,
-  不使用上游默认标签。版本固定,禁止使用 `latest`。
+* **节点 sing-box 构建标签固定为** `with_utls,with_v2ray_api,with_wireguard,with_gvisor,badlinkname,tfogo_checklinkname0`
+  (后两个 with_ 是 v25 加的,为 WireGuard),不使用上游默认标签。版本固定,禁止使用 `latest`。
 
 * **SSH 连接必须按节点复用长连接**,不得每次同步重新建连(建连约 1.3s,单次调用约 157ms)。
 
@@ -4184,6 +4184,108 @@ TCP 三次握手在宿主机上就完成了,上游那条连接要到第一个请
 * SQLite 的 0063 重建 `node_inbounds`(第一行 `-- litebox:foreign-keys-off`:`inbound_egresses` 挂着 ON DELETE CASCADE,
   外键开着时 DROP TABLE 会把出口列表级联删光);PG 只换约束、加列。`anytls_upgrade_test.go` 钉着出口行一条不少。
 
+## WireGuard 约束(v25)
+
+迁移 0064。WireGuard 是 `node_inbounds` 的一种 protocol(`WIREGUARD`),跑在同一个 sing-box 里:顶层 `endpoints` 里的
+一个原生端点,`system: false`(用户态 gVisor 网络栈),**不建 TUN、不要额外权限、不改路由、不多一个进程**。
+没有 WireGuard 入口也没有 WireGuard 出口的机器,配置逐字节不变。
+
+* **构建标签要 `with_wireguard` 与 `with_gvisor` 两个**:只带前一个编得出来,启动时才报
+  「gVisor is not included in this build」。**不另外维护一支核心** —— 一台机器只装一支 sing-box(架构约束),
+  而编进去不启用的代价实测只有二进制变大(amd64 37.5 → 42.4 MB、arm64 34.9 → 39.6 MB)与约 3 MB 的文件页 RSS
+  (可回收),匿名内存一样(5.9 / 6.0 MB);没有配置端点时不创建任何设备、队列与协程;
+
+* **同一个版本号的二进制可能认得、也可能认不得 WireGuard**,所以「能不能建」除了版本还看 `nodes.singbox_build_tags`
+  (`node.ProtocolSupported`)。升级面板那一刻每台机器上跑的仍是旧的那一份,要在 sing-box 卡片上「重新安装」。
+  经转发拨测时,中转机的二进制不带标签就记 SKIPPED,不判失败;
+
+* **内存门槛 128 MiB 只有 `nodemem.WireGuardInboundMinMB` 一处**,判据是有效的**物理内存总上限**
+  (`nodemem.Parse`:KVM 看 `/proc/iomem`,容器看 cgroup v1 / v2,OpenVZ 看 `user_beancounters`,取最小;不含 Swap、
+  不看此刻空闲多少),存 `nodes.mem_limit_mb`。**不用 `mem_total_mb`**:MemTotal 已经扣掉内核占的那一块
+  (一台 128 MiB 的 KVM 读出来只有 100~118),而那一列还进配置哈希,改它的含义会让存量节点凭空「待部署」。
+  **商家标「128MB」的 LXC 常常给的是 128,000,000 字节 = 122 MiB,按门槛就是不够** —— 理由里写出实际数字;
+
+* **只拦 WireGuard 入站,而且是摘掉它自己,不是整份配置失败**(`Inbound.BlockedReason`,渲染时跳过)。别的入口照常下发。
+  没探测过(0)时允许保存,下发、启动、巡检、安装各现读一次;跨过门槛(降配、容器限额改小,或者反过来)由
+  `Service.saveMemLimit` 记一条下发意图。编辑时只拦「让它开始跑」的那种改动 —— 改名、停用都要能做。
+  Agent 每次上报都带着有效上限(`agentproto.Report.MemLimitMB`,与 SSH 那一路同一份算法),一分钟内就知道降配;
+  前端的置灰与原因取 `available_protocols[].blocked`(`node.ProtocolBlock`),不自己判;
+
+* **有 WireGuard 端点的机器(入口或出站都算)必须写 `experimental.debug.memory_limit`**(`singbox.WGTuneFor`,按有效内存分档)。
+  没有它,Go 的 GC 等堆翻倍才回收,流量一跑起来就把内存顶满,之后 UDP 与统计接口停住 —— 进程没死、服务 active、端口在听。
+  只拿 WireGuard 当出口的 64 / 128 MiB 机器同样如此(实测),所以**出站没有内存门槛,但有这个上限**。
+  它是 Go 堆的软上限(sing-box 按值 / 1.5 设),不是硬限制。小于 256 MiB 时 `workers: 1`。
+  这两项**不给管理员填**,从内存算出来的数没有人比它更清楚;
+
+* **构建时有两处收紧缓冲,用 `go build -overlay` 加进去,源码目录始终是上游标签的原样检出**(`scripts/singbox-overlay/`):
+  ① `transport/wireguard`:每条 TCP 连接在 gVisor 里的【初始】缓冲从 1 MiB 降到 128 / 256 KiB,上限不变,窗口照样涨
+  (60 / 150 ms 时延下单流吞吐与上游一致);② `route` 的 `ConnectionManager.NewConnection`:从 WireGuard 进来、而且进程的
+  Go 内存上限 ≤ 128 MiB(也就是有效内存不足 512 MiB 的机器)时,把拨向源站那条连接的内核接收缓冲收到约 0.5 MiB。
+  第二处管的是 Go 上限管不到的那一半:源站比加密快时数据停在内核里,每条连接默认最多 6 MiB,容器里没有别的东西拦它。
+  两处都没有配置项可用(上游写死)。128 MiB 的容器上**缺第一处时 60 条满速流就卡死、缺第二处时 48 条就被 OOM 杀掉**,两处都有时 100 条仍能跑完。
+  上游改了被插入的那一行时构建脚本**直接报错停下**,不得改成「找不到就跳过」:少了它的二进制版本号与标签都一样。
+  两个文件的哈希记在 `build-metadata.json` 的 `overlay_sha256`,改了它们一键脚本会重建。升级 sing-box 版本时先核对这两处;
+
+* **容量看的是「同时跑满的连接数」,不是 peer 个数,所以不限 peer**。空闲 peer 每个约 0.1 MB。压测(1 核,最终二进制,内核缓冲取默认值):
+  128 MiB 下行合计约 110 Mbps、100 条满速流是极限(内存到顶但不死);256 MiB 160 条流时峰值 181 MiB;上行 480~700 Mbps,
+  UDP 200 Mbps 无丢包。128 MiB 的门槛因此成立,但只够少数几个人日常用 —— 不足 256 MiB 的机器在入口表单上写明这一点;
+
+* 上游自带的 `oom-killer` 服务**没有采用**:它按进程 RSS 判,看不到内核里那一半;触发时重置的是整台机器的全部连接
+  (别的协议一起断),压测里也没能让卡住的 128 MiB 机器恢复吞吐;
+
+* **⚠️ 经 WireGuard 入口访问节点回环必须拒绝**(`wgBlockedDestinations`)。sing-box 把发往端点自己隧道地址的连接改写成
+  127.0.0.1(上游为了能访问本机服务),而节点回环上有**没有认证的 V2Ray API** 与 Mieru 出口的 socks。
+  不拦的话任何一个用户都能经隧道读到全部用户的流量计数、借道别的入口 —— 实测不加这条规则时连得上;
+
+* **端点不设 `metadata.User`,所以 `user>>>` 计数器与 `auth_user` 在 WireGuard 上都不起作用。** 分用户统计与分流改用
+  「每个 peer 一条 `source_ip_cidr` 规则 + 一个自己的出站」:出站 tag 是 `wg:` + 计数器名,进 `stats.outbounds`,
+  读 `outbound>>>wg:…`(`WGUserOf` 还原,`v2rayapi` 的 pattern 同时带 `user>>>` 与 `outbound>>>wg:`)。
+  源地址可信:WireGuard 按 AllowedIPs 丢掉别的源地址。直连是每人一个 `direct`,链式 / 外部出口是每人一个只有一个成员的
+  `selector`。名字**永远带入口 id**(`user_000001@5`),同步时拆回用户代码,倍率、额度、停用、到期因此与别的协议走同一条路;
+  倍率怎么改都不进配置;最后一条规则是拒绝,没匹配上的源地址不会回落到直连。`assertWGRouted` 双向断言;
+
+* **peer 的密钥、预共享密钥与隧道地址都是算出来的,不入库**(`WGPeerFor`:HMAC(用户 UUID, 入口 id),
+  多出口时先按出口派生 UUID)。重置 UUID 连带换掉他全部 WireGuard 密钥(`ProtocolsUsingCredential` 已经覆盖)。
+  隧道地址 = 10.64.0.0/10 里「1 位种类 + 7 位出口槽位 + 14 位编号」,没有分配表也就没有分配冲突;
+  出口槽位 `inbound_egresses.wg_slot` 一经分配不变(改名、重排、换目标都不动),否则用户手上的配置会对到别的出口去;
+
+* **服务端私钥加密存、从不出接口**;换它走 `POST /api/inbounds/{id}/rotate-wg-key`(立刻标脏下发,所有人要重新拉)。
+  订阅、`.conf`、链式都只用 `deployed_wg_*`(由部署成功写入),与 `deployed_protocol` 同一条道理;
+  `wg_dns` / `wg_ipv6` 只写进客户端配置,不进节点配置、不置 NeedsDeploy;
+
+* **每个入口固定带一个拨测专用 peer(`probe_000000`)**,密钥由入口私钥派生。拿真实用户的 peer 去拨测会把他此刻的
+  连接顶掉(WireGuard 按密钥认设备);临时加一个 peer 又要重启两次。它不计流量、不进订阅、配置比对里不显示。
+  探测配置只有端点时 sing-box 会自己补一个 direct 当默认出站,所以 `route.final` 必须写成那个端点;
+
+* **一条线路同一时间只能在一台设备上用**(`WGSingleDeviceNote`),这是协议本身的事,每一处给用户看的地方都要写。
+  所以内置的 sing-box / Clash 配置只把它放进手动选择、**不进 url-test**(每次测速都会抢一次),保活也只写在 `.conf` 里。
+  用户只有 WireGuard 线路时自动测速那一组整个不出现(空的 urltest 会让客户端拒绝启动);
+
+* **订阅里它在 sing-box 的 `endpoints` 与 mihomo 的 proxies,不在 base64 / URI**(没有通用分享链接)。
+  官方客户端用标准 `.conf`:`GET /sub/{token}/wireguard/{key}`,`key` = `s<入口 id>`(或 `r<转发 id>`)+ `a<地址条目 id>` + `e<出口 id>`,
+  条目 id 稳定,链接就稳定。文件名(= 隧道名)限 15 个 ASCII 字符,超了手机客户端导不进去。
+  **`.conf` 不会自己更新**:地址、密钥变了要重新下载;
+
+* **模板里要不要 WireGuard 由 `$(singbox_endpoints)` 这一个占位符决定**:没写它的模板里,WireGuard 的 tag 也不会出现在
+  `$(singbox_all_tags)` 这些列表里 —— tag 进了分组而端点不在,客户端起不来。没有 WireGuard 的用户它展开成空,
+  `"endpoints": [$(singbox_endpoints)]` 仍是合法 JSON;
+
+* **客户端配置里的 DNS 走隧道**(默认 1.1.1.1 / 8.8.8.8,UDP),从那个入口的出口出去:出口不转发 UDP
+  (不少 SOCKS5)时域名解析不了,表现是「连上了但什么网页都打不开」。`wg_ipv6` 关着时只接管 IPv4,
+  用户本地的 IPv6 流量不经过隧道 —— 表单上写明;
+
+* **它是 UDP**:端口监听查的是 UDP;能被 realm 转发、不能经 nginx(保存转发、设下一跳、以及把已有 nginx 转发指着的
+  入口改成 WireGuard 三处都拦,`Protocol.Caps().UDPOnly`);入口连通性(TCP 建连)、Boce、互测的候选里没有它;
+
+* **外部 WireGuard**:收 `.conf`(`externalproxy.ParseInput`)与 sing-box JSON(outbounds 旧写法与 endpoints 两种),
+  只能当出口、不进订阅(同一把密钥发给几个人会互相顶掉)。**一台机器上同一条外部 WireGuard 只建一个端点**
+  (`ChainOutbound.ShareKey`),被几个入口引用也一样 —— 建两个就是同一把密钥的两台设备互相顶;`assertWGKeysUnique` 兜底。
+  连通性检查不适用(不回应没有认证的包),接口直接说明;
+
+* **「内存跨过门槛」的三条路都在真实 OpenRC 节点(容器)上走过**:运行中把限额从 128 调到 100 MiB,约 15 秒后巡检发现、
+  自动重新下发不含 WireGuard 的配置,同机 Shadowsocks 照常;调回 128 MiB 后自动恢复;停着的时候降配再点「启动」,
+  先重新下发不含它的配置再启动,并把原因写在结果里。
+
 ## 工程约束
 
 * 不假设 VLESS 用户可动态热更新,用户变化必须通过配置生成和安全重启生效;
@@ -5197,5 +5299,20 @@ v24 协议扩展与多出口通用化(分支 feat/protocol-expansion,需求是�
   落地换证书后发起方等退避、切模式清掉握手目标、证书栏混进私钥明文落库、小写协议名落回 REALITY、重新生成时
   藏起来的证书仍被发出),各有单元 / 前端测试;发起方的 sing-box 低于 1.13 时连 AnyTLS 证书落地会在 check 那一步失败
   并回滚(响亮,没有预先拦截)
+
+v25 WireGuard 接入(分支 feat/wireguard,需求是用户粘贴的《LiteBox WireGuard 协议接入改造》S1–S5,约束见上面「WireGuard 约束(v25)」):
+
+* S1 核心与内存基准 —— 已完成(构建标签加两个、`scripts/singbox-overlay/` 两处、`internal/nodemem`、一键脚本在标签或 overlay 变了时重建)。
+  编进去不启用:空闲匿名内存不变(5.9~6.0 MB),RSS 多约 3 MB,吞吐与 CPU 没有差别,二进制 +13%
+* S2–S4 入站、出站、统计、订阅、多出口、链式、内存门槛 —— 已完成(迁移 0064 双库)
+* S5 测试 —— Go 全部测试在 SQLite 与 PG 17 上通过,Playwright 功能 192 个、截图基线 53 张,gitleaks 干净;
+  真机(djj-ph aarch64 / 512 MiB、shlii-NY x86_64 / 122 MiB,都是 Alpine / OpenRC / NAT):从 v24 的测试库升级后两台仍「已同步」;
+  入站、多出口、SS → WireGuard 链式、外部 WireGuard 当出口(两个入口共用一个端点)、realm 转发的出口 IP、TCP、UDP 都对;
+  分用户入账、超额、到期、换 UUID 都生效;122 MiB 那台建 WireGuard 入站被拒并写出数字,当 WireGuard 出站时 RSS 峰 29.8 MB;
+  mihomo 1.19.35 与 Linux 内核 WireGuard 真连过。容器节点上降配、恢复、停机后降配再启动、Agent 上报四条路都走过。
+  128 MiB 单核容器长稳 76 分钟 27 轮(下行 / 上行 / UDP / 混合 / 短连接 / 空闲):OOM 0、没有重启、空闲匿名内存一直在 26~30 MB;
+  最终二进制的矩阵里 128 / 256 MiB 全部场景正常,20 人 × 3 条满速流在 128 MiB 上下行 106 Mbps、cgroup 峰 120 MB
+* 顺带量到:64 MiB 的机器在默认内核缓冲(6 MiB)下跑数 Gbps 的代理流会停住,**原来的核心也一样**,与 WireGuard 无关,没有改
+* **没做 / 没验证**:官方手机与桌面客户端、Surge、小火箭;真 KVM 128 MiB 与 OpenVZ(判据只有脚本测试);同一用户多台设备(多 peer)
 
 未完成当前阶段前,不要提前开发后续阶段的功能。
