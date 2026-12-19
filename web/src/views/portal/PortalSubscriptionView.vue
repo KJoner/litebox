@@ -94,6 +94,9 @@ const profiles = computed(() =>
   (data.value?.available ? (data.value.profiles ?? []) : []).filter((p) => p.available),
 )
 
+/** 每条 WireGuard 线路一份标准配置文件(v25)。一条都没有时整块不出现。 */
+const wireguard = computed(() => (data.value?.available ? (data.value.wireguard ?? []) : []))
+
 function regenerate() {
   lbDangerConfirm({
     title: '重新生成订阅地址?',
@@ -226,6 +229,34 @@ function regenerate() {
 
             <!-- 列表已按 available 过滤,这里出现的都是能用的。 -->
             <LbCopyField :value="p.url" middle-ellipsis button-text="复制" />
+          </div>
+        </div>
+      </section>
+
+      <!-- WireGuard:官方客户端不认订阅,只认一份份的 .conf,所以一条线路一个下载按钮。 -->
+      <section v-if="wireguard.length" class="ps__card" data-testid="portal-wireguard">
+        <div class="ps__card-head">
+          <span>WireGuard 配置文件</span>
+          <span class="ps__card-note">给 WireGuard 官方客户端用,每条线路一份</span>
+        </div>
+        <div class="ps__card-body">
+          <div class="ps__note ps__note--warn">
+            <strong>一份配置同一时间只能在一台设备上用。</strong>两台设备导入同一份,会互相把对方顶下线。
+            要同时用几台设备,就给每台选不同的线路,或者在别的设备上用上面的节点订阅。
+          </div>
+          <div v-for="w in wireguard" :key="w.url" class="ps__fmt">
+            <div class="ps__fmt-head">
+              <span class="ps__fmt-name">{{ w.name }}</span>
+              <span class="ps__fmt-apps lb-tabular">{{ w.filename }}</span>
+            </div>
+            <div class="ps__wg-row">
+              <LbCopyField :value="w.url" middle-ellipsis button-text="复制地址" class="ps__wg-url" />
+              <a-button :href="w.url" :download="w.filename">下载</a-button>
+            </div>
+          </div>
+          <div class="ps__note">
+            下载后在 WireGuard 客户端里「从文件导入」。线路的地址或密钥变了之后要重新下载一次 ——
+            配置文件不会自己更新,这一点和订阅不一样。
           </div>
         </div>
       </section>
@@ -387,6 +418,17 @@ function regenerate() {
 .ps__fmt-apps {
   font-size: var(--fs-xs);
   color: var(--text3);
+}
+
+.ps__wg-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ps__wg-url {
+  flex: 1;
+  min-width: 0;
 }
 
 .ps__fmt-hint {

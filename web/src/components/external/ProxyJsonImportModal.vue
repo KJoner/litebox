@@ -193,7 +193,7 @@ const nodeOptions = computed(() =>
     @ok="commit"
   >
     <p class="pji__hint">
-      粘贴一个 outbounds 数组,或带 outbounds 字段的整份配置。支持 shadowsocks / vmess / vless / trojan / hysteria2 / tuic / socks(v5)。
+      粘贴一个 outbounds 数组,或带 outbounds 字段的整份配置。支持 shadowsocks / vmess / vless / trojan / hysteria2 / tuic / anytls / socks(v5) / wireguard(outbounds 与 endpoints 两种写法)。
       direct 不建外部代理,只在关联入口时变成一个直连出口。按「协议 + 地址 + 端口」或同名匹配已有的手工条目:
       匹配到就原地更新地址与认证(id 不变,已经发给用户的多出口节点凭据不变)。
       从 JSON 导入的非 Shadowsocks 线路没有分享链接,只能当出口,默认不进订阅。

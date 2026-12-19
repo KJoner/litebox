@@ -842,6 +842,15 @@ const adjustColumns = [
                 />
                 <!-- 技术串中段省略:7f3a…c91d 还能人工比对,7f3a2b1c… 不能。 -->
                 <LbCopyField :value="user.uuid ?? ''" label="UUID" middle-ellipsis />
+                <!-- WireGuard 没有分享链接,官方客户端也不认订阅:给不会用门户的人发配置时从这里拿。 -->
+                <LbCopyField
+                  v-for="w in user.wireguard ?? []"
+                  :key="w.url"
+                  :value="w.url"
+                  :label="`WireGuard 配置 · ${w.name}`"
+                  caution="一份只能一台设备用"
+                  middle-ellipsis
+                />
                 <div class="ud__facts">
                   <div>
                     <span>订阅拉取</span>

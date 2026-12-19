@@ -430,6 +430,8 @@ export interface ProxyUser {
   uuid?: string
   sub_token?: string
   subscription_url?: string
+  /** 每条 WireGuard 线路的 .conf 下载地址(v25),与门户上给他看的是同一份 */
+  wireguard?: PortalWireGuardConf[]
 }
 
 export type NodeStatus = 'PENDING' | 'ONLINE' | 'OFFLINE' | 'DISABLED' | 'DEPLOY_FAILED'
@@ -450,7 +452,7 @@ export type NodeBillingMode = 'EGRESS' | 'BOTH'
  * SHADOWSOCKS 用 2022 系列的加密方法与两级 PSK,不用 REALITY。
  * 一个节点只跑一种 —— 表单按它决定显示哪一组字段。
  */
-export type NodeProtocol = 'VLESS_REALITY' | 'SHADOWSOCKS' | 'SNELL' | 'TROJAN' | 'ANYTLS'
+export type NodeProtocol = 'VLESS_REALITY' | 'SHADOWSOCKS' | 'SNELL' | 'TROJAN' | 'ANYTLS' | 'WIREGUARD'
 
 /**
  * AnyTLS 入口的 TLS 模式(v24)。REALITY 与 VLESS 同一套握手目标与密钥对;CERT 是正式证书(客户端按 CA 校验);
@@ -488,6 +490,7 @@ export const PROTOCOL_LABEL: Record<NodeProtocol, string> = {
   SNELL: 'Snell',
   TROJAN: 'Trojan + REALITY',
   ANYTLS: 'AnyTLS',
+  WIREGUARD: 'WireGuard',
 }
 
 /**
@@ -516,6 +519,8 @@ export interface ProtocolOption {
   reality?: boolean
   /** 用户凭据取自哪一份:UUID / SS_KEY / SNELL_KEY */
   credential?: string
+  /** 非空表示这台机器现在建不了这种入口,内容就是原因(目前只有 WireGuard 会给:内存低于门槛,或 sing-box 没编进它) */
+  blocked?: string
 }
 
 /**
@@ -557,6 +562,17 @@ export function usesReality(p: NodeProtocol | string | null | undefined): boolea
 export function usesRealityWith(p: NodeProtocol | string | null | undefined, tlsMode?: string | null): boolean {
   if (p === 'ANYTLS') return !tlsMode || tlsMode === 'REALITY'
   return usesReality(p)
+}
+
+/** 外部 WireGuard 为什么没有连通性检查。 */
+export const UNCHECKABLE_NOTE = 'WireGuard 走 UDP,而且不回应没有认证的包,从面板测不出通不通;设成某个入口的出口后,下发时的拨测会真正走一遍'
+
+/** 有效内存上限取自哪里(nodes.mem_limit_source)。文案与后端 nodemem.Limit.SourceLabel 一致。 */
+export const MEM_LIMIT_SOURCE_LABEL: Record<string, string> = {
+  PHYSICAL: '物理内存',
+  CGROUP: 'cgroup 限制',
+  OPENVZ: 'OpenVZ 限制',
+  MEMINFO: '系统报告的内存',
 }
 
 /** Snell 版本的说明。只在这里写一遍。 */
@@ -608,6 +624,7 @@ export const PROTOCOL_SHORT: Record<NodeProtocol, string> = {
   SNELL: 'Snell',
   TROJAN: 'Trojan',
   ANYTLS: 'AnyTLS',
+  WIREGUARD: 'WG',
 }
 
 /**
@@ -918,6 +935,15 @@ export interface NodeInbound {
   /** 当前证书的 SHA-256 指纹(小写十六进制)与到期时间(RFC3339);没有证书时为空串 */
   tls_cert_fingerprint?: string
   tls_cert_not_after?: string
+  /** WireGuard 的服务端公钥与参数(v25);别的协议为空。私钥从不下发。wg_mtu 为 0 表示自动(1408)。 */
+  wg_public_key?: string
+  wg_psk?: boolean
+  wg_mtu?: number
+  wg_dns?: string
+  wg_ipv6?: boolean
+  deployed_wg_public_key?: string
+  /** 非空表示这个入口现在不会被下发到节点上(有效内存低于 WireGuard 入站的门槛);机器上别的入口不受影响。 */
+  blocked_reason?: string
   chain_target_kind: ChainTargetKind
   chain_target_inbound_id: number
   chain_target_external_id: number
@@ -983,6 +1009,11 @@ export interface NodeInboundInput {
   tls_cert_pem?: string
   tls_key_pem?: string
   tls_regenerate?: boolean
+  /** 以下四项只在 WIREGUARD 下提交(v25);不带时新增取默认、编辑保持原值。服务端密钥对由面板生成。 */
+  wg_psk?: boolean
+  wg_mtu?: number
+  wg_dns?: string
+  wg_ipv6?: boolean
   access_tier_id?: number
   sort_order?: number
   subscription_enabled?: boolean
@@ -1096,6 +1127,12 @@ export interface Node {
    * 所以第一次探测之后节点可能会变成「待部署」—— 那正是这一项要生效。
    */
   mem_total_mb: number
+  /**
+   * 有效的物理内存上限(v25):物理内存与各级 cgroup / 容器限制里最小的那个,不含 Swap;0 = 还没探测过。
+   * WireGuard 入站的门槛按它判,与上面那个数不是同一回事(KVM 上 MemTotal 已经扣掉内核占的那一块)。
+   */
+  mem_limit_mb?: number
+  mem_limit_source?: string
   role: NodeRole
   status: NodeStatus
   last_heartbeat_at: string | null
@@ -3391,6 +3428,16 @@ export interface PortalSubscription {
    * 不显示灰掉的按钮,也不显示「暂未配置」:用户对此做不了任何事。
    */
   profiles: PortalProfileLink[]
+  /** 每条 WireGuard 线路的标准配置文件下载地址(v25);没有时为空数组,整块不出现。 */
+  wireguard?: PortalWireGuardConf[]
+  /** 「一条线路同一时间只能在一台设备上用」那句说明,文案由后端给 */
+  wireguard_note?: string
+}
+
+export interface PortalWireGuardConf {
+  name: string
+  filename: string
+  url: string
 }
 
 /**
@@ -3650,6 +3697,7 @@ export type ExternalProtocol =
   | 'TUIC'
   | 'ANYTLS'
   | 'SOCKS'
+  | 'WIREGUARD'
   | 'UNKNOWN'
 
 /** 给人看的协议名。程序内一律用常量判断,不要拿它做判断 —— 展示名以后会改。 */
@@ -3661,6 +3709,7 @@ export const EXTERNAL_PROTOCOL_LABEL: Record<ExternalProtocol, string> = {
   HYSTERIA2: 'Hysteria2',
   TUIC: 'TUIC',
   ANYTLS: 'AnyTLS',
+  WIREGUARD: 'WireGuard',
   SOCKS: 'SOCKS5',
   UNKNOWN: '未知协议',
 }
@@ -3729,6 +3778,10 @@ export interface ExternalProxy {
   dialable_reason: string
   /** 能不能用 nginx 透传到它。QUIC 系是纯 UDP,而 stream 这边只搬 TCP 字节 */
   relayable: boolean
+  /** 为假表示这种协议只能当出口、永远不进订阅(SOCKS5、WireGuard) */
+  subscribable?: boolean
+  /** 为假表示连通性检查对它没有意义(WireGuard 走 UDP、不回应没有认证的包) */
+  checkable?: boolean
   /** 允许把它当出口 / 落地的机器(v23.5),空 = 不限。只在某台主机内网才连得上的 SOCKS5 用它。 */
   node_scope: number[]
   /** 有没有原始分享链接。没有的非 SS 线路(从 sing-box 出站 JSON 导入的)只能当出口,不能进订阅。 */
@@ -4390,6 +4443,9 @@ export const api = {
     request<InboundEgressesView>(`/api/inbounds/${id}/egresses`, { method: 'PUT', body }),
   rotateInboundPSK: (id: number) =>
     request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-psk`, { method: 'POST' }),
+  /** 换掉 WireGuard 入口的服务端密钥对,并立刻排队下发:旧配置全部作废,所有人要重新拉一次。 */
+  rotateInboundWGKey: (id: number) =>
+    request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-wg-key`, { method: 'POST' }),
   deleteInbound: (id: number) =>
     request<{ deleted: boolean; needs_deploy: boolean }>(`/api/inbounds/${id}`, {
       method: 'DELETE',
@@ -4841,6 +4897,7 @@ export const api = {
       dialable_by_node: boolean
       dialable_reason: string
       relayable: boolean
+      subscribable?: boolean
       display_name: string
       server: string
       port: number

@@ -1576,6 +1576,7 @@ onMounted(async () => {
         <div class="nr__sb-sub">
           <div>去向:{{ destinationText(row) }}</div>
           <div>{{ rowTier(row) }} · {{ rowSubText(row) }}</div>
+          <div v-if="row.kind === 'singbox' && row.inbound.blocked_reason" class="nr__warn">不会下发:{{ row.inbound.blocked_reason }}</div>
         </div>
         <template #foot>
           <template v-if="row.kind === 'singbox'">
@@ -1682,8 +1683,13 @@ onMounted(async () => {
         <template #default="{ record }">
           <LbStatusTag :meta="enabledMeta[rowEnabled(record) ? 'on' : 'off']" />
           <div class="nr__sub">{{ rowSubText(record) }}</div>
+          <!-- 内存低于门槛的 WireGuard 入口:启用着,但渲染时整个跳过(v25)。不写出来的话,
+               管理员会一直点「下发」,而它永远停在「还没上过节点」。 -->
+          <div v-if="record.kind === 'singbox' && record.inbound.blocked_reason" class="nr__warn" :title="record.inbound.blocked_reason">
+            内存不足,不会下发
+          </div>
           <div
-            v-if="record.kind === 'singbox' && !record.inbound.deployed_protocol"
+            v-else-if="record.kind === 'singbox' && !record.inbound.deployed_protocol"
             class="nr__warn"
           >
             还没上过节点

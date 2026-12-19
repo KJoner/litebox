@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
   api,
+  UNCHECKABLE_NOTE,
   ApiError,
   PROTOCOL_LABEL,
   type AccessTier,
@@ -1128,6 +1129,11 @@ const columns = [
                 </span>
                 <LbStatusTag :meta="rowProtocolMeta(record as Row)" />
                 <span class="iv__dim lb-mono">{{ rowSub(record as Row) }}</span>
+                <span
+                  v-if="(record as Row).kind === 'singbox' && (record as SingBoxRow).inbound.blocked_reason"
+                  class="lb-chip iv__blocked"
+                  :title="(record as SingBoxRow).inbound.blocked_reason"
+                >内存不足,不会下发</span>
               </div>
             </div>
           </div>
@@ -1195,7 +1201,13 @@ const columns = [
               </a-button>
               <template #overlay>
                 <a-menu>
-                  <a-menu-item @click="checkExternal((record as ExternalRow).proxy)">检查连通性</a-menu-item>
+                  <a-menu-item
+                    :disabled="(record as ExternalRow).proxy.checkable === false"
+                    :title="(record as ExternalRow).proxy.checkable === false ? UNCHECKABLE_NOTE : ''"
+                    @click="checkExternal((record as ExternalRow).proxy)"
+                  >
+                    检查连通性
+                  </a-menu-item>
                   <a-menu-item
                     :disabled="!(record as ExternalRow).proxy.dialable_by_node"
                     :title="(record as ExternalRow).proxy.dialable_by_node ? '' : (record as ExternalRow).proxy.dialable_reason"
@@ -1380,6 +1392,9 @@ const columns = [
 
 <style scoped>
 /* 颜色只用 tokens 里已有的值。 */
+.iv__blocked {
+  color: var(--bad);
+}
 .iv__pending {
   color: var(--warn);
 }

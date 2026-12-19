@@ -10,6 +10,7 @@ import {
   type ExternalProxy,
   type ProxySource,
   EXTERNAL_PROTOCOL_LABEL,
+  UNCHECKABLE_NOTE,
 } from '@/api/client'
 import ExternalProxyModal from '@/components/external/ExternalProxyModal.vue'
 import ProxyJsonImportModal from '@/components/external/ProxyJsonImportModal.vue'
@@ -325,7 +326,7 @@ async function showCredentials(p: ExternalProxy) {
     Modal.info({
       title: `${p.final_display_name} 的凭据`,
       width: 560,
-      content: `加密方法:${r.method}\n密码:${r.password}${r.plugin ? `\n插件:${r.plugin} ${r.plugin_opts}` : ''}${r.share_uri ? `\n\n原始链接:\n${r.share_uri}` : ''}\n\n这次查看已写入审计日志。`,
+      content: p.protocol === 'WIREGUARD' ? `${r.share_uri}\n这次查看已写入审计日志。` : `加密方法:${r.method}\n密码:${r.password}${r.plugin ? `\n插件:${r.plugin} ${r.plugin_opts}` : ''}${r.share_uri ? `\n\n原始链接:\n${r.share_uri}` : ''}\n\n这次查看已写入审计日志。`,
       okText: '关闭',
     })
   } catch (err) {
@@ -347,9 +348,9 @@ function sourceStatusTags(src: ProxySource): LbStatusMeta[] {
  * 走 QUIC 的那两种(Hysteria2 / TUIC)不能当自建入口的出口,也不能被 nginx 透传。
  * 界限不在协议身上,在我们这一侧 —— 说清楚是哪一侧,管理员才知道这不是他配错了。
  */
-/** 进不了订阅的线路:SOCKS5,以及没有分享链接的非 Shadowsocks 线路(后端同一判据 CheckSubscribable)。 */
+/** 进不了订阅的线路:SOCKS5 与 WireGuard,以及没有分享链接的非 Shadowsocks 线路(后端同一判据 CheckSubscribable)。 */
 function onlyEgress(p: ExternalProxy): boolean {
-  return p.protocol === 'SOCKS' || (p.protocol !== 'SHADOWSOCKS' && !p.has_share_link)
+  return p.subscribable === false || p.protocol === 'SOCKS' || (p.protocol !== 'SHADOWSOCKS' && !p.has_share_link)
 }
 
 function protocolLabel(p: ExternalProxy): string {
@@ -640,7 +641,7 @@ const columns = [
             <template #overlay>
               <a-menu>
                 <a-menu-item @click="openExpiryProxy(record)">续费 / 修改到期时间</a-menu-item>
-                <a-menu-item @click="checkReachable(record)">测试连通性</a-menu-item>
+                <a-menu-item :disabled="record.checkable === false" :title="record.checkable === false ? UNCHECKABLE_NOTE : ''" @click="checkReachable(record)">测试连通性</a-menu-item>
                 <a-menu-item @click="toggleEnabled(record)">
                   {{ record.status === 'ACTIVE' ? '停用' : '启用' }}
                 </a-menu-item>

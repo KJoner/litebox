@@ -25,7 +25,8 @@
 **节点与入口**
 - 加机器只需填地址与一次 root 口令(口令只用于装面板公钥,不落库);公网 IP 会变的机器填域名(动态 DNS)
 - 一台机器可以开多个入口,各自的协议、端口、访问等级与出口互不相干。自建协议:
-  **VLESS + REALITY**、**Trojan + REALITY**、**Shadowsocks**(2022 与传统 AEAD)、**Mieru**、**Snell**
+  **VLESS + REALITY**、**Trojan + REALITY**、**Shadowsocks**(2022 与传统 AEAD)、**AnyTLS**、**Mieru**、**Snell**、
+  **WireGuard**(用户态,不建网卡;入站要求有效内存 ≥ 128 MiB)
 - REALITY 的握手目标从节点本机实测挑选
 - 部署是一次事务:校验 → 备份 → 替换 → 重启 → 健康检查(含真实拨测),**不通过自动回滚**;
   配置没变时不重启
@@ -39,12 +40,12 @@
 - 三档访问等级决定谁能用哪些入口,也可以把单个入口直接授权给某个人、或设成「仅指定用户」
 
 **订阅**
-- 通用 base64、明文链接、sing-box 配置、Clash / mihomo 原生配置
+- 通用 base64、明文链接、sing-box 配置、Clash / mihomo 原生配置;WireGuard 线路另有标准 `.conf` 下载
 - Surge、Loon、Quantumult X、Stash(**实验性**:没有在真实客户端上验证过,支持不了的线路会跳过并写明原因)
 - **配置文件订阅**:把你自己调好的整份客户端配置放进面板,面板只替换里面的占位符
 - 一台机器可以有多个订阅地址(IPv4 / IPv6),每个入口按地址各配端口与名称
-- **外部代理**:机场订阅或朋友给的链接(Shadowsocks / VMess / VLESS / Trojan / Hysteria2 / TUIC)
-  合并进用户的同一条订阅
+- **外部代理**:机场订阅或朋友给的链接(Shadowsocks / VMess / VLESS / Trojan / Hysteria2 / TUIC / AnyTLS)
+  合并进用户的同一条订阅;SOCKS5 与 WireGuard 只能当出口
 
 **网络监测**
 - 入口连通性(主控 → 节点)、出站网络质量(节点本机测公共目标:ICMP、TCP、HTTP(S))、自建节点互测

@@ -140,6 +140,11 @@ const form = ref({
   tls_cert_pem: '',
   tls_key_pem: '',
   tls_regenerate: false,
+  // WireGuard 四项(v25)。服务端密钥对由面板生成;wg_mtu 为 0 = 自动。
+  wg_psk: true,
+  wg_mtu: 0,
+  wg_dns: '',
+  wg_ipv6: false,
   access_tier_id: 0,
   sort_order: 0,
   subscription_enabled: true,
@@ -206,6 +211,10 @@ watch(
           tls_cert_pem: '',
           tls_key_pem: '',
           tls_regenerate: false,
+          wg_psk: i.wg_psk ?? true,
+          wg_mtu: i.wg_mtu ?? 0,
+          wg_dns: i.wg_dns ?? '',
+          wg_ipv6: i.wg_ipv6 ?? false,
           access_tier_id: i.access_tier_id,
           sort_order: i.sort_order,
           subscription_enabled: i.subscription_enabled,
@@ -228,6 +237,10 @@ watch(
           tls_cert_pem: '',
           tls_key_pem: '',
           tls_regenerate: false,
+          wg_psk: true,
+          wg_mtu: 0,
+          wg_dns: '',
+          wg_ipv6: false,
           listen_port: 0,
           public_port: 0,
           ipv6_public_port: 0,
@@ -368,6 +381,51 @@ const snellUnavailable = computed(
 )
 
 /**
+ * 这台机器现在建不了的协议与原因(后端给,目前只有 WireGuard)。置灰的选项配着这一行原因一起出现:
+ * 内存低于门槛是这台机器永远做不到的事,不写出来管理员会以为面板没有这个功能。
+ * 已经是这种协议的入口照样能打开、能停用、能改名 —— 置灰只拦「换成它」。
+ */
+const blockedChoices = computed(() => protocolChoices.value.filter((p) => p.blocked && p.value !== props.inbound?.protocol))
+const isWG = computed(() => form.value.protocol === 'WIREGUARD')
+/**
+ * 刚过门槛的小内存机器:能开,但容量有限。数字来自压测(1 核、128 MiB,下行约 110 Mbps;同时跑满 100 条连接时内存用尽)。
+ * 限制的是「同时跑满的连接数」而不是用户数,所以面板不限 peer 个数,只在这里说清楚。
+ */
+const wgTightMemory = computed(() => isWG.value && !!props.node.mem_limit_mb && props.node.mem_limit_mb < 256)
+
+/** 换服务端密钥:收回凭据的动作,立刻排队下发,不等保存。 */
+function rotateWGKey() {
+  const cur = props.inbound
+  if (!cur) return
+  lbDangerConfirm({
+    title: `更换「${cur.display_name}」的服务端密钥?`,
+    okText: '更换并下发',
+    impacts: [
+      '这台机器会立刻排队下发一次,重启 sing-box,断开它上面【全部入口】的在线连接',
+      '下发之后所有人手上的旧配置全部作废:要重新拉一次订阅,用 .conf 的要重新下载导入',
+      '用户各自的密钥不变;只想收回某一个人,用「停用用户」或「重置 UUID」,不用换这把',
+    ],
+    onOk: () => {
+      void doRotateWGKey(cur.id)
+    },
+  })
+}
+
+async function doRotateWGKey(id: number) {
+  setBusy('正在更换服务端密钥')
+  try {
+    await api.rotateInboundWGKey(id)
+    emit('saved')
+    emit('update:open', false)
+    message.success('已更换,正在排队下发。下发完成后通知用户重新拉一次配置')
+  } catch (e) {
+    message.error(e instanceof ApiError ? e.message : '更换失败')
+  } finally {
+    setBusy('')
+  }
+}
+
+/**
  * 切到 VLESS 之前必须先实测过握手目标。
  *
  * 在这里就说出来,而不是等后端拒绝 —— 后端那句话出现在保存失败的红字里,
@@ -410,6 +468,9 @@ function entryProblem(): string {
     if (!hasCert && (!form.value.tls_cert_pem.trim() || !form.value.tls_key_pem.trim())) {
       return '正式证书要上传证书链与私钥'
     }
+  }
+  if (isWG.value && form.value.wg_mtu && (form.value.wg_mtu < 1280 || form.value.wg_mtu > 1440)) {
+    return 'MTU 填 0(自动)或 1280~1440'
   }
   return ''
 }
@@ -631,10 +692,22 @@ async function saveExisting(entryID: number) {
       </a-form-item>
       <a-form-item label="落地协议">
         <a-radio-group v-model:value="form.protocol" size="small" button-style="solid">
-          <a-radio-button v-for="p in protocolChoices" :key="p.value" :value="p.value">
+          <a-radio-button
+            v-for="p in protocolChoices"
+            :key="p.value"
+            :value="p.value"
+            :disabled="!!p.blocked && p.value !== inbound?.protocol"
+            :title="p.blocked || undefined"
+          >
             {{ p.label }}
           </a-radio-button>
         </a-radio-group>
+        <div v-for="p in blockedChoices" :key="p.value" class="ifm__hint" :data-testid="`protocol-blocked-${p.value}`">
+          <b>{{ p.label }} 在这台机器上选不了:</b>{{ p.blocked }}
+        </div>
+        <div v-if="inbound?.blocked_reason" class="ifm__warn" data-testid="inbound-blocked">
+          这个入口现在不会下发到节点上:{{ inbound.blocked_reason }}
+        </div>
         <div v-if="snellUnavailable" class="ifm__hint">
           这台机器上的 sing-box 是 <b class="lb-mono">{{ node.singbox_version }}</b>,没有 Snell ——
           那个入站要 sing-box 1.14 及以上。要用它:在「入口」Tab 的 sing-box 卡片上
@@ -698,6 +771,55 @@ async function saveExisting(entryID: number) {
             </template>
           </a-form-item>
         </template>
+      </template>
+      <!-- WireGuard(v25)。只摆真正起作用的几项:服务端密钥与隧道地址由面板算,用户各自的密钥由他的凭据派生。 -->
+      <template v-if="isWG">
+        <a-form-item label="哪些客户端用得上">
+          <div class="ifm__hint">
+            <b>官方 WireGuard 客户端(标准 .conf)、sing-box 1.11+ 与 Clash / mihomo。</b>
+            .conf 在门户「我的订阅」里一条线路一份;base64 / URI 那两种订阅里没有它。<br />
+            <span class="ifm__warn-text">
+              一条线路同一时间<b>只能在一台设备上用</b>:WireGuard 按密钥认设备,两台设备用同一份配置会互相顶掉。
+              内置的 sing-box / Clash 配置因此只把它放进手动选择,不进自动测速。
+            </span>
+            <br />
+            它走 <b>UDP</b>:防火墙与 NAT 映射要放行的是 UDP 端口;能被 realm 转发,不能经 nginx。
+            流量特征明显、没有伪装,跨境线路上容易被识别或限速。
+          </div>
+          <div v-if="wgTightMemory" class="ifm__hint ifm__warn-text" data-testid="wg-tight-memory">
+            这台机器有效内存 {{ node.mem_limit_mb }} MiB,适合少数几个人日常用:加解密都在 CPU 上做,单核下行合计约 100 Mbps;
+            同时跑满的连接接近 100 条时内存会用尽,sing-box 可能重启,同机别的入口会跟着断一下。
+            人多、常有多线程下载的,放到 256 MiB 以上的机器上。
+          </div>
+        </a-form-item>
+        <a-form-item label="预共享密钥">
+          <a-checkbox v-model:checked="form.wg_psk">每个用户另加一把预共享密钥</a-checkbox>
+          <div class="ifm__hint">默认开。多一层对称密钥,客户端配置里自动带上,用户不用做任何事。改这一项要重新部署,所有人要重新拉一次配置。</div>
+        </a-form-item>
+        <a-form-item label="MTU(0 = 自动,1408)">
+          <a-input-number v-model:value="form.wg_mtu" :min="0" :max="1440" style="width: 140px" />
+          <div class="ifm__hint">一般不用动。能连上但大网页打不开、下载卡住时,改成 1380 或 1280 试试。填 0 或 1280~1440。</div>
+        </a-form-item>
+        <a-form-item label="客户端 DNS">
+          <a-input v-model:value="form.wg_dns" placeholder="留空用 1.1.1.1, 8.8.8.8" />
+          <div class="ifm__hint">
+            写进用户的 .conf 与 Clash 配置,<b>查询走隧道</b>、从这个入口的出口出去。出口不转发 UDP 的话
+            (不少 SOCKS5 出口就是)域名解析不了 —— 表现是连上了但什么网页都打不开。
+          </div>
+        </a-form-item>
+        <a-form-item label="隧道内的 IPv6">
+          <a-checkbox v-model:checked="form.wg_ipv6">给客户端分配 IPv6 隧道地址,并接管它的 IPv6 流量</a-checkbox>
+          <div class="ifm__hint">
+            关着时客户端配置只接管 IPv4:<b>用户自己网络的 IPv6 流量不经过隧道</b>,直接从本地出去。
+            打开之前确认这个入口的出口有 IPv6,否则那部分流量会连不通。这一项只影响客户端配置,不用部署。
+          </div>
+        </a-form-item>
+        <a-form-item v-if="inbound?.wg_public_key" label="服务端公钥">
+          <div class="ifm__dest-cur">
+            <span class="lb-mono ifm__key">{{ inbound.wg_public_key }}</span>
+            <a-button size="small" danger :disabled="!!running" @click="rotateWGKey">更换密钥</a-button>
+          </div>
+        </a-form-item>
       </template>
       <a-form-item v-if="usesRealityWith(form.protocol, form.tls_mode)" label="REALITY 握手目标">
         <div class="ifm__dest-cur">
@@ -888,7 +1010,7 @@ async function saveExisting(entryID: number) {
           协议、监听端口、用户凭据与流量统计全部共用。
         </div>
       </a-form-item>
-      <a-form-item>
+      <a-form-item v-if="!isWG">
         <a-checkbox v-model:checked="form.tcp_fast_open">
           TCP Fast Open(同时管两端:入站与订阅里下发的出站)
         </a-checkbox>
@@ -905,8 +1027,8 @@ async function saveExisting(entryID: number) {
           <a-radio-button :value="true">不计流量</a-radio-button>
         </a-radio-group>
         <div v-if="form.unmetered" class="ifm__warn">
-          用户凭据照旧下发(仍然是每人一份,能单独撤销),只是配置里不再写 name ——
-          sing-box 没有 name 就不建计数器。后果有四条:<br />
+          用户凭据照旧下发(仍然是每人一份,能单独撤销),只是<template v-if="isWG">统计白名单里不再有他们。</template
+          ><template v-else>配置里不再写 name —— sing-box 没有 name 就不建计数器。</template>后果有四条:<br />
           · 这个入口的流量<b>不计入任何用户的额度</b>,停用、过期、超额的判断也就不受它影响
           —— 这是它存在的理由(福利入口、或者让计量发生在前面的中转上)。<br />
           · <b>也不计入这台机器的周期用量与全站合计</b>。机器视角的真相看「流量」Tab 里的主机流量(vnStat)。<br />
@@ -924,9 +1046,14 @@ async function saveExisting(entryID: number) {
         <div v-if="rateNotApplicable" class="ifm__hint">{{ rateNotApplicable }}</div>
         <div v-else class="ifm__hint">
           这个入口上的用户流量按这个倍数计入用户额度(2× 用 1 GiB 扣 2 GiB,0.1× 扣 0.1 GiB,0× 不扣)。
-          流量记录、机器周期用量仍是实际字节。不是 1× 时,节点配置里这个入口的用户名会带上入口编号、单独计数 ——
-          所以<b>在 1× 与别的倍率之间切换要重新部署这台机器</b>才生效;已经不是 1× 的入口改数值不用部署,
-          从下一次流量同步起按新倍率算。经 nginx / realm 转发到这里的线路跟着这个倍率走。
+          流量记录、机器周期用量仍是实际字节。
+          <template v-if="isWG">WireGuard 入口本来就逐入口单独计数,改倍率不用部署,从下一次流量同步起生效。</template>
+          <template v-else>
+            不是 1× 时,节点配置里这个入口的用户名会带上入口编号、单独计数 ——
+            所以<b>在 1× 与别的倍率之间切换要重新部署这台机器</b>才生效;已经不是 1× 的入口改数值不用部署,
+            从下一次流量同步起按新倍率算。
+          </template>
+          经 nginx / realm 转发到这里的线路跟着这个倍率走。
         </div>
       </a-form-item>
       <a-form-item label="访问等级">
@@ -1022,6 +1149,11 @@ async function saveExisting(entryID: number) {
 }
 .ifm__warn-text {
   color: var(--warn);
+}
+
+.ifm__key {
+  font-size: var(--fs-xs);
+  word-break: break-all;
 }
 
 /* 混淆 Host 跟在下拉框后面同一行。 */

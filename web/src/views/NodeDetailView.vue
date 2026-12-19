@@ -7,6 +7,7 @@ import { message, Modal } from 'ant-design-vue'
 import {
   api,
   ApiError,
+  MEM_LIMIT_SOURCE_LABEL,
   PROTOCOL_LABEL,
   type AccessTier,
   type ConfigDiff,
@@ -1436,7 +1437,15 @@ const needsPortForward = computed(() =>
                   <div><span>架构</span><b class="lb-mono">{{ node.arch || '未探测' }}</b></div>
                   <div>
                     <span>内存</span>
-                    <b class="lb-tabular">{{ node.mem_total_mb ? node.mem_total_mb + ' MB' : '未探测' }}</b>
+                    <b class="lb-tabular">
+                      {{ node.mem_total_mb ? node.mem_total_mb + ' MB' : '未探测' }}
+                      <!-- 两个数不一样是正常的:前者是 MemTotal(已扣掉内核占的),后者才是 WireGuard 入站门槛看的那个。 -->
+                      <span
+                        v-if="node.mem_limit_mb && node.mem_limit_mb !== node.mem_total_mb"
+                        class="nd__dim"
+                        title="有效的物理内存上限:物理内存与各级 cgroup / 容器限制里最小的那个,不含 Swap。WireGuard 入站的门槛按它判"
+                      > · 有效上限 {{ node.mem_limit_mb }} MiB({{ MEM_LIMIT_SOURCE_LABEL[node.mem_limit_source ?? ''] ?? '未知来源' }})</span>
+                    </b>
                   </div>
                   <template v-if="!isRelay">
                     <div>
@@ -1788,6 +1797,26 @@ const needsPortForward = computed(() =>
                       </b>
                     </div>
                   </template>
+                  <template v-else-if="i.protocol === 'WIREGUARD'">
+                    <div v-if="i.blocked_reason" class="nd__kv-wide">
+                      <span>不会下发</span>
+                      <b :style="{ color: color.danger }">{{ i.blocked_reason }}</b>
+                    </div>
+                    <div class="nd__kv-wide">
+                      <span>服务端公钥</span>
+                      <b class="lb-mono" :style="{ color: i.deployed_wg_public_key && i.deployed_wg_public_key !== i.wg_public_key ? color.warning : undefined }">
+                        {{ i.wg_public_key || '—' }}{{ i.deployed_wg_public_key && i.deployed_wg_public_key !== i.wg_public_key ? '(待部署,节点上仍是旧的那把)' : '' }}
+                      </b>
+                    </div>
+                    <div><span>预共享密钥</span><b>{{ i.wg_psk ? '每个用户一把' : '未启用' }}</b></div>
+                    <div><span>MTU</span><b class="lb-mono">{{ i.wg_mtu || '自动(1408)' }}</b></div>
+                    <div><span>客户端 DNS</span><b class="lb-mono">{{ i.wg_dns || '默认' }}</b></div>
+                    <div><span>隧道内 IPv6</span><b>{{ i.wg_ipv6 ? '下发' : '不下发' }}</b></div>
+                    <div class="nd__kv-wide">
+                      <span>可用客户端</span>
+                      <b>标准 .conf / sing-box / mihomo —— 不进 URI 订阅,一条线路同时只能一台设备用</b>
+                    </div>
+                  </template>
                   <template v-else-if="i.protocol === 'ANYTLS' && i.tls_mode && i.tls_mode !== 'REALITY'">
                     <div>
                       <span>TLS 模式</span>
@@ -1833,7 +1862,7 @@ const needsPortForward = computed(() =>
                   <!-- 与协议一样分两行。TFO 必须两端一致才有意义,而"改了没部署"
                        的那段时间里订阅下发的是旧值 —— 只显示一个的话,
                        管理员看到「已开启」会以为客户端那边也已经在用了。 -->
-                  <div><span>TCP Fast Open</span><b>{{ i.tcp_fast_open ? '已开启' : '未开启' }}</b></div>
+                  <div v-if="i.protocol !== 'WIREGUARD'"><span>TCP Fast Open</span><b>{{ i.tcp_fast_open ? '已开启' : '未开启' }}</b></div>
                   <div>
                     <span>节点上生效</span>
                     <b

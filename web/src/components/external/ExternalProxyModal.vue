@@ -61,6 +61,7 @@ const isSocks = computed(() => protocol.value === 'SOCKS')
 const byFields = computed(() => isSS.value || isSocks.value)
 /** 进不了订阅的线路:SOCKS5,以及没有分享链接的非 Shadowsocks 线路(从 sing-box 出站 JSON 导入的)。 */
 const notSubscribable = computed(() => {
+  if (protocol.value === 'WIREGUARD') return '只能当出口,不能进订阅:WireGuard 按密钥认设备,同一把密钥发给几个人会互相顶掉'
   if (isSocks.value) return '只能当出口,不能进订阅:SOCKS5 没有通用的分享链接,用户的客户端也不该拿到它的认证'
   const p = props.proxy
   if (p && !isSS.value && !p.has_share_link) return '没有分享链接(从 sing-box 出站 JSON 导入),只能当出口,不能进订阅'
@@ -345,18 +346,19 @@ async function submit() {
         </a-form-item>
 
         <a-form-item v-if="mode === 'uri'" label="分享链接" required>
-          <a-input-group compact>
-            <a-input
+          <!-- 多行:WireGuard 粘的是整份 .conf。单行输入框会把换行吃掉,粘进来的配置就解析不了了。 -->
+          <div class="ep__uri">
+            <a-textarea
               v-model:value="form.uri"
-              style="width: calc(100% - 88px)"
-              placeholder="ss://..."
+              :auto-size="{ minRows: 1, maxRows: 10 }"
+              placeholder="ss://... 或整份 WireGuard .conf"
             />
             <a-button :loading="parsing" style="width: 88px" @click="parseURI">解析</a-button>
-          </a-input-group>
+          </div>
           <div class="ep__help">
             支持 <code>ss://</code>(两种方言)、<code>vmess://</code>、<code>vless://</code>、
             <code>trojan://</code>、<code>hysteria2://</code>(<code>hy2://</code>)、
-            <code>tuic://</code>。
+            <code>tuic://</code>、<code>anytls://</code>,以及整份 <code>WireGuard .conf</code>(只能当出口)。
           </div>
           <a-alert
             v-if="parsedNote"
@@ -364,7 +366,11 @@ async function submit() {
             show-icon
             class="ep__gap"
             :message="parsedNote"
-            description="解析出来的只用于 sing-box 格式的订阅与「当作某个入口的出口」。分享链接与 base64 两种格式下发的是你粘进来的那条原文,一个字节都不改。"
+            :description="
+              protocol === 'WIREGUARD'
+                ? '只能当入口的出口,不进订阅。配置里的 DNS、PostUp 这类客户端选项不会用到;出去的流量由节点的 sing-box 在用户态收发,不建网卡、不改路由。'
+                : '解析出来的只用于 sing-box 格式的订阅与「当作某个入口的出口」。分享链接与 base64 两种格式下发的是你粘进来的那条原文,一个字节都不改。'
+            "
           />
         </a-form-item>
       </template>
@@ -454,12 +460,12 @@ async function submit() {
         <a-descriptions-item label="地址">{{ form.server }}:{{ form.port }}</a-descriptions-item>
       </a-descriptions>
       <div v-if="!byFields" class="ep__help ep__help--row">
-        这类线路的地址与凭据只跟着<strong>分享链接</strong>走,面板不按字段拼它们。
-        换了地址或密码,把新链接整条粘进来。
+        这类线路的地址与凭据只跟着<strong>{{ protocol === 'WIREGUARD' ? '整份配置' : '分享链接' }}</strong>走,面板不按字段拼它们。
+        换了地址或密码,把新的整条粘进来。
       </div>
 
-      <a-form-item v-if="isEdit && !isSS && !endpointReadonly" label="更换分享链接">
-        <a-input v-model:value="form.uri" placeholder="留空表示不改" />
+      <a-form-item v-if="isEdit && !isSS && !endpointReadonly" :label="protocol === 'WIREGUARD' ? '更换 WireGuard 配置' : '更换分享链接'">
+        <a-textarea v-model:value="form.uri" :auto-size="{ minRows: 1, maxRows: 10 }" placeholder="留空表示不改" />
         <div class="ep__help">
           填了就整条换掉:地址、端口、凭据与原文一起更新。
         </div>
@@ -551,6 +557,11 @@ async function submit() {
   font-size: var(--fs-xs);
   line-height: 1.7;
   color: var(--text3);
+}
+.ep__uri {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
 }
 .ep__help--row {
   margin-top: -12px;

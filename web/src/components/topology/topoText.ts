@@ -26,6 +26,7 @@ const PROTOCOL_LABEL: Record<string, string> = {
   HYSTERIA2: 'Hysteria2',
   TUIC: 'TUIC',
   ANYTLS: 'AnyTLS',
+  WIREGUARD: 'WireGuard',
 }
 
 export function kindLabel(kind: string): string {
