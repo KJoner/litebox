@@ -35,6 +35,52 @@ func TestLeases(t *testing.T) {
 	}
 }
 
+// 重装前后是同一次开机。序号以开机毫秒数起算，超过 25 天就可能溢出有符号 32 位。
+func TestReinstallWithLongUptime(t *testing.T) {
+	s := NewStore(dbtest.Open(t))
+	ctx := t.Context()
+	id := seedNode(t, s)
+	old, err := s.Prepare(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := agentproto.Report{NodeID: id, Protocol: 1, BootID: "boot", Version: "old", RSSKB: 4096, Samples: []agentproto.Sample{smp(1, s.now())}}
+	if r, err := s.Accept(ctx, old, rep); err != nil || r.Accepted != 1 {
+		t.Fatal(r, err)
+	}
+	if err := s.Remove(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	token, err := s.Prepare(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok, err := s.Get(ctx, id); err != nil || !ok || st.State != StatePending || st.Version != "" || st.LastSeenAt != "" || st.RSSKB != 0 {
+		t.Fatalf("重装后仍显示旧进程的状态 %+v, %v", st, err)
+	}
+	if _, err := s.Accept(ctx, old, rep); !errors.Is(err, ErrBadToken) {
+		t.Fatalf("旧令牌仍可用 %v", err)
+	}
+	for _, days := range []time.Duration{35, 73} {
+		session := (days * 24 * time.Hour).Milliseconds()
+		f := agentproto.Frame{Node: id, Session: session, Period: 5, Seq: session + 1, Time: s.now().UnixMilli(), RSS: 5120}
+		rep := agentproto.Report{NodeID: id, Protocol: 1, BootID: "boot", Version: "new", Frame: &f, Info: &agentproto.SystemInfo{Session: session}}
+		if r, err := s.Accept(ctx, token, rep); err != nil || r.Accepted != 1 {
+			t.Fatalf("长时间开机后注册失败 seq=%d, %+v, %v", f.Seq, r, err)
+		}
+		if st, _, err := s.Get(ctx, id); err != nil || st.State != StateActive || st.Version != "new" || st.LastSeenAt == "" || st.RSSKB != f.RSS {
+			t.Fatalf("新版本状态错误 %+v, %v", st, err)
+		}
+		s = NewStore(s.db)
+		if r, err := s.Accept(ctx, token, rep); err != nil || r.Handled != 1 || r.Accepted != 0 {
+			t.Fatalf("重启后未正确去重 %+v, %v", r, err)
+		}
+	}
+	if n := metricRows(t, s, id); n != 3 {
+		t.Fatalf("历史样本数 = %d", n)
+	}
+}
+
 func TestLiveAggregation(t *testing.T) {
 	s := NewStore(dbtest.Open(t))
 	now := time.Now().UTC().Truncate(time.Second)

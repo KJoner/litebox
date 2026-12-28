@@ -124,7 +124,7 @@ async function run(label: string, fn: () => Promise<void>) {
       <div v-if="(live?.frame.err ?? 0) & 16" class="ag__note">磁盘显示挂载点容量，容器配额未核实。</div>
       <div v-if="(live?.frame.err ?? 0) & ~16" class="ag__warn">部分指标不可用或已降级（标记 {{ live?.frame.err }}）</div>
       <div v-if="info.status.last_error && installed" class="ag__warn">{{ info.status.last_error }}</div>
-      <div v-if="lastNote" class="ag__warn">{{ lastNote }}</div>
+      <div v-if="lastNote && !live && info.status.state === 'PENDING'" class="ag__warn">{{ lastNote }}</div>
       <ul v-if="lastSteps.length" class="ag__steps">
         <li v-for="s in lastSteps" :key="s">{{ s }}</li>
       </ul>

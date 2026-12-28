@@ -98,6 +98,7 @@ func (s *Store) Prepare(ctx context.Context, nodeID int64) (string, error) {
 		INSERT INTO node_agents (node_id, state, token_hash, last_boot_id, last_seq, last_error, installed_at, updated_at)
 		VALUES (?, 'PENDING', ?, '', 0, '', ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET state = 'PENDING', token_hash = excluded.token_hash,
+			version = '', last_seen_at = '', rss_kb = 0,
 			last_boot_id = '', last_seq = 0, net_key='',report_period=0, dropped_seen = 0, last_error = '', installed_at = excluded.installed_at,
 			updated_at = excluded.updated_at`, nodeID, HashToken(token), now, now)
 	if err != nil {
