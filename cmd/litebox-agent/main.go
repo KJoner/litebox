@@ -1,16 +1,12 @@
 //go:build linux
 
-// litebox-agent 是可选的节点 Agent(VNext AGENT01–06):只做状态采集,由节点主动 HTTPS 推给主控。
-//
-// 它刻意很小:只依赖标准库与 agentproto,不监听任何端口,不读写节点上的代理配置,不执行主控下发的命令。
-// 发不出去的样本进本地队列(有上限,满了丢最旧的并计数),恢复后按 (boot_id, seq) 补发,主控去重。
-// 失败按指数退避加随机抖动重试,封顶 10 分钟 —— 主控重启时几十台机器不会在同一秒一起涌上来。
+// litebox-agent 只采集和主动上报。没有监听端口或远程命令执行能力。
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,56 +14,77 @@ import (
 	"io"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/litebox/litebox/internal/agentproto"
-	"github.com/litebox/litebox/internal/nodemem"
 )
 
-// Version 由构建时 -ldflags 注入。
 var Version = "dev"
 
 func main() {
-	configPath := flag.String("config", agentproto.ConfigPath, "配置文件")
-	stateDir := flag.String("state", agentproto.StateDir, "本地状态目录(序号与待补发队列)")
-	once := flag.Bool("once", false, "采一次并打印,不上报(排查用)")
-	showVersion := flag.Bool("version", false, "打印版本")
+	path := flag.String("config", agentproto.ConfigPath, "配置文件")
+	state := flag.String("state", agentproto.StateDir, "升级时读取旧队列，可选日志目录")
+	once := flag.Bool("once", false, "采一次并打印，不上报")
+	version := flag.Bool("version", false, "打印版本")
 	flag.Parse()
-	if *showVersion {
+	if *version {
 		fmt.Println("litebox-agent", Version)
 		return
 	}
-	cfg, err := loadConfig(*configPath)
-	if err != nil && !*once {
-		log.Fatalf("读取配置: %v", err)
+	cfg, err := loadConfig(*path)
+	if *once && errors.Is(err, os.ErrNotExist) {
+		cfg.Monitor, err = defaults(nil)
 	}
-	c := newCollector(cfg.Iface)
+	if err != nil {
+		log.Fatal(err)
+	}
+	runtime.GOMAXPROCS(1)
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(20)
+	}
+	c := newCollector(cfg)
 	if *once {
-		c.sample() // 第一次只建基线
+		c.collect(time.Now(), true)
 		time.Sleep(time.Second)
-		s, err := c.sample()
-		if err != nil {
-			log.Fatal(err)
-		}
-		b, _ := json.MarshalIndent(s, "", "  ")
+		c.collect(time.Now(), true)
+		f := c.snapshot()
+		f.Info = &c.info
+		v := f.Sample(1)
+		b, _ := json.MarshalIndent(struct {
+			agentproto.Sample
+			Metrics agentproto.Frame `json:"metrics"`
+		}{v, f}, "", "  ")
 		fmt.Println(string(b))
 		return
 	}
+	log.SetOutput(os.Stdout)
+	if cfg.Monitor.FileLog {
+		log.SetOutput(&rotatingLog{dir: *state, limit: int64(cfg.Monitor.LogMB) << 20, files: cfg.Monitor.LogFiles})
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	a := &agent{cfg: cfg, col: c, state: *stateDir, interval: agentproto.DefaultInterval * time.Second,
-		http: &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-			// 不跟随跳转:跳到别处等于把令牌交出去。
-			return http.ErrUseLastResponse
-		}}}
+	a := agent{cfg: cfg, col: c, state: *state, http: newClient(*cfg.Monitor)}
 	a.run(ctx)
+}
+
+func newClient(m agentproto.Monitor) *http.Client {
+	connect, write := seconds(m.Connect), seconds(m.Write)
+	tr := &http.Transport{
+		Proxy:           http.ProxyFromEnvironment,
+		DialContext:     (&net.Dialer{Timeout: connect, KeepAlive: 30 * time.Second}).DialContext,
+		MaxConnsPerHost: 1, MaxIdleConns: 1, IdleConnTimeout: 90 * time.Second,
+		TLSHandshakeTimeout: connect, ResponseHeaderTimeout: write, MaxResponseHeaderBytes: 8192, DisableCompression: true,
+	}
+	return &http.Client{Transport: tr, Timeout: connect + write, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func loadConfig(path string) (agentproto.Config, error) {
@@ -82,15 +99,16 @@ func loadConfig(path string) (agentproto.Config, error) {
 	if cfg.Server == "" || cfg.Token == "" || cfg.NodeID <= 0 {
 		return cfg, errors.New("配置缺少 server / token / node_id")
 	}
-	return cfg, nil
+	cfg.Monitor, err = defaults(cfg.Monitor)
+	return cfg, err
 }
 
 type agent struct {
-	cfg      agentproto.Config
-	col      *collector
-	state    string
-	interval time.Duration
-	http     *http.Client
+	cfg   agentproto.Config
+	col   *collector
+	state string
+
+	http *http.Client
 
 	bootID  string
 	seq     int64
@@ -99,10 +117,9 @@ type agent struct {
 	// droppedCum 是这份本地状态建立以来累计丢掉的样本数,只增不减(R08)。主控按差值累加,
 	// 应答丢了重发同一份上报不会把同一批丢弃算两遍。
 	droppedCum int64
-	backoff    time.Duration
 }
 
-// persisted 是本地状态文件:序号与待补发队列。写临时文件再改名,写到一半断电不会留下半个文件。
+// persisted 只用于导入旧版状态。新样本不写磁盘。
 type persisted struct {
 	BootID     string              `json:"boot_id"`
 	Seq        int64               `json:"seq"`
@@ -113,12 +130,23 @@ type persisted struct {
 
 func (a *agent) loadState() {
 	a.bootID = readTrim("/proc/sys/kernel/random/boot_id")
-	b, err := os.ReadFile(filepath.Join(a.state, "state.json"))
+	if a.bootID == "" {
+		a.bootID = cryptorand.Text()
+	}
+	file, err := os.Open(filepath.Join(a.state, "state.json"))
+	if err != nil {
+		return
+	}
+	defer file.Close()
+	b, err := io.ReadAll(io.LimitReader(file, 1<<20))
 	if err != nil {
 		return
 	}
 	var p persisted
 	if json.Unmarshal(b, &p) != nil {
+		return
+	}
+	if len(p.Queue) > agentproto.QueueLimit {
 		return
 	}
 	a.queue, a.dropped, a.droppedCum = p.Queue, p.Dropped, p.DroppedCum
@@ -135,111 +163,206 @@ func (a *agent) loadState() {
 	}
 }
 
-func (a *agent) saveState() {
-	if err := os.MkdirAll(a.state, 0o700); err != nil {
-		log.Printf("创建状态目录失败(没有可写磁盘时只在内存里排队): %v", err)
-		return
-	}
-	b, _ := json.Marshal(persisted{BootID: a.bootID, Seq: a.seq, Queue: a.queue, Dropped: a.dropped, DroppedCum: a.droppedCum})
-	tmp := filepath.Join(a.state, "state.json.tmp")
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		log.Printf("写状态文件失败: %v", err)
-		return
-	}
-	_ = os.Rename(tmp, filepath.Join(a.state, "state.json"))
+func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
+
+type cadence struct {
+	cfg           *agentproto.Monitor
+	normal, watch int
+	expires       time.Time
 }
 
+func (p *cadence) period(now time.Time) int {
+	m := p.cfg
+	base := p.normal
+	if base == 0 {
+		base = agentproto.NormalSeconds
+	}
+	if m.Normal > 0 {
+		base = m.Normal
+	}
+	switch m.Mode {
+	case "eco":
+		base = m.Eco
+	case "realtime":
+		return m.Realtime
+	}
+	if enabled(m.Dynamic) && now.Before(p.expires) && (p.watch == 1 || p.watch == 3) {
+		return min(base, max(m.Realtime, p.watch))
+	}
+	return base
+}
+
+type result struct {
+	reply agentproto.Reply
+	err   error
+}
+
+// 采集时钟独立于 HTTP 往返。最多一个请求在途，不积压离线样本。
 func (a *agent) run(ctx context.Context) {
 	a.loadState()
-	a.col.sample() // 建 CPU 与网卡的基线
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
+	defer a.http.CloseIdleConnections()
+	log.Print("Agent 启动 ", Version)
+	m := a.cfg.Monitor
+	// 内核开机毫秒数在进程重启后仍递增，避免每次发送都持久化序号。
+	a.seq = max(a.seq, max(1, bootMillis()))
+	session := a.seq
+	p := cadence{cfg: m}
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	done := make(chan result, 1)
+	var sent, next, warn, collectWarn time.Time
+	var pending, compact, online, resetPending bool
+	var retry, legacy, draining int
+	var previous agentproto.SystemInfo
+	a.col.collect(time.Now(), true)
 	for {
 		select {
 		case <-ctx.Done():
-			a.saveState()
 			return
-		case <-timer.C:
-		}
-		if s, err := a.col.sample(); err != nil {
-			log.Printf("采集失败: %v", err)
-		} else {
-			a.seq++
-			s.Seq, s.BootID = a.seq, a.bootID
-			a.queue = append(a.queue, s)
-			if over := len(a.queue) - agentproto.QueueLimit; over > 0 {
-				a.queue = a.queue[over:]
-				a.dropped += int64(over)
-				a.droppedCum += int64(over)
+		case r := <-done:
+			pending = false
+			now := time.Now()
+			if r.err != nil {
+				online, compact, legacy = false, false, 0
+				a.col.frame.Reset = a.col.frame.Reset || resetPending
+				p = cadence{cfg: m}
+				retry = min(m.RetryMax, max(m.RetryMin, 2*retry))
+				delay := seconds(retry)
+				if enabled(m.Jitter) {
+					delay = time.Duration(float64(delay) * (0.8 + rand.Float64()*0.4))
+				}
+				next = now.Add(min(delay, seconds(m.RetryMax)))
+				if now.Sub(warn) >= time.Minute {
+					log.Printf("上报失败，退避重试 (%v)", r.err)
+					warn = now
+				}
+				continue
 			}
+			resetPending = false
+			if !online {
+				log.Print("主控已连接")
+			}
+			online, retry = true, 0
+			if draining > 0 {
+				a.queue = a.queue[draining:]
+				a.dropped = 0
+				if len(a.queue) == 0 {
+					a.queue = nil
+					_ = os.Remove(filepath.Join(a.state, "state.json"))
+				}
+				next = now
+				continue
+			}
+			compact = r.reply.Compact == agentproto.CompactVersion
+			if compact {
+				// 旧主控刚升级，只知道能力位，还没收到当前会话的静态信息。
+				if legacy > 0 {
+					compact = false
+				}
+				legacy = 0
+				if n := r.reply.IntervalSeconds; n >= 1 && n <= 60 {
+					p.normal = n
+				}
+				p.watch, p.expires = r.reply.Watch, now.Add(seconds(m.TTL))
+			} else {
+				legacy = agentproto.DefaultInterval
+				if n := r.reply.IntervalSeconds; n >= 10 && n <= 3600 {
+					legacy = n
+				}
+			}
+			period := p.period(now)
+			if legacy > 0 {
+				period = legacy
+			}
+			next = sent.Add(seconds(period))
+		case now := <-tick.C:
+			period := p.period(now)
+			if legacy > 0 {
+				period = legacy
+			}
+			due := !pending && !now.Add(50*time.Millisecond).Before(next)
+			if retry > 0 && !due {
+				continue
+			}
+			a.col.collect(now, period == 1 || sent.IsZero())
+			if faults := a.col.frame.Degraded &^ agentproto.UnverifiedQuota; faults != 0 && now.Sub(collectWarn) >= time.Minute {
+				log.Printf("部分指标降级，标记 %d", faults)
+				collectWarn = now
+			}
+			if !due {
+				continue
+			}
+			draining = min(120, len(a.queue))
+			info := a.col.info
+			cum := a.droppedCum
+			rep := agentproto.Report{Protocol: agentproto.ProtocolVersion, NodeID: a.cfg.NodeID, Version: Version, BootID: a.bootID, DroppedCum: &cum, Dropped: a.dropped,
+				RSSKB: a.col.frame.RSS, MemLimitMB: info.LimitMB, MemLimitSource: info.LimitSource}
+			var data any
+			typ := "application/json"
+			if draining > 0 {
+				rep.Samples = a.queue[:draining]
+				data = rep
+			} else {
+				a.seq++
+				f := a.col.snapshot()
+				resetPending = f.Reset
+				f.Node, f.Seq, f.Period, f.Session = a.cfg.NodeID, a.seq, period, session
+				info.Session = session
+				// 本地固定周期也告诉主控，防止从秒级降频后被误判离线。
+				info.Base = m.Normal
+				if m.Mode == "eco" {
+					info.Base = m.Eco
+				}
+				if m.Mode == "realtime" {
+					info.Base = m.Realtime
+				}
+				if compact {
+					if previous != info {
+						f.Info = &info
+					}
+					data, typ = f, agentproto.MetricsType
+				} else {
+					rep.Samples = []agentproto.Sample{f.Sample(a.seq)}
+					if legacy == 0 {
+						rep.Info, rep.Frame = &info, &f
+					} else {
+						rep.Offer = agentproto.CompactVersion
+					}
+					data = rep
+				}
+				previous = info
+			}
+			sent, pending = now, true
+			go func(n int) {
+				reply, err := a.send(ctx, typ, data, n)
+				done <- result{reply, err}
+			}(max(1, draining))
 		}
-		next := a.interval
-		if err := a.flush(ctx); err != nil {
-			a.backoff = nextBackoff(a.backoff, a.interval)
-			next = a.backoff
-			log.Printf("上报失败,%s 后重试(队列 %d 条): %v", next.Round(time.Second), len(a.queue), err)
-		} else {
-			a.backoff = 0
-		}
-		a.saveState()
-		timer.Reset(next)
 	}
 }
 
-// nextBackoff:从采集间隔起翻倍,封顶 10 分钟,加 ±20% 抖动。
-func nextBackoff(cur, base time.Duration) time.Duration {
-	if cur < base {
-		cur = base
-	} else {
-		cur *= 2
+func (a *agent) send(ctx context.Context, typ string, data any, n int) (agentproto.Reply, error) {
+	var empty agentproto.Reply
+	body, err := json.Marshal(data)
+	if err != nil {
+		return empty, err
 	}
-	if cur > 10*time.Minute {
-		cur = 10 * time.Minute
-	}
-	jitter := time.Duration(float64(cur) * (rand.Float64()*0.4 - 0.2))
-	return cur + jitter
-}
-
-func (a *agent) flush(ctx context.Context) error {
-	if len(a.queue) == 0 {
-		return nil
-	}
-	// 一次最多补发 120 条,免得断线很久之后一个请求体太大。
-	batch := a.queue
-	if len(batch) > 120 {
-		batch = batch[:120]
-	}
-	cum := a.droppedCum
-	limit := nodemem.Parse(nodemem.Collect(os.ReadFile, agentproto.SingBoxService))
-	rep := agentproto.Report{Protocol: agentproto.ProtocolVersion, NodeID: a.cfg.NodeID, Version: Version,
-		BootID: a.bootID, Samples: batch, Dropped: a.dropped, DroppedCum: &cum, RSSKB: selfRSSKB(),
-		MemLimitMB: limit.MB, MemLimitSource: limit.Source}
-	body, _ := json.Marshal(rep)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.cfg.Server, "/")+agentproto.ReportPath, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return empty, errors.New("主控地址无效")
 	}
 	req.Header.Set("Authorization", "Bearer "+a.cfg.Token)
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", typ)
 	resp, err := a.http.Do(req)
 	if err != nil {
-		return err
+		return empty, errors.New("连接或传输失败")
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("主控回 %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(raw) > 4096 || resp.StatusCode != http.StatusOK {
+		return empty, fmt.Errorf("主控响应异常 HTTP %d", resp.StatusCode)
 	}
-	reply, err := parseReply(raw, len(batch))
-	if err != nil {
-		return err
-	}
-	a.queue = a.queue[len(batch):]
-	a.dropped = 0
-	if reply.IntervalSeconds >= 10 && reply.IntervalSeconds <= 3600 {
-		a.interval = time.Duration(reply.IntervalSeconds) * time.Second
-	}
-	return nil
+	return parseReply(raw, n)
 }
 
 // parseReply 校验主控的应答(R08):只有能解析、带 accepted 字段、而且处理条数对得上的应答才算确认。
@@ -251,169 +374,14 @@ func parseReply(raw []byte, sent int) (agentproto.Reply, error) {
 		Handled  *int `json:"handled"`
 	}
 	if err := json.Unmarshal(raw, &probe); err != nil || probe.Accepted == nil {
-		return agentproto.Reply{}, fmt.Errorf("主控的应答不是一份可识别的确认(%d 字节),这一批留在队列里", len(raw))
+		return agentproto.Reply{}, fmt.Errorf("主控的应答不是一份可识别的确认(%d 字节)", len(raw))
 	}
 	var reply agentproto.Reply
-	_ = json.Unmarshal(raw, &reply)
+	if json.Unmarshal(raw, &reply) != nil || reply.Accepted < 0 || reply.Accepted > sent {
+		return reply, errors.New("确认无效")
+	}
 	if probe.Handled != nil && *probe.Handled != sent {
-		return reply, fmt.Errorf("主控只确认了 %d / %d 条,这一批留在队列里重发", *probe.Handled, sent)
+		return reply, fmt.Errorf("主控只确认了 %d / %d 条", *probe.Handled, sent)
 	}
 	return reply, nil
-}
-
-// ---------- 采集:只读 /proc 与 statfs,口径与 SSH 那一路(node.CollectMetrics)一致 ----------
-
-type collector struct {
-	iface               string
-	lastBusy, lastTotal uint64
-	lastRx, lastTx      int64
-	lastNet             time.Time
-}
-
-func newCollector(iface string) *collector { return &collector{iface: iface} }
-
-func (c *collector) sample() (agentproto.Sample, error) {
-	s := agentproto.Sample{CollectedAt: time.Now().UTC().Format(time.RFC3339)}
-	busy, total, err := readCPU()
-	if err != nil {
-		return s, err
-	}
-	if c.lastTotal > 0 && total > c.lastTotal {
-		s.CPUPercent = float64(busy-c.lastBusy) / float64(total-c.lastTotal) * 100
-	}
-	c.lastBusy, c.lastTotal = busy, total
-
-	mem := readKV("/proc/meminfo")
-	s.MemTotalKB = mem["MemTotal"]
-	if avail, ok := mem["MemAvailable"]; ok {
-		s.MemUsedKB = s.MemTotalKB - avail
-	} else {
-		s.MemUsedKB = s.MemTotalKB - mem["MemFree"] - mem["Buffers"] - mem["Cached"]
-	}
-	if f := strings.Fields(readTrim("/proc/loadavg")); len(f) > 0 {
-		s.Load1, _ = strconv.ParseFloat(f[0], 64)
-	}
-	if f := strings.Fields(readTrim("/proc/uptime")); len(f) > 0 {
-		up, _ := strconv.ParseFloat(f[0], 64)
-		s.UptimeSeconds = int64(up)
-	}
-	var st syscall.Statfs_t
-	if syscall.Statfs("/", &st) == nil {
-		s.DiskTotalKB = int64(st.Blocks) * int64(st.Bsize) / 1024
-		s.DiskUsedKB = int64(st.Blocks-st.Bfree) * int64(st.Bsize) / 1024
-	}
-	iface := c.iface
-	if iface == "" {
-		iface = defaultIface()
-	}
-	if rx, tx, ok := readNetDev(iface); ok {
-		now := time.Now()
-		// 计数器变小(网卡重建、机器重启)这一拍不算速率,不记负数也不夹成 0 冒充真实值。
-		if !c.lastNet.IsZero() && rx >= c.lastRx && tx >= c.lastTx {
-			secs := now.Sub(c.lastNet).Seconds()
-			if secs > 0 {
-				s.NetRxBps = int64(float64(rx-c.lastRx) / secs)
-				s.NetTxBps = int64(float64(tx-c.lastTx) / secs)
-			}
-		}
-		c.lastRx, c.lastTx, c.lastNet = rx, tx, now
-	}
-	return s, nil
-}
-
-func readTrim(path string) string {
-	b, _ := os.ReadFile(path)
-	return strings.TrimSpace(string(b))
-}
-
-func readCPU() (busy, total uint64, err error) {
-	f, err := os.Open("/proc/stat")
-	if err != nil {
-		return 0, 0, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
-		return 0, 0, errors.New("/proc/stat 是空的")
-	}
-	fields := strings.Fields(sc.Text())
-	if len(fields) < 5 || fields[0] != "cpu" {
-		return 0, 0, errors.New("/proc/stat 格式不认识")
-	}
-	var vals []uint64
-	for _, v := range fields[1:] {
-		n, _ := strconv.ParseUint(v, 10, 64)
-		vals = append(vals, n)
-	}
-	for _, v := range vals {
-		total += v
-	}
-	idle := vals[3]
-	if len(vals) > 4 {
-		idle += vals[4] // iowait
-	}
-	return total - idle, total, nil
-}
-
-func readKV(path string) map[string]int64 {
-	out := map[string]int64{}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return out
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		f := strings.Fields(v)
-		if len(f) > 0 {
-			n, _ := strconv.ParseInt(f[0], 10, 64)
-			out[strings.TrimSpace(k)] = n
-		}
-	}
-	return out
-}
-
-// defaultIface 从 /proc/net/route 找默认路由那一块(目的地 00000000),与主机流量的默认网卡同一个判据。
-func defaultIface() string {
-	b, err := os.ReadFile("/proc/net/route")
-	if err != nil {
-		return ""
-	}
-	for _, line := range strings.Split(string(b), "\n")[1:] {
-		f := strings.Fields(line)
-		if len(f) > 1 && f[1] == "00000000" {
-			return f[0]
-		}
-	}
-	return ""
-}
-
-func readNetDev(iface string) (rx, tx int64, ok bool) {
-	if iface == "" {
-		return 0, 0, false
-	}
-	b, err := os.ReadFile("/proc/net/dev")
-	if err != nil {
-		return 0, 0, false
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		name, rest, found := strings.Cut(line, ":")
-		if !found || strings.TrimSpace(name) != iface {
-			continue
-		}
-		f := strings.Fields(rest)
-		if len(f) < 9 {
-			return 0, 0, false
-		}
-		rx, _ = strconv.ParseInt(f[0], 10, 64)
-		tx, _ = strconv.ParseInt(f[8], 10, 64)
-		return rx, tx, true
-	}
-	return 0, 0, false
-}
-
-func selfRSSKB() int64 {
-	return readKV("/proc/self/status")["VmRSS"]
 }

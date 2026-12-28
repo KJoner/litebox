@@ -11,6 +11,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/litebox/litebox/internal/agent"
@@ -40,6 +41,7 @@ import (
 
 // Server 持有 HTTP 服务的全部依赖。
 type Server struct {
+	agentPolicy  atomic.Pointer[monitorPolicy]
 	cfg          config.Config
 	db           *sql.DB
 	auth         *auth.Service
@@ -240,6 +242,7 @@ func (s *Server) Handler() http.Handler {
 
 	// 节点 Agent 的上报:不在 /api/ 下(那里是管理员会话),凭据是安装时写进节点 0600 配置里的令牌。
 	if s.agent != nil {
+		s.loadMonitorPolicy()
 		mux.HandleFunc("POST /agent/v1/report", s.handleAgentReport)
 	}
 
@@ -495,6 +498,12 @@ func (s *Server) Handler() http.Handler {
 		authed.HandleFunc("GET /api/traffic/nodes-cycle", s.handleNodesCycleTraffic)
 		authed.HandleFunc("GET /api/traffic/daily", s.handleSiteDailyTraffic)
 	}
+	if s.agent != nil {
+		authed.HandleFunc("POST /api/agent/live", s.handleAgentLive)
+		authed.HandleFunc("GET /api/nodes/{id}/agent", s.handleNodeAgent)
+		authed.HandleFunc("POST /api/nodes/{id}/agent/install", s.longOperation(s.handleNodeAgentInstall))
+		authed.HandleFunc("POST /api/nodes/{id}/agent/uninstall", s.longOperation(s.handleNodeAgentUninstall))
+	}
 	if s.scheduler != nil {
 		authed.HandleFunc("POST /api/nodes/{id}/sync-traffic", s.longOperation(s.handleSyncNodeTraffic))
 		// V15:流量 Tab 的粒度切换、实时网卡读数与 vnStat 安装。
@@ -503,9 +512,6 @@ func (s *Server) Handler() http.Handler {
 		authed.HandleFunc("GET /api/nodes/{id}/host-traffic/interfaces", s.handleNodeHostInterfaces)
 		authed.HandleFunc("PUT /api/nodes/{id}/host-traffic/interface", s.handleNodeHostInterface)
 		authed.HandleFunc("PUT /api/nodes/{id}/quota-source", s.handleNodeQuotaSource)
-		authed.HandleFunc("GET /api/nodes/{id}/agent", s.handleNodeAgent)
-		authed.HandleFunc("POST /api/nodes/{id}/agent/install", s.longOperation(s.handleNodeAgentInstall))
-		authed.HandleFunc("POST /api/nodes/{id}/agent/uninstall", s.longOperation(s.handleNodeAgentUninstall))
 		authed.HandleFunc("POST /api/nodes/{id}/host-traffic/install", s.longOperation(s.handleNodeHostTrafficInstall))
 		authed.HandleFunc("GET /api/traffic/status", s.handleTrafficStatus)
 	}

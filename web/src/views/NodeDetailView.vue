@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useAgentLive } from '@/composables/useAgentLive'
 import NodeQuotaSourcePanel from '@/components/node/NodeQuotaSourcePanel.vue'
 import NodeAgentCard from '@/components/node/NodeAgentCard.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -106,6 +107,20 @@ const tab = ref<string>(
     ? String(route.params.tab)
     : 'overview',
 )
+
+// 概览与实时流量自动订阅。资源页的历史区间保持低频，按需开启当前值。
+const resourceLive = ref(false)
+const livePaused = ref(false)
+const pageVisible = ref(!document.hidden)
+function syncVisibility() { pageVisible.value = !document.hidden }
+onMounted(() => document.addEventListener('visibilitychange', syncVisibility))
+onBeforeUnmount(() => document.removeEventListener('visibilitychange', syncVisibility))
+const agentLive = useAgentLive(() => {
+  const watching = tab.value === 'overview' || (tab.value === 'traffic' && !livePaused.value) ||
+    (tab.value === 'metrics' && resourceLive.value)
+  return nodeId.value && watching ? [nodeId.value] : []
+}, 1)
+const activeAgent = computed(() => nodeId.value ? agentLive.value[nodeId.value] : undefined)
 
 function syncTabToRoute(key: unknown) {
   // replace 而不是 push:切 Tab 不该在浏览器历史里堆一层,
@@ -230,12 +245,11 @@ const granularityNote = computed(
 /**
  * 实时曲线。**只在流量 Tab 打开时读,2 分钟没有页面操作就停。**
  *
- * 每次读都是一次 SSH 往返(占节点锁约 150ms)。不停的话,一个忘了关的标签页
- * 会让这台机器的连接锁每 2 秒被占一次,而 128MB 的小鸡上部署与同步都在抢它。
- * 速率按两次读数之差算:后端只给累计值,它不必为每个页面各记一份"上一次"。
+ * 优先读取 Agent 的共享计数器，未安装、过期或网卡采集异常时才回退 SSH。
+ * 切换来源、网卡或节点就重建基线，防止跨网卡产生流量尖峰。
  */
 const liveSamples = ref<{ at: number; rx: number; tx: number }[]>([])
-const livePaused = ref(false)
+
 const liveError = ref('')
 const liveIface = ref('')
 let liveTimer: ReturnType<typeof setTimeout> | null = null
@@ -250,7 +264,7 @@ function noteActivity() {
 }
 async function livePoll() {
   liveTimer = null
-  if (tab.value !== 'traffic' || nodeId.value === null) return
+  if (tab.value !== 'traffic' || nodeId.value === null || !pageVisible.value) return
   if (Date.now() - lastActivity > LIVE_IDLE_MS) {
     livePaused.value = true
     return
@@ -258,10 +272,16 @@ async function livePoll() {
   if (!liveInFlight) {
     liveInFlight = true
     try {
-      const s = await api.nodeHostTrafficLive(nodeId.value)
+      const id = nodeId.value
+      const a = activeAgent.value
+      const s = a && !((a.frame.err ?? 0) & 4)
+        ? { at: new Date(a.frame.t).toISOString(), iface: a.info.network, rx_bytes: a.frame.x, tx_bytes: a.frame.y }
+        : await api.nodeHostTrafficLive(id)
+      if (nodeId.value !== id || tab.value !== 'traffic' || !pageVisible.value) return
+      if (liveIface.value !== s.iface || a?.frame.reset) liveSamples.value = []
       liveIface.value = s.iface
       liveError.value = ''
-      liveSamples.value = [
+      if (liveSamples.value.at(-1)?.at !== new Date(s.at).getTime()) liveSamples.value = [
         ...liveSamples.value,
         { at: new Date(s.at).getTime(), rx: s.rx_bytes, tx: s.tx_bytes },
       ].slice(-(LIVE_WINDOW + 1))
@@ -271,13 +291,14 @@ async function livePoll() {
       liveInFlight = false
     }
   }
-  liveTimer = setTimeout(livePoll, LIVE_INTERVAL_MS)
+  liveTimer = setTimeout(livePoll, activeAgent.value ? 1000 : LIVE_INTERVAL_MS)
 }
 function startLive() {
   if (liveTimer) return
   livePaused.value = false
   lastActivity = Date.now()
-  void livePoll()
+  // 先给首个共享快照一次返回机会，避免打开页面立刻占用 SSH。
+  liveTimer = setTimeout(livePoll, 400)
 }
 function stopLive() {
   if (liveTimer) {
@@ -292,10 +313,11 @@ function resumeLive() {
 // 只在流量 Tab 打开时读;切走就停。换节点时把上一台的读数清掉 ——
 // 两台机器的累计值相减会算出一个荒唐的速率。
 watch(
-  [tab, nodeId],
-  ([t, id], old) => {
+  [tab, nodeId, pageVisible],
+  ([t, id, shown], old) => {
+    if (t !== 'metrics') resourceLive.value = false
     if (old && id !== old[1]) liveSamples.value = []
-    if (t === 'traffic' && id !== null) startLive()
+    if (t === 'traffic' && id !== null && shown) startLive()
     else stopLive()
   },
   { immediate: true },
@@ -843,9 +865,26 @@ async function doBootstrap() {
 
 const metricsHistory = ref<NodeMetrics[]>([])
 const metricsHours = ref(6)
-const latest = computed(() =>
-  metricsHistory.value.length ? metricsHistory.value[metricsHistory.value.length - 1] : null,
-)
+const latest = computed(() => {
+  const a = activeAgent.value
+  if (a) return { ...a.sample, node_id: a.node_id }
+  return metricsHistory.value.at(-1) ?? null
+})
+// 采用两个都在查询窗口内的端点。断线期间计数器仍连续的区间可以保留。
+const agentBytes = computed(() => {
+  let rx = 0, tx = 0, count = 0
+  let baseline = false
+  for (const m of metricsHistory.value) {
+    if ((m.rx_delta ?? -1) >= 0 && (m.tx_delta ?? -1) >= 0 && baseline) {
+      rx += m.rx_delta!
+      tx += m.tx_delta!
+      count++
+    }
+    if (m.agent_gap || (m.rx_delta ?? -1) >= 0) baseline = true
+  }
+  return count ? { rx, tx } : null
+})
+const metricGaps = computed(() => metricsHistory.value.map(m => !!m.agent_gap))
 
 async function loadMetrics(id: number) {
   try {
@@ -857,6 +896,7 @@ async function loadMetrics(id: number) {
 }
 
 watch(metricsHours, () => {
+  resourceLive.value = false
   if (nodeId.value !== null) loadMetrics(nodeId.value)
 })
 
@@ -1632,12 +1672,12 @@ const needsPortForward = computed(() =>
                   Agent(可选)
                   <LbInfoTip
                     :width="320"
-                    text="默认不装:节点上跑的只有上游软件,面板一行代码都不常驻。启用之后只做状态采集(CPU、内存、磁盘、网卡速率),节点主动连主控上报;配置下发、启停与探测仍走 SSH。内存不足 256 MB 的机器上不装。"
+                    text="默认不装:节点上跑的只有上游软件,面板一行代码都不常驻。启用之后只做状态采集(CPU、内存、磁盘、网卡速率),节点主动连主控上报;配置下发、启停与探测仍走 SSH。可见内存不足 96 MiB 的机器上不装。"
                   />
                 </span>
               </div>
               <div class="nd__card-body">
-                <NodeAgentCard :node="node" />
+                <NodeAgentCard :node="node" :live="activeAgent" />
               </div>
             </section>
 
@@ -2156,13 +2196,16 @@ const needsPortForward = computed(() =>
                 当前资源
                 <LbInfoTip
                   :width="280"
-                  :text="`阈值 ${threshold.usageWarn}% 转黄、${threshold.usageDanger}% 转红。128MB 的机器内存曲线本来就贴着高位走,阈值定低了会天天报警。采样间隔 5 分钟。`"
+                  :text="`阈值 ${threshold.usageWarn}% 转黄、${threshold.usageDanger}% 转红。128MB 的机器内存曲线本来就贴着高位走,阈值定低了会天天报警。Agent 历史按分钟聚合。`"
                 />
               </span>
               <span class="nd__card-head-side">
                 <span v-if="latest" class="nd__card-note">
-                  采样 <LbTimeText :value="latest.collected_at" /> · 间隔 5 分钟
+                  采样 <LbTimeText :value="latest.collected_at" /><template v-if="activeAgent"> · {{ activeAgent.frame.p }} 秒上报</template>
                 </span>
+                <a-button size="small" @click="resourceLive = !resourceLive">
+                  {{ resourceLive ? '停止实时查看' : '查看实时 Agent' }}
+                </a-button>
                 <!-- 采集跟着它要刷新的数字走。打开页面不主动采:那是一条 SSH 会话,
                      128MB 的小鸡上这笔开销比它提供的"实时"更值得在意。 -->
                 <a-button
@@ -2216,13 +2259,16 @@ const needsPortForward = computed(() =>
               ]"
               size="small"
             />
+            <span v-if="agentBytes" class="nd__card-note" title="仅统计区间内有连续计数器的 Agent 样本。跨重启或网卡重置的部分不计入，也不参与计费。">
+              Agent 可核对流量 ↓ {{ formatBytes(agentBytes.rx) }} · ↑ {{ formatBytes(agentBytes.tx) }}
+            </span>
             <span class="nd__card-note">只读库中已有采样,不主动触发 SSH 采集 · 横轴按时间等距,采样中断处留空不连线</span>
           </div>
           <LbEmptyState
             v-if="metricsHistory.length === 0"
             variant="empty"
             title="这段时间没有采样"
-            description="采集间隔默认 5 分钟,保留 7 天。也可以点上面的「采集资源」立刻取一次。"
+            description="资源记录默认保留 7 天。也可以点上面的「采集资源」立刻取一次。"
           />
           <template v-else>
             <!-- CPU 与内存并排:两者都是百分比、同一条横轴,并排才看得出
@@ -2233,7 +2279,7 @@ const needsPortForward = computed(() =>
               <div class="nd__chart">
                 <div class="nd__chart-title">CPU</div>
                 <MetricsChart
-                  :labels="metricLabels"
+                  :labels="metricLabels" :gaps="metricGaps"
                   :series="cpuSeries"
                   :format="formatPercent"
                   :max-override="100"
@@ -2242,7 +2288,7 @@ const needsPortForward = computed(() =>
               <div class="nd__chart">
                 <div class="nd__chart-title">内存</div>
                 <MetricsChart
-                  :labels="metricLabels"
+                  :labels="metricLabels" :gaps="metricGaps"
                   :series="memSeries"
                   :format="formatPercent"
                   :max-override="100"
@@ -2251,7 +2297,7 @@ const needsPortForward = computed(() =>
             </div>
             <div class="nd__chart">
               <div class="nd__chart-title">网速</div>
-              <MetricsChart :labels="metricLabels" :series="netSeries" :format="formatRate" />
+              <MetricsChart :labels="metricLabels" :gaps="metricGaps" :series="netSeries" :format="formatRate" />
             </div>
           </template>
         </a-tab-pane>

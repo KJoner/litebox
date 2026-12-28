@@ -677,6 +677,9 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.pool.Invalidate(id)
+	if s.agent != nil {
+		s.agent.Store().Forget(id)
+	}
 
 	// 被解除链式的中转主机要改回本机直连;
 	// 曾被这台机器链到的落地要撤掉那份链路凭据;

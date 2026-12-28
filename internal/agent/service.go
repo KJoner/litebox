@@ -12,13 +12,12 @@ import (
 	"github.com/litebox/litebox/internal/sshx"
 )
 
-// MinMemoryMB 是装 Agent 的门槛。64 / 128 MB 的机器上不推荐、也不装(VNext §10.1):
-// 一个常驻进程在那里占的是代理进程的口粮,而 SSH 采集在那里本来就够用。
-const MinMemoryMB = 256
+// 按可见内存留出内核占用空间，允许标称 128 MB 的小型容器手动安装。
+const MinMemoryMB = 96
 
 var (
 	// ErrTooSmall 表示这台机器内存不够装 Agent。
-	ErrTooSmall = errors.New("内存不足 256 MB,不装 Agent:这种机器上一个常驻进程占的是代理进程的口粮,资源采集继续走 SSH")
+	ErrTooSmall = errors.New("可见内存不足 96 MiB,不装 Agent:这种机器上一个常驻进程占的是代理进程的口粮,资源采集继续走 SSH")
 	// ErrUnknownMachine 表示还没探测过这台机器(不知道架构或内存)。
 	ErrUnknownMachine = errors.New("还没探测过这台机器(架构或内存未知),先在概览里探测一次")
 	// ErrNoServerURL 表示主控对外地址没设:Agent 是节点主动连主控,不知道往哪连。

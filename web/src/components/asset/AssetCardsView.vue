@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useVisibleAgents } from '@/composables/useAgentLive'
+import type { AgentLive } from '@/api/client'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import type { DashboardCards } from '@/api/client'
 import { LbEmptyState, LbIcon, LbInfoTip } from '@/components/lb'
@@ -39,7 +41,10 @@ const props = defineProps<{
   /** 卡片聚合接口读失败(估值、标签、探测那几块不可用)。 */
   dashError: boolean
 }>()
+const { vAgent, live: agentSamples } = useVisibleAgents()
+watch(agentSamples, (items) => emit('agents', items))
 const emit = defineEmits<{
+  (e: 'agents', items: Record<number, AgentLive>): void
   (e: 'asset', card: AssetCardModel, focus: 'billing' | 'renew' | 'history'): void
   (e: 'retry'): void
 }>()
@@ -320,6 +325,7 @@ const typeOptions = Object.entries(assetTypeLabel).map(([value, label]) => ({ va
     <TransitionGroup v-else tag="div" name="acv-move" class="acv__grid" :class="{ 'acv__grid--dragging': dragKey }">
       <div
         v-for="c in shown"
+        v-agent="c.node.id"
         :key="c.key"
         class="acv__cell"
         :class="{ 'acv__cell--drag': dragKey === c.key }"

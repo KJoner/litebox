@@ -49,6 +49,7 @@ const loadError = ref<string>('')
 const sections = [
   { id: 'appearance', label: '外观', keywords: '主题 深色 浅色 暗色 跟随系统 动效 动画' },
   { id: 'sub', label: '订阅地址', keywords: '站点根 域名 base url 订阅链接' },
+  { id: 'agent', label: 'Agent 监控', keywords: '采集 动态 上报 节能 实时' },
   { id: 'probe', label: '拨测目标', keywords: '部署 健康检查 generate_204 http' },
   { id: 'notify', label: '监控与推送', keywords: 'bark telegram 通知 推送 巡检 冷却 事件 免打扰 勿扰 重复提醒 恢复确认 抖动' },
   { id: 'expiry', label: '到期与续费提醒', keywords: '续费 到期 提前 天数 时区' },
@@ -139,6 +140,22 @@ function jump(id: string) {
 
 const baseURL = ref('')
 const savedBaseURL = ref('')
+const agentMonitor = ref({ interval: 5, dynamic: true })
+const savingMonitor = ref(false)
+async function saveMonitor() {
+  savingMonitor.value = true
+  try {
+    const s = await api.updateSettings({ agent_monitor: agentMonitor.value })
+    settings.value = s
+    if (s.agent_monitor) agentMonitor.value = { ...s.agent_monitor }
+    message.success('已保存，支持动态监控的 Agent 下次上报时生效')
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '保存失败')
+  } finally {
+    savingMonitor.value = false
+  }
+}
+
 const savingBaseURL = ref(false)
 const baseURLDirty = computed(() => baseURL.value !== savedBaseURL.value)
 
@@ -503,6 +520,7 @@ async function loadAll() {
   try {
     const s = await api.settings()
     settings.value = s
+    if (s.agent_monitor) agentMonitor.value = { ...s.agent_monitor }
     baseURL.value = s.subscription_base_url
     savedBaseURL.value = s.subscription_base_url
     probeURL.value = s.probe_url ?? ''
@@ -685,6 +703,26 @@ const probeTip = computed(
             >
               保存订阅地址
             </a-button>
+          </div>
+        </div>
+      </section>
+
+      <section id="set-agent" v-show="sectionVisible('agent')">
+        <LbSectionTitle title="Agent 监控" />
+        <div class="lb-card st__card">
+          <div class="lb-group">
+            <div class="lb-group__row st__row">
+              <span class="lb-group__label">常规上报间隔（秒）</span>
+              <a-input-number v-model:value="agentMonitor.interval" :min="1" :max="60" :precision="0" />
+            </div>
+            <div class="lb-group__row st__row">
+              <span class="lb-group__label">查看时自动提高频率</span>
+              <a-switch v-model:checked="agentMonitor.dynamic" />
+            </div>
+          </div>
+          <div class="st__hint">默认每 5 秒上报。开启后，可见节点每 3 秒、详情每秒上报。节点本地限制优先。</div>
+          <div class="st__actions">
+            <a-button type="primary" size="small" :disabled="!agentMonitor.interval" :loading="savingMonitor" @click="saveMonitor">保存监控设置</a-button>
           </div>
         </div>
       </section>

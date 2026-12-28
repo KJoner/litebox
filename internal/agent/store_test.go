@@ -109,10 +109,10 @@ func TestWriterFallsBackWhenSilent(t *testing.T) {
 
 func TestInstallRefusesSmallMachines(t *testing.T) {
 	svc := NewService(NewStore(dbtest.Open(t)), nil, nil)
-	if _, err := svc.Install(t.Context(), Machine{ID: 1, Arch: "amd64", MemTotalMB: 128}, "https://panel.example.com", 0); !errors.Is(err, ErrTooSmall) {
-		t.Fatalf("128 MB 的机器应当拒装,得到 %v", err)
+	if _, err := svc.Install(t.Context(), Machine{ID: 1, Arch: "amd64", MemTotalMB: 64}, "https://panel.example.com", 0); !errors.Is(err, ErrTooSmall) {
+		t.Fatalf("64 MB 的机器应当拒装,得到 %v", err)
 	}
-	if _, err := svc.Install(t.Context(), Machine{ID: 1, Arch: "amd64", MemTotalMB: 512}, "", 0); !errors.Is(err, ErrNoServerURL) {
+	if _, err := svc.Install(t.Context(), Machine{ID: 1, Arch: "amd64", MemTotalMB: 122}, "", 0); !errors.Is(err, ErrNoServerURL) {
 		t.Fatalf("没有主控地址应当拒装,得到 %v", err)
 	}
 	if _, err := svc.Install(t.Context(), Machine{ID: 1, MemTotalMB: 512}, "https://panel.example.com", 0); !errors.Is(err, ErrUnknownMachine) {

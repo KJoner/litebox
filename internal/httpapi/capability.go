@@ -18,6 +18,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
 		"panel":          s.version,
 		"probe_protocol": netprobe.Version,
 		"agent_protocol": agentproto.ProtocolVersion,
+		"agent_compact":  agentproto.CompactVersion,
 	}
 	components := []map[string]any{}
 	if s.manifest != nil {

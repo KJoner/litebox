@@ -13,6 +13,9 @@ import (
 
 // Metrics 是一次节点资源采样。
 type Metrics struct {
+	RxDelta       int64   `json:"rx_delta"`
+	TxDelta       int64   `json:"tx_delta"`
+	AgentGap      int     `json:"agent_gap,omitempty"`
 	NodeID        int64   `json:"node_id"`
 	CPUPercent    float64 `json:"cpu_percent"`
 	MemTotalKB    int64   `json:"mem_total_kb"`
@@ -192,13 +195,13 @@ func (s *MetricsStore) Save(ctx context.Context, m Metrics) error {
 }
 
 const metricsColumns = `node_id, cpu_percent, mem_total_kb, mem_used_kb,
-	net_rx_bps, net_tx_bps, load1, uptime_seconds, disk_total_kb, disk_used_kb, collected_at`
+	net_rx_bps, net_tx_bps, load1, uptime_seconds, disk_total_kb, disk_used_kb, collected_at, rx_delta, tx_delta, agent_gap`
 
 func scanMetrics(scan func(...any) error) (Metrics, error) {
 	var m Metrics
 	err := scan(&m.NodeID, &m.CPUPercent, &m.MemTotalKB, &m.MemUsedKB,
 		&m.NetRxBps, &m.NetTxBps, &m.Load1, &m.UptimeSeconds,
-		&m.DiskTotalKB, &m.DiskUsedKB, &m.CollectedAt)
+		&m.DiskTotalKB, &m.DiskUsedKB, &m.CollectedAt, &m.RxDelta, &m.TxDelta, &m.AgentGap)
 	return m, err
 }
 

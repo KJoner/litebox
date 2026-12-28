@@ -1,12 +1,12 @@
 // Package agentproto 是可选节点 Agent(VNext AGENT01–06)与主控之间的上报格式,两边共用。
-// 单独成包、只依赖标准库:Agent 二进制只编进这一个包,主控那一侧的 node / sshx / 数据库一概不进,
+// 单独成包、只依赖标准库:Agent 仅引用本包和 nodemem,主控那一侧的 node / sshx / 数据库一概不进,
 // 否则一个只做采集的常驻进程会带上整个面板的依赖,常驻内存目标(空闲 ≤ 12 MiB)无从谈起。
 //
 // 这一版的 Agent 只做一件事:**状态采集**(CPU、内存、磁盘、负载、开机时长、网卡速率),
 // 由节点主动 HTTPS 推给主控,接替 SSH 那一路的资源采集。配置下发、服务启停、探测仍然走 SSH ——
 // 在「写入者切换的世代隔离」做完并验证之前,不让 Agent 碰节点上的任何配置。
 //
-// 默认关;只有管理员对某台机器显式启用、且探测到的内存不少于 256 MB 时才装。随时可以卸载回 SSH,
+// 默认关;只有管理员对某台机器显式启用、且探测到的内存足够时才装。随时可以卸载回 SSH,
 // 卸载只移除 Agent 本身,不动 sing-box 与它的配置。
 package agentproto
 
@@ -36,11 +36,19 @@ type Sample struct {
 
 // Report 是一次上报。Samples 里可以有之前没发出去、从本地队列补发的旧样本。
 type Report struct {
-	Protocol int    `json:"protocol"`
-	NodeID   int64  `json:"node_id"`
-	Version  string `json:"version"`
-	// BootID 取自 /proc/sys/kernel/random/boot_id;机器重启之后 Seq 重新从 1 起,靠它分开两段。
-	// Agent 进程自己重启不换 BootID,Seq 从本地状态文件接着往下数。
+	// 这两个字段由主控接收时填充，禁止从网络反序列化。
+	ObservedIP    string `json:"-"`
+	NormalSeconds int    `json:"-"`
+	// 已确认对端是旧主控后，只带一个能力位，便于在线升级时再次协商。
+	Offer int `json:"cap,omitempty"`
+	// 首次仍发送完整 v1 样本。旧面板忽略扩展字段，只有明确确认后才发精简帧。
+	Info     *SystemInfo `json:"info,omitempty"`
+	Frame    *Frame      `json:"metrics,omitempty"`
+	Protocol int         `json:"protocol"`
+	NodeID   int64       `json:"node_id"`
+	Version  string      `json:"version"`
+	// BootID 取自 /proc/sys/kernel/random/boot_id;机器重启之后 Seq 按新开机重新计数,靠它分开两段。
+	// Agent 进程自己重启不换 BootID,Seq 从本次开机的单调时间构造。
 	BootID  string   `json:"boot_id"`
 	Samples []Sample `json:"samples"`
 	// Dropped 是本地队列满了丢掉的样本数(从上次成功上报起)。主控把它记下来,
@@ -60,6 +68,8 @@ type Report struct {
 // Reply 是主控的应答。Agent 只有拿到一份能解析、带 accepted 字段的应答才清掉这一批(R08):
 // 反代出错页、登录页、空响应都可能是 200,把它们当成确认的话,这一批样本就悄悄没了。
 type Reply struct {
+	Compact  int `json:"compact,omitempty"`
+	Watch    int `json:"watch,omitempty"`
 	Accepted int `json:"accepted"`
 	// Handled 是这一批里主控已经处理过的样本数(入库 + 重复 + 时间不可信),应当等于发出去的条数。
 	Handled int `json:"handled"`
@@ -69,9 +79,10 @@ type Reply struct {
 
 // Config 是节点上 /etc/litebox-agent/agent.json 的内容(0600,里面有令牌)。
 type Config struct {
-	Server string `json:"server"`
-	NodeID int64  `json:"node_id"`
-	Token  string `json:"token"`
+	Monitor *Monitor `json:"monitor,omitempty"`
+	Server  string   `json:"server"`
+	NodeID  int64    `json:"node_id"`
+	Token   string   `json:"token"`
 	// Iface 是计量网卡;空串 = 默认路由那一块(与主机流量同一个约定)。
 	Iface string `json:"iface"`
 }
@@ -88,8 +99,8 @@ const (
 	SingBoxService = "litebox-singbox"
 	// ReportPath 是主控上接收上报的路径(不在 /api/ 下:那里是管理员会话认证)。
 	ReportPath = "/agent/v1/report"
-	// QueueLimit 是本地队列的上限(按 60 秒一次约 12 小时)。满了丢最旧的并计数,不无上限地占磁盘。
+	// QueueLimit 是升级时允许读入的旧版队列上限，新样本只保留内存快照。
 	QueueLimit = 720
-	// DefaultInterval 是默认采集间隔(秒)。
+	// DefaultInterval 是旧版协议默认上报间隔(秒)。
 	DefaultInterval = 60
 )

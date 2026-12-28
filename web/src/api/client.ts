@@ -34,6 +34,8 @@ function describeNonJSON(response: Response, text: string): string {
 }
 
 interface RequestOptions {
+  keepalive?: boolean
+  signal?: AbortSignal
   method?: string
   body?: unknown
   query?: Record<string, string | number | undefined>
@@ -178,7 +180,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   const headers: Record<string, string> = {}
   if (asyncOp) headers['Idempotency-Key'] = newIdemKey()
-  const init: RequestInit = { method, credentials: 'same-origin', headers }
+  const init: RequestInit = { method, credentials: 'same-origin', headers, keepalive: options.keepalive, signal: options.signal }
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json'
     init.body = JSON.stringify(body)
@@ -1425,7 +1427,22 @@ export type NodeConfigState =
   /** 中转机上没有 sing-box —— 这个问题在它身上没有主语 */
   | 'NOT_APPLICABLE'
 
+export interface AgentLive {
+  observed_ip?: string
+  node_id: number
+  seen: string
+  sample: Omit<NodeMetrics, 'node_id'>
+  frame: {
+    p: number; r: number; tcp: number; udp: number; x: number; y: number
+    t: number; ms: number; w?: number; z?: number; h?: number; j?: number; err?: number; reset?: boolean
+  }
+  info: { network: string; virtual: string; cores: number; cgroup: number; lxcfs: boolean; os: string; cpu: string }
+}
+
 export interface NodeMetrics {
+  agent_gap?: number
+  rx_delta?: number
+  tx_delta?: number
   node_id: number
   cpu_percent: number
   mem_total_kb: number
@@ -1517,6 +1534,7 @@ export interface OrderPlan {
 }
 
 export interface PanelSettings {
+  agent_monitor?: { interval: number; dynamic: boolean }
   /** 订阅排序方案(V20)。 */
   subscription_order_scheme: OrderScheme
   /** 旧方案下外部代理整块排在自建节点之前还是之后。 */
@@ -4649,6 +4667,11 @@ export const api = {
       quota_bytes: number
       exceeded_after: boolean
     }>(`/api/users/${id}/billing`, { method: 'PUT', body }),
+  agentLive: (viewer: string, ids: number[], period: number, renew: boolean) =>
+    request<{ items: AgentLive[] }>('/api/agent/live', {
+      method: 'POST', body: { viewer, ids, period, renew },
+      keepalive: !ids.length, signal: AbortSignal.timeout(8000),
+    }),
   nodeAgent: (id: number) =>
     request<{
       installed: boolean

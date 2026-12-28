@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useVisibleAgents } from '@/composables/useAgentLive'
 import { computed, onErrorCaptured, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
@@ -91,6 +92,11 @@ const cycles = ref<Record<number, NodeCycleUsage>>({})
 const cycleError = ref(false)
 const metrics = ref<Record<number, NodeMetrics>>({})
 const metricsError = ref(false)
+const { vAgent, live } = useVisibleAgents()
+function agentRate(id: number) {
+  const sample = live.value[id]?.sample
+  return sample ? `↓ ${formatBytes(sample.net_rx_bps)}/s · ↑ ${formatBytes(sample.net_tx_bps)}/s` : ''
+}
 /** 流量同步最近一轮在哪些机器上失败了(进巡检摘要的异常徽标)。 */
 const syncErrors = ref<Record<number, string>>({})
 
@@ -755,7 +761,7 @@ const keyOpen = ref(false)
         <div v-else-if="narrow" class="nv__cards">
           <LbRowCard v-for="n in pager.slice(visible)" :key="n.id">
             <template #head>
-              <span class="nv__meta lb-tabular">#{{ n.sort_order }}</span>
+              <span v-agent="n.id" class="nv__meta lb-tabular">#{{ n.sort_order }}</span>
               <RouterLink class="nv__card-name" :to="`/nodes/${n.id}`">{{ n.name }}</RouterLink>
               <span v-if="n.role === 'RELAY'" class="lb-chip nv__chip">中转</span>
               <LbStatusTag kind="node" :status="n.status" />
@@ -763,8 +769,9 @@ const keyOpen = ref(false)
 
             <div class="nv__stack nv__stack--row">
               <LbStatusTag :meta="configStatusMeta[configState(n)]" :suffix="configState(n) === 'NOT_APPLICABLE' ? '' : `rev ${n.config_revision}`" />
-              <LbStatusTag v-for="(b, i) in nodeBadges(n, metrics[n.id]?.collected_at)" :key="i" :meta="b" />
+              <LbStatusTag v-for="(b, i) in nodeBadges(n, live[n.id]?.sample.collected_at ?? metrics[n.id]?.collected_at)" :key="i" :meta="b" />
             </div>
+            <div v-if="live[n.id]" class="nv__reset">{{ agentRate(n.id) }}</div>
             <div class="nv__host lb-mono">
               {{ n.host }}
               <button type="button" class="lb-linkbtn nv__copy" @click="copyHost(n.host)">复制</button>
@@ -865,10 +872,11 @@ const keyOpen = ref(false)
             </template>
 
             <template v-else-if="column.key === 'node'">
-              <div class="nv__name-row">
+              <div v-agent="record.id" class="nv__name-row">
                 <RouterLink class="nv__name" :to="`/nodes/${record.id}`">{{ record.name }}</RouterLink>
                 <span v-if="record.role === 'RELAY'" class="lb-chip nv__chip">中转</span>
               </div>
+              <div v-if="live[record.id]" class="nv__reset">{{ agentRate(record.id) }}</div>
               <!-- 运行状态与配置状态仍是两个独立标签,只是从两列挪到名字旁边。 -->
               <div class="nv__stack nv__stack--row nv__tags">
                 <LbStatusTag kind="node" :status="record.status" />
@@ -877,7 +885,7 @@ const keyOpen = ref(false)
                   :suffix="configState(record) === 'NOT_APPLICABLE' ? '' : `rev ${record.config_revision}`"
                 />
                 <LbStatusTag
-                  v-for="(b, i) in nodeBadges(record, metrics[record.id]?.collected_at)"
+                  v-for="(b, i) in nodeBadges(record, live[record.id]?.sample.collected_at ?? metrics[record.id]?.collected_at)"
                   :key="i"
                   :meta="b"
                 />

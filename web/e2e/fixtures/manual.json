@@ -5,13 +5,13 @@
       "installed": false,
       "status": { "node_id": 1, "state": "", "version": "", "last_seen_at": "", "rss_kb": 0, "dropped_total": 0, "last_error": "", "installed_at": "" },
       "metrics_writer": "SSH",
-      "min_memory_mb": 256
+      "min_memory_mb": 96
     },
     "GET /api/nodes/2/agent": {
       "installed": false,
       "status": { "node_id": 2, "state": "", "version": "", "last_seen_at": "", "rss_kb": 0, "dropped_total": 0, "last_error": "", "installed_at": "" },
       "metrics_writer": "SSH",
-      "min_memory_mb": 256
+      "min_memory_mb": 96
     },
     "GET /api/mieru-inbounds/apply-states": { "states": {} },
     "GET /api/sidebar-counts": {

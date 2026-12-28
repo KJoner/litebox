@@ -102,7 +102,8 @@ export class ApiMock {
 
   /** 页面发出的写操作。 */
   mutations(): MockRequest[] {
-    return this.calls.filter((c) => c.method !== 'GET')
+    // 监控续租只读内存，不能算作节点配置修改。
+    return this.calls.filter((c) => c.method !== 'GET' && c.path !== '/api/agent/live')
   }
 
   /** 打到某个接口的请求。 */
@@ -137,6 +138,8 @@ export class ApiMock {
     let reply: Reply
     if (hit) {
       reply = typeof hit.responder === 'function' ? await hit.responder(call) : hit.responder
+    } else if (call.method === 'POST' && call.path === '/api/agent/live') {
+      reply = { json: { items: [] } }
     } else if (call.method === 'GET') {
       const found = this.lookup(url)
       if (found === undefined) {

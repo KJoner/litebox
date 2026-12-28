@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/litebox/litebox/internal/agent"
+	"github.com/litebox/litebox/internal/agentproto"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -818,7 +819,12 @@ func cmdServe(args []string) error {
 			Service:  nodeService,
 			Logger:   logger,
 			Interval: cfg.Node.NetRateInterval,
-			Skip:     cloudSkip,
+			Skip: func(ctx context.Context, id int64) string {
+				if l, ok := agentStore.Latest(id); ok && l.Frame.Degraded&agentproto.BadNetwork == 0 {
+					return "由 Agent 提供网速"
+				}
+				return cloudSkip(ctx, id)
+			},
 		})
 		go netRates.Run(ctx)
 	}

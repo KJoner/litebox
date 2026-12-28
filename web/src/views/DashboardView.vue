@@ -13,6 +13,7 @@ import {
   type Node,
   type NodeCycleUsage,
   type NodeHealth,
+  type AgentLive,
   type NodeMetrics,
   type NetRate,
 } from '@/api/client'
@@ -777,16 +778,26 @@ const nodeRows = computed<NodeRow[]>(() =>
 
 // ---------- 资产卡片 ----------
 
-const assetCards = computed<AssetCard[]>(() =>
-  buildAssetCards({
+const agents = ref<Record<number, AgentLive>>({})
+const assetCards = computed<AssetCard[]>(() => {
+  const metricsByID = { ...metrics.value }
+  const rates = { ...netRates.value }
+  for (const { node_id, sample, frame } of Object.values(agents.value)) {
+    metricsByID[node_id] = { ...sample, node_id }
+    if (!((frame.err ?? 0) & 4)) rates[node_id] = {
+      node_id, rx_bps: sample.net_rx_bps, tx_bps: sample.net_tx_bps, window_seconds: frame.ms / 1000,
+      uptime_seconds: sample.uptime_seconds, at: sample.collected_at,
+    }
+  }
+  return buildAssetCards({
     nodes: nodes.value,
-    metrics: metrics.value,
+    metrics: metricsByID,
     cycles: cycles.value,
     cards: dashCards.value,
-    netRates: netRates.value,
+    netRates: rates,
     netRateInterval: netRateInterval.value,
-  }),
-)
+  })
+})
 
 /** 「套餐与续费」弹窗。卡片上的编辑套餐、续费都开它(卡片只有自建节点)。 */
 const assetModal = ref<{
@@ -919,6 +930,7 @@ function conclusion(d: DeploymentRecord): string {
       :loading="loading"
       :dash-error="cardsError && !dashCards"
       @asset="openAsset"
+      @agents="agents = $event"
       @retry="loadCards"
     />
 

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 const actionSettingsUpdate = "settings.update"
 
 type settingsResponse struct {
+	Monitor monitorPolicy `json:"agent_monitor"`
 	// SubscriptionBaseURL 是生成订阅地址用的站点根。
 	SubscriptionBaseURL string `json:"subscription_base_url"`
 	// ConfigBaseURL 是配置文件里的那份,页面上未设置时的回落值。
@@ -63,6 +65,7 @@ type settingsResponse struct {
 // 保证 PUT 的返回和 GET 完全同构 —— 少一个字段前端合并时就会把已有的值覆盖成空。
 func (s *Server) currentSettings(ctx context.Context) settingsResponse {
 	resp := settingsResponse{
+		Monitor:                     s.monitorPolicy(),
 		ConfigBaseURL:               s.cfg.HTTP.BaseURL,
 		SubscriptionBaseURL:         s.settings.BaseURL(ctx, s.cfg.HTTP.BaseURL),
 		DefaultProbeURL:             deployment.DefaultProbeURL,
@@ -145,8 +148,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 // updateSettingsRequest 的两栏各自独立保存:页面上是两组各带保存按钮的表单,
 // 漏传的那一栏必须表示"没动",否则保存订阅地址会顺手把拨测目标清成默认。
 type updateSettingsRequest struct {
-	SubscriptionBaseURL *string `json:"subscription_base_url"`
-	ProbeURL            *string `json:"probe_url"`
+	Monitor             *monitorPolicy `json:"agent_monitor"`
+	SubscriptionBaseURL *string        `json:"subscription_base_url"`
+	ProbeURL            *string        `json:"probe_url"`
 	// 云实例(V17):时区空串 = 用默认;轮询间隔 0 = 用默认。
 	CloudTimezone        *string `json:"cloud_timezone"`
 	CloudPollIntervalSec *int    `json:"cloud_poll_interval_sec"`
@@ -175,7 +179,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		req.ExpiryLeadDays == nil && req.ExpirySendTime == nil && req.ExpiryTimezone == nil &&
 		req.SubscriptionOrderScheme == nil &&
 		req.ProbeEnabled == nil && req.ProbeIntervalSec == nil && req.ProbeTimeoutMs == nil &&
-		req.ProbeAlertAfter == nil {
+		req.ProbeAlertAfter == nil && req.Monitor == nil {
 		writeError(w, http.StatusBadRequest, "没有要改的设置项")
 		return
 	}
@@ -186,6 +190,19 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if m := req.Monitor; m != nil {
+		if m.Interval < 1 || m.Interval > 60 {
+			writeError(w, 400, "上报间隔必须在 1 到 60 秒之间")
+			return
+		}
+		b, _ := json.Marshal(m)
+		if err := s.settings.Set(r.Context(), "agent_monitor", string(b)); err != nil {
+			writeError(w, 500, "保存监控设置失败")
+			return
+		}
+		s.agentPolicy.Store(m)
+		details = append(details, "更新 Agent 上报周期和动态监控")
 	}
 	if req.SubscriptionOrderScheme != nil {
 		scheme := subscription.ParseOrderScheme(*req.SubscriptionOrderScheme)

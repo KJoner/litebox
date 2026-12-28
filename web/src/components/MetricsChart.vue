@@ -26,6 +26,7 @@ const props = withDefaults(
     series: { name: string; color: string; values: (number | null)[] }[]
     /** 与 values 等长的时间戳(RFC3339) */
     labels: string[]
+    gaps?: boolean[]
     /** 把数值格式化成可读文本(带单位) */
     format: (value: number) => string
     height?: number
@@ -120,7 +121,7 @@ const paths = computed(() =>
         pen = false
         continue
       }
-      const broken = Number.isFinite(prevT) && t - prevT > gapThreshold.value
+      const broken = props.gaps?.[i] || (Number.isFinite(prevT) && t - prevT > gapThreshold.value)
       parts.push(`${pen && !broken ? 'L' : 'M'}${xAt(t).toFixed(1)},${yAt(v).toFixed(1)}`)
       pen = true
       prevT = t
@@ -149,7 +150,7 @@ const areas = computed(() => {
       cur = []
       continue
     }
-    if (Number.isFinite(prevT) && t - prevT > gapThreshold.value) {
+    if (props.gaps?.[i] || (Number.isFinite(prevT) && t - prevT > gapThreshold.value)) {
       if (cur.length > 1) segs.push(cur)
       cur = []
     }
@@ -174,9 +175,9 @@ const lonePoints = computed(() => {
       const v = s.values[i]
       const t = times.value[i]!
       if (v === null || v === undefined || !Number.isFinite(t)) continue
-      const prevOK = i > 0 && s.values[i - 1] != null && t - times.value[i - 1]! <= gapThreshold.value
+      const prevOK = !props.gaps?.[i] && i > 0 && s.values[i - 1] != null && t - times.value[i - 1]! <= gapThreshold.value
       const nextOK =
-        i < pointCount.value - 1 && s.values[i + 1] != null && times.value[i + 1]! - t <= gapThreshold.value
+        !props.gaps?.[i + 1] && i < pointCount.value - 1 && s.values[i + 1] != null && times.value[i + 1]! - t <= gapThreshold.value
       if (!prevOK && !nextOK) out.push({ x: xAt(t), y: yAt(v), color: s.color })
     }
   }
@@ -239,6 +240,10 @@ const hoverIndex = computed(() => {
 const hoverInGap = computed(() => {
   if (hoverIndex.value === null || hoverT.value === null) return false
   const t = times.value[hoverIndex.value]!
+  const after = hoverT.value < t ? hoverIndex.value : hoverIndex.value + 1
+  if (after > 0 && props.gaps?.[after] && hoverT.value > times.value[after - 1]! && hoverT.value < times.value[after]!) {
+    return Math.abs(xAt(t) - xAt(hoverT.value)) > 4
+  }
   return Math.abs(t - hoverT.value) > gapThreshold.value / 2 && gapThreshold.value !== Infinity
 })
 
