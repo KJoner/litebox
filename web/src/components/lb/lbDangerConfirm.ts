@@ -1,4 +1,4 @@
-import { defineComponent, h, ref, type Ref } from 'vue'
+import { defineComponent, h, ref, type Ref, type VNode } from 'vue'
 import { Modal, Switch } from 'ant-design-vue'
 
 /**
@@ -38,6 +38,7 @@ export interface LbDangerConfirmOptions {
    * 关着时显示 offHint —— 关掉一项检查的代价要在点确认之前就看得见,而不是事后在记录里才发现。
    */
   option?: LbConfirmOption
+  fields?: () => VNode
   onOk: (optionValue: boolean) => void | Promise<unknown>
 }
 
@@ -133,6 +134,7 @@ export function lbDangerConfirm(o: LbDangerConfirmOptions) {
           ? h('div', { style: 'font-size:var(--fs-sm);line-height:1.7;color:var(--text2)' }, emphasize(o.footer))
           : null,
         OptionRow ? h(OptionRow) : null,
+        o.fields?.(),
       ]),
     onOk: () => o.onOk(optionState.value),
   })

@@ -36,7 +36,11 @@ func snellCred() Credentials { return Credentials{SnellUserKey: testSnellUser} }
 // 而面板上那个入口显示的是"版本 5"。
 func TestSnellOutboundTranslatesServerVersion(t *testing.T) {
 	for _, tc := range []struct{ server, client int }{{5, 4}, {6, 6}} {
-		entry, err := EntryFor(snellCred(), snellNode(tc.server))
+		node := snellNode(tc.server)
+		if tc.server == 6 {
+			node.SnellPSK = strings.Repeat("Sample42", 6)
+		}
+		entry, err := EntryFor(snellCred(), node)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,7 +58,7 @@ func TestSnellOutboundTranslatesServerVersion(t *testing.T) {
 		// psk 与 userkey 两个字段都要有:前者人人相同、只做密钥派生,
 		// 后者才是身份。少一个都连不上,而少 userkey 时服务端回的是
 		// "bad user key" —— 那句话看起来像凭据过期。
-		if got["psk"] != testSnellPSK || got["userkey"] != testSnellUser {
+		if got["psk"] != node.SnellPSK || got["userkey"] != testSnellUser {
 			t.Errorf("凭据下发错了:%s", raw)
 		}
 		if got["type"] != "snell" {

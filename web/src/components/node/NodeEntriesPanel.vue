@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import SnellPSKFields from './SnellPSKFields.vue'
+import type { SnellPSKOptions } from '../../api/client'
+import { computed, h, onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import {
   api,
@@ -474,6 +476,8 @@ function removeInbound(i: NodeInbound) {
  * 节点配置一个字节都不变,他手里的 psk 照样能用。代价是所有人一起换,所以走 lbDangerConfirm 逐条列出来。
  */
 function rotatePSK(i: NodeInbound) {
+  const eligible = i.snell_version === 6 && (!i.snell_v6_mode || i.snell_v6_mode === 'default')
+  const psk = ref<SnellPSKOptions>({ snell_psk_profile: 'ascii' })
   const impacts = [
     i.snell_shared_psk
       ? '**这个入口所有人共用一份 psk:换掉之后,每个人(包括仍有权限的)手里的旧配置都连不上,都要重新拉一次订阅**'
@@ -483,13 +487,17 @@ function rotatePSK(i: NodeInbound) {
   ]
   lbDangerConfirm({
     title: `轮换「${i.display_name}」的 psk?`,
+    fields: eligible ? () => h(SnellPSKFields, {
+      modelValue: psk.value,
+      'onUpdate:modelValue': (v: SnellPSKOptions) => { psk.value = v },
+    }) : undefined,
     okText: '轮换并下发',
     okType: 'danger',
     impacts,
     onOk: () => {
       runWithBusy(async () => {
         try {
-          await api.rotateInboundPSK(i.id)
+          await api.rotateInboundPSK(i.id, eligible ? psk.value : undefined)
           message.success('已换新 psk,这台机器会自动重新下发;下发完成后旧 psk 作废')
           emit('changed')
         } catch (e) {

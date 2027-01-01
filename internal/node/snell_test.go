@@ -86,7 +86,7 @@ func TestSnellAllowedBeforeSingBoxIsInstalled(t *testing.T) {
 	}
 	// psk 与 REALITY 密钥对、SS 密钥一样无条件生成 —— 缺了它,
 	// "切协议"就变成一个可能在中途失败的复合操作。
-	if err := singbox.ValidateSnellKey(in.SnellPSK); err != nil {
+	if err := singbox.ValidateSnellPSK(in.SnellPSK); err != nil {
 		t.Errorf("入站 psk 没生成或格式不对:%v", err)
 	}
 	if in.SnellVersion != singbox.SnellVersion6 {
@@ -248,7 +248,7 @@ func TestSwitchingProtocolClearsSnellParams(t *testing.T) {
 			updated.SnellVersion, updated.SnellObfsMode)
 	}
 	// psk 不清 —— 它与 REALITY 私钥、SS 密钥同类,是这个入口的固有材料。
-	if err := singbox.ValidateSnellKey(updated.SnellPSK); err != nil {
+	if err := singbox.ValidateSnellPSK(updated.SnellPSK); err != nil {
 		t.Errorf("psk 不该被清掉:%v", err)
 	}
 }
@@ -456,10 +456,13 @@ func TestRotateSnellPSK(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(in.SnellPSK) != 48 || len(rotated.SnellPSK) != 48 {
+		t.Fatal("v6 default 应生成 48 位 PSK")
+	}
 	if rotated.SnellPSK == in.SnellPSK {
 		t.Fatal("psk 没有变")
 	}
-	if err := singbox.ValidateSnellKey(rotated.SnellPSK); err != nil {
+	if err := singbox.ValidateSnellPSK(rotated.SnellPSK); err != nil {
 		t.Fatalf("新 psk 格式不对:%v", err)
 	}
 

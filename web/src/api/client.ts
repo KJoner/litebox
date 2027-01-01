@@ -470,6 +470,10 @@ export const TLS_MODE_LABEL: Record<TLSMode, string> = {
 
 /** Snell 的服务端版本。5 走 HTTP/TLS 混淆,6 走流量整形。 */
 export type SnellVersion = 5 | 6
+export type SnellPSKOptions = {
+  snell_psk_profile: 'ascii' | 'popcount' | 'random' | 'custom'
+  snell_psk?: string
+}
 export type SnellObfsMode = '' | 'none' | 'http' | 'tls'
 export type SnellV6Mode = '' | 'default' | 'unshaped' | 'unsafe-raw'
 
@@ -4459,8 +4463,8 @@ export const api = {
   /** replace_chain:配着固定出口(链式)的入口直接切到多出口(同一个事务里解除链式去向) */
   saveInboundEgresses: (id: number, body: { mode?: EgressMode; egresses: EgressInput[]; replace_chain?: boolean }) =>
     request<InboundEgressesView>(`/api/inbounds/${id}/egresses`, { method: 'PUT', body }),
-  rotateInboundPSK: (id: number) =>
-    request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-psk`, { method: 'POST' }),
+  rotateInboundPSK: (id: number, body?: SnellPSKOptions) =>
+    request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-psk`, { method: 'POST', body }),
   /** 换掉 WireGuard 入口的服务端密钥对,并立刻排队下发:旧配置全部作废,所有人要重新拉一次。 */
   rotateInboundWGKey: (id: number) =>
     request<{ inbound: NodeInbound; auto_deploy: boolean }>(`/api/inbounds/${id}/rotate-wg-key`, { method: 'POST' }),

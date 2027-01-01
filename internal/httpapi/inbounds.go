@@ -199,6 +199,7 @@ type inboundExitRequest struct {
 
 // createInboundRequest 是新增入口的请求:入口参数(与编辑同一个结构体)加可选的出口。
 type createInboundRequest struct {
+	singbox.SnellPSKOptions
 	inboundRequest
 	Exit *inboundExitRequest `json:"exit"`
 }
@@ -253,7 +254,7 @@ func (s *Server) handleCreateInbound(w http.ResponseWriter, r *http.Request) {
 	}
 	admin := adminFromContext(r.Context())
 
-	in, err := s.nodes.Store().CreateInbound(r.Context(), nodeID, req.params())
+	in, err := s.nodes.Store().CreateInboundWithPSK(r.Context(), nodeID, req.params(), req.SnellPSKOptions)
 	if err != nil {
 		s.writeInboundError(w, err, "新增入口失败")
 		return
@@ -362,7 +363,11 @@ func (s *Server) handleRotateInboundPSK(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	in, err := s.nodes.Store().RotateSnellPSK(r.Context(), id)
+	var options singbox.SnellPSKOptions
+	if !decodeOptionalJSON(w, r, &options) {
+		return
+	}
+	in, err := s.nodes.Store().RotateSnellPSKWithOptions(r.Context(), id, options)
 	if err != nil {
 		switch {
 		case errors.Is(err, node.ErrNotSnellInbound):

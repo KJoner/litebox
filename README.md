@@ -180,6 +180,11 @@ litebox db verify --from-sqlite /var/lib/litebox/litebox.db            # 逐表�
 | v2rayN / NekoBox | 直接填订阅地址 |
 | Surge / Loon / Quantumult X / Stash | `?format=surge` / `loon` / `quanx` / `stash`,实验性 |
 
+新建 Snell v6 `default` 入口或手动轮换 PSK 时，主控默认用 Lucky PSK（ASCII）筛选 48 位字母数字组合。
+也可选 Popcount、普通随机或手动输入。手填值限 12 至 255 位英文字母、数字、下划线和短横线，所有获授权的用户都能在订阅中看到它。
+升级或编辑入口会保留原 PSK。轮换后所有用户需要更新订阅，逐用户的 `userkey` 保持不变。
+筛选只针对模拟的整形统计，不能保证特定网络的连接效果。
+
 ```
 GET /sub/{token}                  # 通用 base64
 GET /sub/{token}?format=uri       # 明文链接,方便核对

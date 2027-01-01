@@ -2125,7 +2125,12 @@ Snell 是第四种落地协议、第三种 sing-box 入站(`node_inbounds.protoc
   为它重启 sing-box 会把这台机器上全部在线连接踢掉一次,换不来任何配置变化;
 
 * **参数边界全部实测**:v6 的 psk 必须 **12–255 字节**(v5 只要非空),
-  所以 32 字节 base64url(43 字符)两个版本通吃、改版本不需要重新签发凭据;
+  普通随机使用 32 字节 base64url（43 字符），改版本不重新签发凭据。
+  v25.2 起新建及轮换 Snell v6 default 入口时默认在事务前用 `internal/singbox/snellprofile`
+  筛选 48 位 PSK。统计口径参考 [NoBrand-OneClick v4.5.0](https://github.com/ike-sh/NoBrand-OneClick/releases/tag/v4.5.0)。
+  `snell_psk_profile` 支持 ascii、popcount、random、custom，只有 custom 接收 `snell_psk`。
+  仅保存加密后的 PSK。升级 sing-snell 时复核整形布局及采样测试，勿改 userkey 的格式。
+
   userkey 1–255 字节且同一入站内不得重复(重复是启动失败,响亮,
   但仍在 `validateSnellParams` 里拦住 —— 让错误落在保存入口时);
   入站 version 只收 5 与 6(4 与 7 在 decode 阶段被拒);

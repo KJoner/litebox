@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import SnellPSKFields from './SnellPSKFields.vue'
+import type { SnellPSKOptions } from '../../api/client'
 import TrafficRateInput from './TrafficRateInput.vue'
 import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
@@ -166,6 +168,10 @@ const rateNotApplicable = computed(() => {
 // 那时还没声明的 const 会抛 TDZ 错误(Vue 只记一行日志),表单就停在空白 —— 端口 0、名字为空。
 const dests = ref<DestCheckResult[]>([])
 const destError = ref('')
+const psk = ref<SnellPSKOptions>({ snell_psk_profile: 'ascii' })
+const choosePSK = computed(() => props.open && !props.inbound && form.value.protocol === 'SNELL'
+  && form.value.snell_version === 6 && form.value.snell_v6_mode === 'default')
+watch(choosePSK, () => { psk.value = { snell_psk_profile: 'ascii' } })
 
 // 每次打开都按当前 inbound 重置。留着上一次的值会让"新增"带上刚编辑过的
 // 那个入口的端口,而端口冲突是保存时才报的 —— 管理员会以为是自己填错了。
@@ -540,7 +546,7 @@ async function saveNew() {
   let entryID = 0
   try {
     const exit = panel?.createExit()
-    const res = await api.createInbound(props.node.id, { ...form.value, ...(exit ? { exit } : {}) })
+    const res = await api.createInbound(props.node.id, { ...form.value, ...(choosePSK.value ? psk.value : {}), ...(exit ? { exit } : {}) })
     entryID = res.inbound.id
     // 订阅地址条目单独保存(V16)。空列表表示按「管理 IP + 跟随」下发一条。
     await api.saveInboundEndpoints('SINGBOX', entryID, endpoints.value)
@@ -936,6 +942,9 @@ async function saveExisting(entryID: number) {
               Object.entries(SNELL_V6_MODE_LABEL).map(([v, l]) => ({ value: v, label: l }))
             "
           />
+        </a-form-item>
+        <a-form-item v-if="choosePSK" label="PSK 策略">
+          <SnellPSKFields v-model="psk" />
         </a-form-item>
         <a-form-item label="哪些客户端用得上">
           <div class="ifm__hint">

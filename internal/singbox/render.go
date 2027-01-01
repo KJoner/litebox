@@ -1492,7 +1492,7 @@ func validateSnellParams(in InboundParams) error {
 	if err != nil {
 		return err
 	}
-	if err := ValidateSnellKey(in.SnellPSK); err != nil {
+	if err := ValidateSnellPSK(in.SnellPSK); err != nil {
 		return fmt.Errorf("入站 %w", err)
 	}
 	// 按版本只校验属于这个版本的那一项。另一项留着不管 ——

@@ -325,6 +325,14 @@ func (s *Store) Create(ctx context.Context, p CreateParams) (*Node, error) {
 		}
 	}
 
+	first := p.firstInbound()
+	var key string
+	if !Role(p.Role).IsRelay() {
+		key, err = newInboundPSK(ctx, first, singbox.SnellPSKOptions{})
+		if err != nil {
+			return nil, err
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -360,7 +368,7 @@ func (s *Store) Create(ctx context.Context, p CreateParams) (*Node, error) {
 
 	// 中转机上不跑 sing-box,没有入站。
 	if !Role(p.Role).IsRelay() {
-		if _, err := s.createInboundTx(ctx, tx, id, p.firstInbound()); err != nil {
+		if _, err := s.createInboundTx(ctx, tx, id, first, key); err != nil {
 			return nil, err
 		}
 	}

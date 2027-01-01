@@ -505,13 +505,34 @@ type InboundParams struct {
 // 两者都是纯本地计算,零成本,而缺了任何一个都会让"切协议"变成一个
 // 可能在中途失败的复合操作。与 Store.Create 的理由一字不差。
 func (s *Store) CreateInbound(ctx context.Context, nodeID int64, p InboundParams) (*Inbound, error) {
+	return s.CreateInboundWithPSK(ctx, nodeID, p, singbox.SnellPSKOptions{})
+}
+
+// 筛选可能耗时，必须先于事务。编辑入口不会调用此函数。
+func newInboundPSK(ctx context.Context, p InboundParams, options singbox.SnellPSKOptions) (string, error) {
+	protocol, err := singbox.ParseProtocol(p.Protocol)
+	if err != nil {
+		return "", err
+	}
+	p.Protocol = string(protocol)
+	if err := normalizeSnellParams(&p); err != nil {
+		return "", err
+	}
+	return singbox.GenerateSnellPSK(ctx, p.SnellVersion, p.SnellV6Mode, options)
+}
+
+func (s *Store) CreateInboundWithPSK(ctx context.Context, nodeID int64, p InboundParams, options singbox.SnellPSKOptions) (*Inbound, error) {
+	key, err := newInboundPSK(ctx, p, options)
+	if err != nil {
+		return nil, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	id, err := s.createInboundTx(ctx, tx, nodeID, p)
+	id, err := s.createInboundTx(ctx, tx, nodeID, p, key)
 	if err != nil {
 		return nil, err
 	}
@@ -522,7 +543,7 @@ func (s *Store) CreateInbound(ctx context.Context, nodeID int64, p InboundParams
 }
 
 func (s *Store) createInboundTx(
-	ctx context.Context, tx *sql.Tx, nodeID int64, p InboundParams,
+	ctx context.Context, tx *sql.Tx, nodeID int64, p InboundParams, snellPSK string,
 ) (int64, error) {
 	var role, nodeName, displayName, ipv6 string
 	var apiPort int
@@ -590,14 +611,7 @@ func (s *Store) createInboundTx(
 	if err != nil {
 		return 0, fmt.Errorf("加密 Shadowsocks 密钥: %w", err)
 	}
-	// Snell 的 psk 与 REALITY 密钥对、SS 密钥一样【无条件生成】,
-	// 与本次选的协议无关:三者都是纯本地随机数,零成本,而缺了任何一个
-	// 都会让"切协议"变成一个可能在中途失败的复合操作 —— 失败时入口停在
-	// 半成品状态,而管理员看到的只是一句"生成密钥失败"。
-	snellPSK, err := singbox.GenerateSnellKey()
-	if err != nil {
-		return 0, err
-	}
+	// 其他协议也预存普通随机 PSK，日后切换协议无需重签。
 	snellPSKEnc, err := s.cipher.Encrypt(snellPSK)
 	if err != nil {
 		return 0, fmt.Errorf("加密 Snell psk: %w", err)
@@ -960,6 +974,10 @@ func (s *Store) UpdateInbound(
 // 全部作废,每个仍有权限的人都要重新拉一次订阅。逐用户模式下 psk 也在每个人的配置里,换了同样要重新拉。
 // 只写库,下发由调用方触发(撤权是安全问题,调用方应当立刻标脏,而不是等管理员挑时机)。
 func (s *Store) RotateSnellPSK(ctx context.Context, id int64) (*Inbound, error) {
+	return s.RotateSnellPSKWithOptions(ctx, id, singbox.SnellPSKOptions{})
+}
+
+func (s *Store) RotateSnellPSKWithOptions(ctx context.Context, id int64, options singbox.SnellPSKOptions) (*Inbound, error) {
 	in, err := s.GetInbound(ctx, id)
 	if err != nil {
 		return nil, err
@@ -967,9 +985,12 @@ func (s *Store) RotateSnellPSK(ctx context.Context, id int64) (*Inbound, error) 
 	if in.Protocol != singbox.ProtocolSnell {
 		return nil, ErrNotSnellInbound
 	}
-	psk, err := singbox.GenerateSnellKey()
+	psk, err := singbox.GenerateSnellPSK(ctx, in.SnellVersion, in.SnellV6Mode, options)
 	if err != nil {
 		return nil, err
+	}
+	if psk == in.SnellPSK {
+		return nil, errors.New("新 PSK 不能与当前 PSK 相同")
 	}
 	enc, err := s.cipher.Encrypt(psk)
 	if err != nil {
@@ -981,7 +1002,7 @@ func (s *Store) RotateSnellPSK(ctx context.Context, id int64) (*Inbound, error) 
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE node_inbounds SET snell_psk_encrypted = ?, updated_at = ?
-		 WHERE id = ? AND deleted_at IS NULL AND protocol = 'SNELL'`, enc, time.Now().UTC().Format(time.RFC3339), id)
+		 WHERE id = ? AND deleted_at IS NULL AND protocol = 'SNELL' AND snell_version = ? AND snell_v6_mode = ?`, enc, time.Now().UTC().Format(time.RFC3339), id, in.SnellVersion, in.SnellV6Mode)
 	if err != nil {
 		return nil, err
 	}

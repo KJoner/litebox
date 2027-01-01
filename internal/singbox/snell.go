@@ -156,7 +156,7 @@ func ParseSnellV6Mode(raw string) (SnellV6Mode, error) {
 	}
 }
 
-// SnellKeyBytes 是 psk 与 userkey 的随机字节数。
+// SnellKeyBytes 是普通随机 psk 与 userkey 的随机字节数。
 //
 // 编码成 base64url(无填充)是 43 个字符,而上游的两条长度要求分别是
 // 「v6 的 psk 必须 12..255 字节」与「userkey 必须 1..255 字节」——
@@ -179,7 +179,7 @@ func GenerateSnellKey() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// ValidateSnellKey 校验库里存的 Snell 凭据。
+// ValidateSnellKey 校验逐用户 userkey 和旧格式的随机凭据。
 //
 // 生成器与校验器放在一起,理由与 GenerateSSKey/ValidateSSKey 相同:
 // 两者必须来自同一套约定,否则某天改了长度只改到一处。

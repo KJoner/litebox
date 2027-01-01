@@ -58,6 +58,28 @@ test('直接打开 /nodes/1/traffic 落在流量 Tab', async ({ page }) => {
   await expect(page.getByRole('tab', { name: '流量' })).toHaveAttribute('aria-selected', 'true')
 })
 
+test('Snell v6 轮换时切换策略会丢弃手填 PSK，确认后只提交当前策略', async ({ page, api }) => {
+  api.patch('GET /api/nodes/1', (n: { inbounds: Record<string, unknown>[] }) => {
+    Object.assign(n.inbounds[0], { protocol: 'SNELL', snell_version: 6, snell_v6_mode: 'default' })
+  })
+  const path = '/api/inbounds/1/rotate-psk'
+  api.on('POST', path, { json: { auto_deploy: true } })
+  await openEntries(page)
+  await page.getByRole('button', { name: '轮换 psk' }).first().click()
+  const strategy = page.locator('.snell-psk')
+  await expect(strategy).toContainText('Lucky PSK · ASCII')
+  await strategy.locator('.ant-select').click()
+  await page.locator('.ant-select-item-option').filter({ hasText: '手动输入' }).click()
+  await strategy.locator('input[type=password]').fill('fixture-only')
+  await strategy.locator('.ant-select').click()
+  await page.locator('.ant-select-item-option').filter({ hasText: 'Popcount' }).click()
+  await expect(strategy.locator('input[type=password]')).toHaveCount(0)
+  expect(api.mutations()).toHaveLength(0)
+  await page.getByRole('button', { name: '轮换并下发' }).click()
+  await expect.poll(() => api.requests('POST', path).length).toBe(1)
+  expect(api.requests('POST', path)[0].body).toEqual({ snell_psk_profile: 'popcount' })
+})
+
 test('入口 Tab 的「新增入口」菜单列出四类入口', async ({ page }) => {
   await openEntries(page)
   // a-dropdown-button 的右半边是菜单触发器,左半边「新增入口」直接新建 sing-box 入口。
@@ -80,7 +102,13 @@ test('Snell 入口表单:逐用户 v6 写明要 mihomo 1.19.35+ 与旧版的后�
   await expect(clients).toContainText('mihomo 1.19.35+')
   await expect(clients).toContainText('拒绝整份 Clash 订阅')
   await expect(dialog.locator('.ant-form-item').filter({ hasText: '凭据模式' })).toContainText('1.19.35 及以上')
+  const strategy = dialog.locator('.snell-psk')
+  await expect(strategy).toContainText('Lucky PSK · ASCII')
+  await strategy.locator('.ant-select').click()
+  await page.locator('.ant-select-item-option').filter({ hasText: '手动输入' }).click()
+  await strategy.locator('input[type=password]').fill('fixture-only')
   await dialog.getByText(/^v5 —— /).click()
+  await expect(strategy).toHaveCount(0)
   await expect(clients).toContainText('只有 sing-box 1.14+ 与 Surge')
   await expect(clients).not.toContainText('拒绝整份')
   await dialog.getByText('共享凭据', { exact: true }).click()
