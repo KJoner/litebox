@@ -203,10 +203,7 @@ func (s *Service) Recheck(ctx context.Context, nodeID int64) (RecheckResult, err
 		out.FinishedAt = time.Now().UTC()
 		return out, nil
 	}
-	// 新参数真的连上了:清掉「待验证」。
-	if err := s.store.ClearSSHVerifyPending(ctx, nodeID); err != nil {
-		s.logger.Warn("清除连接待验证标记失败", "node_id", nodeID, "error", err)
-	}
+	// 新连接已由连接池按本次实际使用的 SSH 参数确认，不能再按节点 ID 无条件清除。
 
 	// 探测档案(架构、版本、内存、节点状态)按新地址上的事实刷新。
 	rec := &nodeStepRecorder{}

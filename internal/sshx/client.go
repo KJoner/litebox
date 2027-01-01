@@ -46,6 +46,9 @@ type Target struct {
 	KnownHostKey string
 	// OnHostKey 在首次连接固定主机密钥时调用,由调用方负责持久化。
 	OnHostKey func(hostKey string) error
+	// OnConnected 只在连接池新连接完成主机身份校验和用户认证后调用。
+	// 候选地址试连、认证失败及复用已有连接均不触发。
+	OnConnected func(context.Context) error
 }
 
 // TargetCheck 是一次候选连接参数验证的结果。

@@ -207,7 +207,7 @@ func NewResolver(store *Store, keys PanelKeyProvider, logger *slog.Logger) sshx.
 			}
 			privateKey = panelKey.PrivateKeyPEM
 		}
-		return sshx.Target{
+		target := sshx.Target{
 			Host:          n.Host,
 			Port:          n.SSHPort,
 			User:          n.SSHUser,
@@ -216,9 +216,19 @@ func NewResolver(store *Store, keys PanelKeyProvider, logger *slog.Logger) sshx.
 			OnHostKey: func(hostKey string) error {
 				// 首次连接时固定主机密钥(TOFU)。
 				logger.Info("已固定节点 SSH 主机密钥", "node_id", nodeID, "host", n.Host)
-				return store.PinHostKey(context.WithoutCancel(ctx), nodeID, hostKey)
+				if err := store.PinHostKey(context.WithoutCancel(ctx), nodeID, hostKey); err != nil {
+					return err
+				}
+				n.HostKey = hostKey
+				return nil
 			},
-		}, nil
+		}
+		if n.SSHVerifyState == "PENDING" {
+			target.OnConnected = func(ctx context.Context) error {
+				return store.clearVerifiedSSH(ctx, n)
+			}
+		}
+		return target, nil
 	}
 }
 
@@ -834,6 +844,7 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 	if n.Status == StatusDisabled {
 		return deployment.Result{}, fmt.Errorf("节点 %s 已禁用,不能部署", n.Name)
 	}
+	blocked := s.blockedSingBox(ctx, nodeID)
 	startedAt := time.Now().UTC()
 	pre, err := s.Preflight(ctx, nodeID, PreflightOptions{Operation: OpDeploy, Repair: opts.Repair})
 	if err != nil {
@@ -866,6 +877,7 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 			StartedAt: startedAt, FinishedAt: time.Now().UTC(),
 		}
 		s.saveDeployRecord(done, result)
+		s.finishBlockedSingBox(done, blocked, result)
 		// 配置已一致:节点上跑的就是现在的期望配置,换走认证终点的那些发起方也已经切过去了。
 		s.releaseChainHolds(done, nodeID, startedAt)
 		return result, nil
@@ -964,6 +976,8 @@ func (s *Service) DeployWith(ctx context.Context, nodeID int64, opts DeployOptio
 	}
 	if err := s.store.MarkDeployed(done, nodeID, result.ConfigSHA256, deployed); err != nil {
 		s.logger.Error("记录部署成功状态出错", "node_id", nodeID, "error", err)
+	} else {
+		s.finishBlockedSingBox(done, blocked, result)
 	}
 	s.releaseChainHolds(done, nodeID, startedAt)
 	s.wakeQueuedDependents(done, nodeID, deployed)

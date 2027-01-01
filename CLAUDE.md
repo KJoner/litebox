@@ -2859,7 +2859,9 @@ apt 也挂),只验到"创建节点 + 引导"这一步,Debian 的 vnStat 安装�
   是旧地址上的那台机器 —— 前端 `isPreChange` 把它们标成「变更前数据」,**不能当新地址的
   验证结果**。保存之后丢掉旧连接、前端随即开进度弹窗调 `POST /api/nodes/{id}/recheck`
   (`Service.Recheck` 只读:连接与主机身份、转发、该有的服务、配置、端口、探测;流量与
-  资源采集两步由 HTTP 层补)。检查范围是这台机器实际承载的服务,不是把每一种都装一遍;
+  资源采集两步由 HTTP 层补)。连接池新建连接通过主机身份与用户认证后，按本次地址、端口、
+  用户、密钥和地址变更时间清除待验证标记。试连或复用旧连接不能清除标记。
+  启动时仅用地址变更之后、明确包含 SSH 身份检查成功步骤且与当前部署版本和摘要匹配的成功记录补清。
 
 * **改落地的地址,链到它的机器按【机器】找**(`ChainsTargetingNode` + `MieruChainSourceNodeIDs`)。
   原来 `PropagateTargetChange` 把节点 id 当成入站 id 传给 `ChainSourceNodeIDs`,
@@ -3774,7 +3776,9 @@ SQLite 默认,PostgreSQL 可选(`database.driver`)。设计见 `docs/vnext/desig
   连节点之前问它,四种下发在「替换配置」那一步再问一次)。不能只靠稍后的 `os.Exit`;
 * **标脏先落库**(`apply_queue`,迁移 0054):成功按 seq 删;节点没被动过的失败转 RETRY(1 分钟起翻倍、封顶 30 分钟),
   已经回滚过的(`sshx.RemoteFailure` 或有回滚结果)转 BLOCKED、不再自动重启服务;启动时把欠着的捞回来。
-  节点接口带 `pending_applies`,撤权要等它清空才算落到节点上;
+  节点接口带 `pending_applies`,撤权要等它清空才算落到节点上。
+  手动部署 sing-box 成功（含已核对远端配置一致）后，复核版本与当前期望摘要，按部署前的序号和时间
+  清除同一笔 BLOCKED。启动复核还要求最新部署成功且开始时间晚于阻塞，保留新任务和其他组件。
 * **用户变更要把 Mieru 机器一起标脏**(`access.MieruNodesForUser`,`User.EffectiveMieruNodeIDs`,
   `MieruTrigger.MarkMieruDirty`):`user_effective_nodes` 只认 sing-box 入口。`DeployMieruChanged` **只 reload
   只动了用户的入口**(形状哈希不变;存量行按 deployed_* 判),端口 / 传输层 / 出口也改了的不碰、点名;

@@ -174,6 +174,11 @@ func (p *Pool) ensure(ctx context.Context, nodeID int64, entry *pooledConn) (*Cl
 	if err != nil {
 		return nil, err
 	}
+	if target.OnConnected != nil {
+		if err := target.OnConnected(ctx); err != nil {
+			p.logger.Warn("记录 SSH 验证结果失败", "node_id", nodeID, "error", err)
+		}
+	}
 	p.logger.Debug("已建立 SSH 连接", "node_id", nodeID, "host", target.Host)
 	entry.client = client
 	return client, nil

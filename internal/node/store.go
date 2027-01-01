@@ -109,6 +109,8 @@ type Node struct {
 	// SSHVerifyState 为 "PENDING" 表示连接参数改了但还没验证过(新地址当时连不上,
 	// 管理员仍然选择保存)。列表上据此显示「待验证」,而不是把上一次的「在线」当真。
 	SSHVerifyState string `json:"ssh_verify_state"`
+	// 仅在待验证时保存密文快照，防止旧连接清除新凭据的待验证状态。
+	verifyKeyCiphertext string
 
 	Arch           string `json:"arch"`
 	SingBoxVersion string `json:"singbox_version"`
@@ -212,6 +214,9 @@ func (s *Store) scanNode(scan func(dest ...any) error) (*Node, error) {
 	)
 	if err != nil {
 		return nil, err
+	}
+	if n.SSHVerifyState == "PENDING" {
+		n.verifyKeyCiphertext = sshKeyEnc
 	}
 	if sshKeyEnc != "" {
 		if n.SSHKey, err = s.cipher.Decrypt(sshKeyEnc); err != nil {
